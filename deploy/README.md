@@ -1749,3 +1749,13 @@ Em **Configurações → Automação e alertas → Grupos de alerta do Telegram*
 - **Avisa quando volta** (opção "avisar quando voltar", ligada por padrão): som curto de "resolvido" + "Equipamento restabelecido." / "Enlace normalizado." + nome. Frases editáveis; **Testar: voltou** na janela.
 - **Voz do servidor** ("De onde vem a voz: Servidor do BastiON"): a frase é gerada no próprio BastiON (Piper, offline e grátis; vozes masculinas Faber, Cadu e Jeff) e tocada como áudio — **a mesma voz no PC, celular e TV**. Na primeira vez baixa a voz (~60 MB, fica em /data/tts). Tom e velocidade continuam valendo. Se o servidor não tiver a voz, toca a do aparelho.
 - A configuração do alerta agora vem junto com cada atualização do mapa (10 s): mudou no BastiON, a TV e o celular já seguem.
+
+## 100. Progresso das cópias e cliente de arquivos estilo WinSCP
+- **Painel SFTP/SCP do terminal:** cada envio/download mostra barra com %, MB copiados de quantos, velocidade e o trecho (seu computador → BastiON → equipamento, ou o contrário). O trecho BastiON ↔ equipamento é acompanhado no servidor (atualiza a cada 0,7 s).
+- **Arquivos (FTP) → aba "Cliente (SFTP/SCP/FTP)":** conecta como no WinSCP:
+  - Protocolo **SFTP, SCP ou FTP**.
+  - **Equipamento do cadastro** (usa o jump, o usuário e a senha dele; dá para trocar usuário/senha/porta na hora) ou **Outro host** (host, porta, usuário, senha e por qual jump passar — ou direto do servidor).
+  - Várias sessões ao mesmo tempo (abas), navegar pastas, enviar/baixar com progresso, criar pasta, renomear, apagar.
+  - FTP também passa pelo jump (modo passivo pelo túnel SSH; o IP que o servidor FTP anuncia é trocado pelo do host, como no WinSCP).
+  - **Conexões salvas** (no navegador) guardam protocolo, host, porta, usuário e jump — **nunca a senha**. Clique carrega, duplo clique conecta.
+  - A senha só fica na memória enquanto a sessão está aberta. Conexões e transferências aparecem em "Transferências".

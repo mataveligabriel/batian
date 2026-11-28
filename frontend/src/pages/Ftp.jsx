@@ -8,6 +8,7 @@ import { Input } from "@/components/ui/input";
 import { Switch } from "@/components/ui/switch";
 import { toast } from "sonner";
 import { DeviceSelect } from "@/components/TagSelect";
+import RemoteFiles from "@/components/RemoteFiles";
 import { FolderUp, Plus, Trash2, Copy, Download, Upload, Folder, FileText, RefreshCw, Loader2, Save, CheckCircle2, XCircle, AlertTriangle, Eye, EyeOff, Clock, ChevronRight, Pencil, ArrowUp } from "lucide-react";
 
 const lbl = "text-xs text-slate-400 mb-1 block";
@@ -401,7 +402,7 @@ export default function Ftp() {
   const [agents, setAgents] = useState([]);
   const reloadSt = useCallback(() => api.get("/ftp/status").then(r => setSt(r.data)).catch(() => {}), []);
   useEffect(() => { reloadSt(); api.get("/agents").then(r => setAgents(r.data)).catch(() => {}); const i = setInterval(reloadSt, 15000); return () => clearInterval(i); }, [reloadSt]);
-  const tabs = useMemo(() => [["", "Acessos (FTP)"], ["equipamento", "Direto no equipamento"], ["arquivos", "Arquivos"], ["eventos", "Transferências"], ...(admin ? [["ajustes", "Ajustes"]] : [])], [admin]);
+  const tabs = useMemo(() => [["", "Acessos (FTP)"], ["cliente", "Cliente (SFTP/SCP/FTP)"], ["equipamento", "Direto no equipamento"], ["arquivos", "Arquivos"], ["eventos", "Transferências"], ...(admin ? [["ajustes", "Ajustes"]] : [])], [admin]);
   return (
     <div className="p-4 md:p-6 flex-1 overflow-y-auto" data-testid="ftp-page">
       <div className="flex items-start justify-between flex-wrap gap-3 mb-4">
@@ -415,7 +416,7 @@ export default function Ftp() {
       </div>
       <div className="space-y-3">
         {(tab === "" || tab === "arquivos") && <StatusBar st={st} agents={agents} />}
-        {tab === "equipamento" ? <DeviceXfer /> : tab === "arquivos" ? <Files /> : tab === "eventos" ? <Events /> : tab === "ajustes" && admin ? <Settings agents={agents} reloadSt={reloadSt} /> : <Accesses st={st} agents={agents} reloadSt={reloadSt} />}
+        {tab === "cliente" ? <RemoteFiles /> : tab === "equipamento" ? <DeviceXfer /> : tab === "arquivos" ? <Files /> : tab === "eventos" ? <Events /> : tab === "ajustes" && admin ? <Settings agents={agents} reloadSt={reloadSt} /> : <Accesses st={st} agents={agents} reloadSt={reloadSt} />}
       </div>
     </div>
   );

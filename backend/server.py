@@ -10352,8 +10352,22 @@ SFTP_IDLE = 15 * 60
 
 
 def _sftp_alive(s: dict) -> bool:
+    if s.get("ftp") is not None:                 # FTP: controle aberto (e o jump, se houver)
+        w = s.get("w")
+        jump_ok = not w or (w.conn is not None and getattr(w.conn, "_transport", None) is not None)
+        return jump_ok and not s["ftp"].closed
     w = s.get("w")
     return bool(w and w.conn is not None and getattr(w.conn, "_transport", None) is not None)
+
+
+def _sftp_progress(s: dict, op: str, path: str):
+    """Andamento da cópia entre o equipamento e o BastiON (o navegador consulta em /sftp/{id}/progress)."""
+    x = {"op": op, "path": path, "done": 0, "total": 0, "started": time.time(), "phase": "device", "state": "running"}
+    s["xfer"] = x
+
+    def handler(_src, _dst, done, total):
+        x["done"], x["total"] = int(done), int(total or 0)
+    return handler, x
 
 
 async def _sftp_close(s: dict):
@@ -10361,6 +10375,11 @@ async def _sftp_close(s: dict):
     try:
         if s.get("sftp"):
             s["sftp"].exit()
+    except Exception:
+        pass
+    try:
+        if s.get("ftp"):
+            await s["ftp"].close()
     except Exception:
         pass
     try:
@@ -10423,6 +10442,95 @@ async def sftp_open(body: SftpOpenIn, user: dict = Depends(get_current_user)):
     return {"id": s["id"], "mode": mode, "cwd": s["cwd"], "state": "on"}
 
 
+class SftpManualIn(BaseModel):
+    protocol: str = "sftp"          # sftp | scp | ftp
+    device_id: str = ""             # equipamento do cadastro (usa o jump, o usuário e a senha dele)
+    host: str = ""
+    port: Optional[int] = None
+    username: str = ""
+    password: str = ""              # só em memória, nunca gravada
+    agent_id: str = ""              # jump (vazio = direto do servidor)
+
+
+@api.post("/sftp/open-manual")
+async def sftp_open_manual(body: SftpManualIn, user: dict = Depends(get_current_user)):
+    """Cliente de arquivos estilo WinSCP: SFTP, SCP ou FTP em qualquer host, direto ou através dos jumps."""
+    import ftpclient
+    _no_viewer(user)
+    proto = body.protocol if body.protocol in ("sftp", "scp", "ftp") else "sftp"
+    priv, default_user, default_pw = await _get_ssh_key()
+    jump_hops: List[Hop] = []
+    label = ""
+    if body.device_id:
+        dev = await _get_device_for(user, body.device_id)
+        hops, dtype = await _device_hops(dev)
+        jump_hops, target = hops[:-1], hops[-1]
+        host = dev["host"]
+        username = body.username.strip() or target.username
+        password = body.password or target.password or ""
+        legacy = target.legacy
+        label = dev["name"]
+        port = body.port or (21 if proto == "ftp" else target.port)
+        key = target.private_key if not body.password and not body.username.strip() else None
+    else:
+        host = body.host.strip()
+        if not host or not re.match(r"^[A-Za-z0-9.\-:\[\]]+$", host):
+            raise HTTPException(status_code=400, detail="Informe o host (IP ou nome)")
+        if body.agent_id:
+            ag = await db.agents.find_one({"id": body.agent_id, **_scope(user)}, {"_id": 0, "id": 1})
+            if not ag:
+                raise HTTPException(status_code=404, detail="Jump não encontrado")
+            for a in await _agent_chain(body.agent_id):
+                jump_hops.append(_agent_hop(a, priv))
+        username, password = body.username.strip(), body.password
+        port = body.port or (21 if proto == "ftp" else 22)
+        legacy, key, label = True, None, host
+    if not 1 <= int(port) <= 65535:
+        raise HTTPException(status_code=400, detail="Porta inválida")
+    via = " → ".join(h.label or h.host for h in jump_hops) or "direto do servidor"
+    w = None
+    s = {"id": os.urandom(8).hex(), "user_id": user["id"], "user": user.get("email", ""), "device_id": body.device_id or f"manual:{host}",
+         "device_name": label, "host": host, "mode": proto, "w": None, "sftp": None, "ftp": None, "cwd": "", "last": time.time(),
+         "opened_at": datetime.now(timezone.utc).isoformat(), "via": via}
+    try:
+        if proto == "ftp":
+            if jump_hops:
+                w = SSHClientWrapper(jump_hops, device_type="linux")
+                await w.connect()
+                opener = ftpclient.ssh_opener(w.conn)
+            else:
+                opener = ftpclient.direct_opener
+            s["w"] = w
+            ftp = ftpclient.FtpClient(opener, host, int(port))
+            await ftp.connect(username, password)
+            s["ftp"] = ftp
+            s["cwd"] = await ftp.pwd()
+        else:
+            hop = Hop(host, int(port), username or default_user, private_key=key, password=password or None, legacy=legacy, label=label)
+            w = SSHClientWrapper(jump_hops + [hop], device_type="linux")
+            await w.connect()
+            s["w"] = w
+            if proto == "sftp":
+                s["sftp"] = await w.conn.start_sftp_client()
+                s["cwd"] = _sftp_name(await s["sftp"].realpath("."))
+    except HTTPException:
+        raise
+    except Exception as e:
+        try:
+            if s.get("ftp"):
+                await s["ftp"].close()
+            if w:
+                await w.close()
+        except Exception:
+            pass
+        what = {"ftp": "FTP", "scp": "SSH/SCP", "sftp": "SFTP"}[proto]
+        raise HTTPException(status_code=502, detail=f"Não conectou ({what} {host}:{port} via {via}): {type(e).__name__} {str(e)[:200]}")
+    _sftp_sess[s["id"]] = s
+    await _ftp_event({"action": "connect", "path": "", "ok": True, "bytes": 0, "error": "", "user": s["user"], "peer": host,
+                      "via": f"{proto} {via}", "scope": "client"})
+    return {"id": s["id"], "mode": proto, "cwd": s["cwd"], "state": "on", "name": label, "via": via}
+
+
 @api.get("/sftp/{sid}/status")
 async def sftp_status(sid: str, user: dict = Depends(get_current_user)):
     s = _sftp_sess.get(sid)
@@ -10430,6 +10538,19 @@ async def sftp_status(sid: str, user: dict = Depends(get_current_user)):
         return {"state": "off"}
     s["last"] = time.time()
     return {"state": "on" if _sftp_alive(s) else "lost", "mode": s["mode"], "cwd": s["cwd"]}
+
+
+@api.get("/sftp/{sid}/progress")
+async def sftp_progress(sid: str, user: dict = Depends(get_current_user)):
+    s = _sftp_sess.get(sid)
+    if not s or s["user_id"] != user["id"]:
+        return {"xfer": None}
+    s["last"] = time.time()
+    x = s.get("xfer")
+    if not x:
+        return {"xfer": None}
+    el = max(0.001, time.time() - x["started"])
+    return {"xfer": {**x, "elapsed": round(el, 1), "rate": round(x["done"] / el)}}
 
 
 @api.delete("/sftp/{sid}")
@@ -10441,7 +10562,7 @@ async def sftp_close(sid: str, user: dict = Depends(get_current_user)):
 
 
 def _sftp_need(s: dict):
-    if not s.get("sftp"):
+    if not s.get("sftp") and not s.get("ftp"):
         raise HTTPException(status_code=400, detail="Modo SCP não lista pastas: informe o caminho do arquivo")
 
 
@@ -10449,6 +10570,13 @@ def _sftp_need(s: dict):
 async def sftp_ls(sid: str, path: str = "", user: dict = Depends(get_current_user)):
     s = await _sftp_get(sid, user)
     _sftp_need(s)
+    if s.get("ftp"):
+        try:
+            base, items = await s["ftp"].listdir(path or s["cwd"] or "")
+        except Exception as e:
+            raise HTTPException(status_code=400, detail=f"Não consegui listar {path or s['cwd']}: {type(e).__name__} {str(e)[:150]}")
+        s["cwd"] = base
+        return {"path": base, "items": sorted(items, key=lambda x: (not x["dir"], x["name"].lower()))}
     try:
         base = _sftp_name(await s["sftp"].realpath(path or s["cwd"] or "."))
         items = []
@@ -10480,12 +10608,21 @@ async def sftp_download(sid: str, path: str, user: dict = Depends(get_current_us
     d = tempfile.mkdtemp(prefix="bastion-sftp-")
     name = re.sub(r"[^\w.\- ]", "_", posixpath.basename(path.rstrip("/")))[:120] or "arquivo"
     tmp = os.path.join(d, name)
+    prog, x = _sftp_progress(s, "download", path)
     try:
-        if s.get("sftp"):
-            await s["sftp"].get(path, tmp)
+        if s.get("ftp"):
+            await s["ftp"].get(path, tmp, progress=prog)
+        elif s.get("sftp"):
+            try:
+                x["total"] = int((await s["sftp"].stat(path)).size or 0)
+            except Exception:
+                pass
+            await s["sftp"].get(path, tmp, progress_handler=prog)
         else:
-            await asyncssh.scp((s["w"].conn, path), tmp)
+            await asyncssh.scp((s["w"].conn, path), tmp, progress_handler=prog)
+        x["state"] = "done"
     except Exception as e:
+        x["state"] = "error"
         shutil.rmtree(d, ignore_errors=True)
         await _sftp_event(s, "download", path, False, error=str(e))
         raise HTTPException(status_code=400, detail=f"Não consegui baixar {path}: {type(e).__name__} {str(e)[:150]}")
@@ -10501,7 +10638,7 @@ async def sftp_upload(sid: str, path: str = Form(...), file: UploadFile = File(.
     s = await _sftp_get(sid, user)
     name = os.path.basename(file.filename or "arquivo") or "arquivo"
     dst = path.strip() or s["cwd"] or "."
-    if dst.endswith("/") or (s.get("sftp") and await _sftp_isdir(s, dst)):
+    if dst.endswith("/") or ((s.get("sftp") or s.get("ftp")) and await _sftp_isdir(s, dst)):
         dst = posixpath.join(dst, name)
     d = tempfile.mkdtemp(prefix="bastion-sftp-")
     tmp = os.path.join(d, "up")
@@ -10514,11 +10651,18 @@ async def sftp_upload(sid: str, path: str = Form(...), file: UploadFile = File(.
                     break
                 size += len(chunk)
                 out.write(chunk)
-        if s.get("sftp"):
-            await s["sftp"].put(tmp, dst)
+        prog, x = _sftp_progress(s, "upload", dst)
+        x["total"] = size
+        if s.get("ftp"):
+            await s["ftp"].put(tmp, dst, progress=prog)
+        elif s.get("sftp"):
+            await s["sftp"].put(tmp, dst, progress_handler=prog)
         else:
-            await asyncssh.scp(tmp, (s["w"].conn, dst))
+            await asyncssh.scp(tmp, (s["w"].conn, dst), progress_handler=prog)
+        x["state"] = "done"
     except Exception as e:
+        if s.get("xfer"):
+            s["xfer"]["state"] = "error"
         await _sftp_event(s, "upload", dst, False, size, str(e))
         raise HTTPException(status_code=400, detail=f"Não consegui enviar para {dst}: {type(e).__name__} {str(e)[:150]}")
     finally:
@@ -10529,6 +10673,8 @@ async def sftp_upload(sid: str, path: str = Form(...), file: UploadFile = File(.
 
 async def _sftp_isdir(s: dict, p: str) -> bool:
     try:
+        if s.get("ftp"):
+            return await s["ftp"].isdir(p)
         return await s["sftp"].isdir(p)
     except Exception:
         return False
@@ -10544,7 +10690,7 @@ async def sftp_mkdir(sid: str, body: SftpPathIn, user: dict = Depends(get_curren
     s = await _sftp_get(sid, user)
     _sftp_need(s)
     try:
-        await s["sftp"].mkdir(body.path)
+        await (s["ftp"] if s.get("ftp") else s["sftp"]).mkdir(body.path)
     except Exception as e:
         raise HTTPException(status_code=400, detail=f"Não consegui criar {body.path}: {str(e)[:150]}")
     return {"ok": True}
@@ -10555,7 +10701,7 @@ async def sftp_rename(sid: str, body: SftpPathIn, user: dict = Depends(get_curre
     s = await _sftp_get(sid, user)
     _sftp_need(s)
     try:
-        await s["sftp"].rename(body.path, body.to)
+        await (s["ftp"] if s.get("ftp") else s["sftp"]).rename(body.path, body.to)
     except Exception as e:
         raise HTTPException(status_code=400, detail=f"Não consegui renomear: {str(e)[:150]}")
     await _sftp_event(s, "rename", f"{body.path} → {body.to}")
@@ -10567,7 +10713,9 @@ async def sftp_delete(sid: str, path: str, user: dict = Depends(get_current_user
     s = await _sftp_get(sid, user)
     _sftp_need(s)
     try:
-        if await _sftp_isdir(s, path):
+        if s.get("ftp"):
+            await s["ftp"].remove(path)
+        elif await _sftp_isdir(s, path):
             await s["sftp"].rmdir(path)
         else:
             await s["sftp"].remove(path)

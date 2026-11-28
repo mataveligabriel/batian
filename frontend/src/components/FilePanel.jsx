@@ -7,6 +7,76 @@ import { Folder, FileText, ArrowUp, RefreshCw, Download, Upload, Trash2, Pencil,
 // (cinza = fechado, amarelo = conectando, verde = conectado, vermelho = caiu/erro — clique reconecta).
 const size = (b) => (b >= 1e9 ? `${(b / 1e9).toFixed(2)} GB` : b >= 1e6 ? `${(b / 1e6).toFixed(1)} MB` : b >= 1e3 ? `${(b / 1e3).toFixed(0)} kB` : `${b || 0} B`);
 const join = (dir, n) => (dir.endsWith("/") ? dir + n : `${dir}/${n}`);
+const rateTxt = (bps) => (bps >= 1e6 ? `${(bps / 1e6).toFixed(1)} MB/s` : `${Math.round((bps || 0) / 1e3)} kB/s`);
+const PHASE = { "down-device": "equipamento → BastiON", "down-browser": "BastiON → seu computador", "up-browser": "seu computador → BastiON", "up-device": "BastiON → equipamento" };
+
+// barra de progresso da cópia: % , MB copiados de quantos, velocidade e por qual trecho está passando
+export function XferBar({ x }) {
+  if (!x) return null;
+  const pct = x.total ? Math.min(100, Math.floor((x.loaded / x.total) * 100)) : null;
+  return (
+    <div className="px-3 py-2 border-t border-line space-y-1" data-testid="files-progress">
+      <div className="flex items-center gap-2 text-[11px]">
+        <Loader2 className="w-3 h-3 animate-spin text-brand-soft shrink-0" />
+        <span className="truncate text-slate-200 flex-1" title={x.name}>{x.op === "down" ? "Baixando" : "Enviando"} {x.name}</span>
+        <span className="font-mono text-slate-100">{pct != null ? `${pct}%` : ""}</span>
+      </div>
+      <div className="h-1.5 rounded bg-sunken overflow-hidden">
+        <div className={`h-full bg-brand transition-all ${pct == null ? "w-1/3 animate-pulse" : ""}`} style={pct != null ? { width: `${pct}%` } : undefined} />
+      </div>
+      <div className="flex justify-between text-[10px] font-mono text-slate-500">
+        <span>{size(x.loaded)}{x.total ? ` de ${size(x.total)}` : ""}{x.rate ? ` · ${rateTxt(x.rate)}` : ""}</span>
+        <span>{PHASE[`${x.op}-${x.phase}`]}</span>
+      </div>
+    </div>
+  );
+}
+
+// acompanha a cópia: trecho navegador↔BastiON pelo próprio upload/download, trecho BastiON↔equipamento consultando o servidor
+export function useXfer(sid) {
+  const [x, setX] = useState(null);
+  const poll = useRef(null);
+  const stopPoll = () => { clearInterval(poll.current); poll.current = null; };
+  const startPoll = (base) => {
+    stopPoll();
+    poll.current = setInterval(() => {
+      api.get(`/sftp/${sid}/progress`).then(r => {
+        const d = r.data.xfer;
+        if (!d || d.state !== "running") return;
+        setX(v => (v && v.phase === "device" ? { ...v, loaded: d.done, total: d.total || v.total, rate: d.rate } : v));
+      }).catch(() => {});
+    }, 700);
+    setX({ ...base, phase: "device", loaded: 0, total: base.total || 0, rate: 0 });
+  };
+  useEffect(() => stopPoll, []);
+  const download = async (path, name) => {
+    startPoll({ op: "down", name });
+    const t0 = Date.now();
+    try {
+      return await api.get(`/sftp/${sid}/download`, {
+        params: { path }, responseType: "blob",
+        onDownloadProgress: (e) => {
+          if (poll.current) stopPoll();                 // começou a chegar no navegador: o equipamento já entregou
+          setX({ op: "down", name, phase: "browser", loaded: e.loaded, total: e.total || 0, rate: e.loaded / Math.max(0.1, (Date.now() - t0) / 1000) });
+        },
+      });
+    } finally { stopPoll(); setX(null); }
+  };
+  const upload = async (fd, name, total) => {
+    const t0 = Date.now();
+    setX({ op: "up", name, phase: "browser", loaded: 0, total, rate: 0 });
+    try {
+      return await api.post(`/sftp/${sid}/upload`, fd, {
+        onUploadProgress: (e) => {
+          if (e.total && e.loaded >= e.total) { if (!poll.current) startPoll({ op: "up", name, total }); return; }
+          setX({ op: "up", name, phase: "browser", loaded: e.loaded, total: e.total || total, rate: e.loaded / Math.max(0.1, (Date.now() - t0) / 1000) });
+        },
+      });
+    } finally { stopPoll(); setX(null); }
+  };
+  return { x, download, upload };
+}
+
 const parent = (p) => { const t = p.replace(/\/+$/, ""); const i = t.lastIndexOf("/"); return i > 0 ? t.slice(0, i) : "/"; };
 
 export function useFileSessions(device, enabled = true) {
@@ -84,9 +154,11 @@ export function FileButtons({ f }) {
   );
 }
 
-export function FilePanel({ f }) {
+export function FilePanel({ f, wide = false }) {
   const mode = f.open;
   const s = f.sess[mode] || {};
+  const listing = mode === "sftp" || mode === "ftp";
+  const xf = useXfer(s.sid);
   const [path, setPath] = useState(s.cwd || "/");
   const [ls, setLs] = useState(null);
   const [busy, setBusy] = useState("");
@@ -97,16 +169,16 @@ export function FilePanel({ f }) {
     toast.error(formatApiError(e));
   }, [f, mode]);
   const list = useCallback(async (p) => {
-    if (mode !== "sftp" || !s.sid) return;
+    if (!listing || !s.sid) return;
     setBusy("ls");
     try { const r = await api.get(`/sftp/${s.sid}/ls`, { params: { path: p } }); setLs(r.data); setPath(r.data.path); }
     catch (e) { fail(e); } finally { setBusy(""); }
   }, [mode, s.sid]); // eslint-disable-line react-hooks/exhaustive-deps
-  useEffect(() => { if (mode === "sftp" && s.state === "on") list(s.cwd || path); }, [mode, s.sid]); // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => { if (listing && s.state === "on") list(s.cwd || path); }, [mode, s.sid]); // eslint-disable-line react-hooks/exhaustive-deps
   const download = async (p) => {
     setBusy(p);
     try {
-      const r = await api.get(`/sftp/${s.sid}/download`, { params: { path: p }, responseType: "blob" });
+      const r = await xf.download(p, p.split("/").pop() || p);
       const a = document.createElement("a"); a.href = URL.createObjectURL(r.data); a.download = p.split("/").pop() || "arquivo"; a.click(); URL.revokeObjectURL(a.href);
     } catch (e) { fail(e); } finally { setBusy(""); }
   };
@@ -114,10 +186,10 @@ export function FilePanel({ f }) {
     for (const file of files) {
       setBusy(file.name);
       const fd = new FormData(); fd.append("path", dest); fd.append("file", file);
-      try { const r = await api.post(`/sftp/${s.sid}/upload`, fd); toast.success(`${file.name} → ${r.data.path}`); } catch (e) { fail(e); }
+      try { const r = await xf.upload(fd, file.name, file.size); toast.success(`${file.name} → ${r.data.path}`); } catch (e) { fail(e); }
     }
     setBusy("");
-    if (mode === "sftp") list(path);
+    if (listing) list(path);
   };
   const act = async (fn, ok) => { try { await fn(); if (ok) toast.success(ok); list(path); } catch (e) { fail(e); } };
   const mkdir = () => { const n = window.prompt("Nome da pasta"); if (n) act(() => api.post(`/sftp/${s.sid}/mkdir`, { path: join(path, n) })); };
@@ -126,8 +198,8 @@ export function FilePanel({ f }) {
   if (!mode) return null;
   const down = s.state !== "on";
   return (
-    <div className="w-80 md:w-96 shrink-0 border-l border-line bg-panel flex flex-col min-h-0" data-testid={`files-panel-${f.device.id}`}
-         onDragOver={e => e.preventDefault()} onDrop={e => { e.preventDefault(); if (!down && e.dataTransfer.files.length) upload([...e.dataTransfer.files], mode === "sftp" ? `${path.replace(/\/+$/, "")}/` : scpPath); }}>
+    <div className={`${wide ? "flex-1 min-w-0" : "w-80 md:w-96 shrink-0 border-l"} border-line bg-panel flex flex-col min-h-0`} data-testid={`files-panel-${f.device.id}`}
+         onDragOver={e => e.preventDefault()} onDrop={e => { e.preventDefault(); if (!down && e.dataTransfer.files.length) upload([...e.dataTransfer.files], listing ? `${path.replace(/\/+$/, "")}/` : scpPath); }}>
       <div className="flex items-center gap-2 px-3 py-2 border-b border-line">
         <span className={`text-[11px] font-mono font-semibold px-1.5 rounded border ${down ? "border-red-500/50 text-red-300" : "border-emerald-500/50 text-emerald-300"}`}>{mode.toUpperCase()}</span>
         <span className="text-xs text-slate-400 truncate flex-1">{down ? "desconectado" : f.device.name}</span>
@@ -135,7 +207,7 @@ export function FilePanel({ f }) {
           : <button onClick={() => f.close(mode)} title="Desconectar" className="text-slate-500 hover:text-red-300"><Unplug className="w-4 h-4" /></button>}
         <button onClick={() => f.setOpen(null)} title="Esconder (a sessão continua)" className="text-slate-500 hover:text-slate-200" data-testid="files-hide"><PanelRightClose className="w-4 h-4" /></button>
       </div>
-      {mode === "sftp" ? (<>
+      {listing ? (<>
         <div className="flex items-center gap-1 px-2 py-1.5 border-b border-line">
           <button onClick={() => list(parent(path))} disabled={down} className="text-slate-400 hover:text-slate-100 p-1" title="Pasta acima"><ArrowUp className="w-4 h-4" /></button>
           <input value={path} onChange={e => setPath(e.target.value)} onKeyDown={e => e.key === "Enter" && list(path)} disabled={down}
@@ -159,7 +231,7 @@ export function FilePanel({ f }) {
               </span>
             </div>))}
         </div>
-        <div className="px-3 py-1.5 border-t border-line text-[11px] text-slate-500">{busy && busy !== "ls" ? `transferindo ${busy}…` : "duplo clique: abre pasta / baixa arquivo · arraste arquivos para enviar"}</div>
+        {xf.x ? <XferBar x={xf.x} /> : <div className="px-3 py-1.5 border-t border-line text-[11px] text-slate-500">{busy && busy !== "ls" ? `transferindo ${busy}…` : "duplo clique: abre pasta / baixa arquivo · arraste arquivos para enviar"}</div>}
       </>) : (
         <div className="p-3 space-y-3 text-sm" data-testid="files-scp">
           <p className="text-xs text-slate-500">SCP não lista pastas: informe o caminho no equipamento.</p>
@@ -174,7 +246,7 @@ export function FilePanel({ f }) {
             <input ref={inp} type="file" className="hidden" onChange={e => { upload([...e.target.files], scpPath.trim()); e.target.value = ""; }} />
           </div>
           <p className="text-[11px] text-slate-500">Para enviar mantendo o nome do arquivo, termine o caminho com "/" (ex.: cfcard:/).</p>
-          {busy && <div className="text-xs text-slate-400 flex items-center gap-1"><Loader2 className="w-3.5 h-3.5 animate-spin" />transferindo {busy}…</div>}
+          {xf.x ? <div className="-mx-3"><XferBar x={xf.x} /></div> : busy && <div className="text-xs text-slate-400 flex items-center gap-1"><Loader2 className="w-3.5 h-3.5 animate-spin" />transferindo {busy}…</div>}
         </div>
       )}
     </div>
