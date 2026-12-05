@@ -168,6 +168,7 @@ export default function Devices() {
   };
 
   const allTags = Array.from(new Set(devices.flatMap(d => d.tags || []))).sort();
+  const tagCount = devices.reduce((acc, d) => { (d.tags || []).forEach(t => { acc[t] = (acc[t] || 0) + 1; }); return acc; }, {});
   const filtered = useMemo(() => devices.filter(d => {
     const ql = q.toLowerCase();
     const matchQ = !q || d.name.toLowerCase().includes(ql) || d.host.includes(q) || (d.description || "").toLowerCase().includes(ql);
@@ -299,14 +300,21 @@ export default function Devices() {
           <Input placeholder="Buscar por nome ou IP..." data-testid="search-devices-input" value={q} onChange={(e) => setQ(e.target.value)}
                  className="pl-9 w-full md:w-72 bg-surface border-line font-mono text-sm" />
         </div>
-        <div className="flex gap-2 flex-wrap">
-          <Badge onClick={() => setTagFilter("")} data-testid="tag-filter-all"
-            className={`cursor-pointer ${!tagFilter ? "bg-brand text-onbrand" : "bg-surface text-slate-300 border-line"}`}>Todas</Badge>
-          {allTags.map(t => (
-            <Badge key={t} onClick={() => setTagFilter(t)} data-testid={`tag-filter-${t}`}
-              className={`cursor-pointer ${tagFilter === t ? "bg-brand text-onbrand" : "bg-surface text-slate-300 border-line"}`}>{t}</Badge>
-          ))}
-        </div>
+        {allTags.length > 0 && (
+          <Select value={tagFilter || "__all"} onValueChange={v => setTagFilter(v === "__all" ? "" : v)}>
+            <SelectTrigger data-testid="tag-filter" aria-label="Filtrar por grupo"
+              className={`h-9 w-auto min-w-[11rem] gap-2 rounded-full px-4 text-sm ${tagFilter ? "border-brand bg-brand/15 text-slate-100" : "border-line bg-surface text-slate-200"}`}>
+              <span className="text-[11px] font-semibold tracking-wide text-slate-400">GRUPO</span>
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent className="max-h-80">
+              <SelectItem value="__all" data-testid="tag-filter-all">Todos <span className="text-slate-500">({devices.length})</span></SelectItem>
+              {allTags.map(t => (
+                <SelectItem key={t} value={t} data-testid={`tag-filter-${t}`}>{t} <span className="text-slate-500">({tagCount[t] || 0})</span></SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
+        )}
         <div className="flex gap-1 md:ml-auto overflow-x-auto" data-testid="status-filter">
           {[["", "Todos"], ["online", "Online"], ["offline", "Offline"], ["unknown", "Sem status"], ...(devices.some(d => d.no_alert) ? [["muted", `Sem alarme (${devices.filter(d => d.no_alert).length})`]] : [])].map(([v, l]) => (
             <button key={v || "all"} onClick={() => setStatusFilter(v)} data-testid={`status-filter-${v || "all"}`}
