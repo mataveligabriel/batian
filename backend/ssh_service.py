@@ -9,15 +9,16 @@ from typing import Dict, Optional, List
 import asyncssh
 
 # device types that usually only speak old kex/ciphers
-LEGACY_TYPES = {"mikrotik", "cisco", "huawei", "juniper", "ubiquiti", "datacom", "zte", "fiberhome", "other"}
+LEGACY_TYPES = {"mikrotik", "cisco", "huawei", "juniper", "ubiquiti", "datacom", "zte", "fiberhome", "a10", "other"}
 # device types without a proper "exec" channel -> run commands inside an interactive shell
-SHELL_EXEC_TYPES = {"cisco", "huawei", "juniper", "datacom", "zte", "mikrotik", "fiberhome"}
+SHELL_EXEC_TYPES = {"cisco", "huawei", "juniper", "datacom", "zte", "mikrotik", "fiberhome", "a10"}
 # commands sent before batch commands in shell mode to disable pagination
 PAGINATION_OFF = {
     "cisco": "terminal length 0",
     "huawei": "screen-length 0 temporary",
     "datacom": "paginate false\nterminal length 0",   # DmOS usa "paginate false"; os Datacom antigos, "terminal length 0"
     "zte": "terminal length 0",
+    "a10": "terminal length 0",
     "juniper": "set cli screen-length 0",
 }
 

@@ -1,0 +1,131 @@
+<NOME-DO-BNG>                        display access-user username clienteteste verbose
+  -------------------------------------------------------------------
+Basic:
+  User access index             : 63723
+  State                         : Used
+  User name                     : clienteteste
+  Domain name                   : pppoe-server
+  User backup state             : No
+  RUI user state                : -
+  User access interface         : Eth-Trunk2.1165
+  User access physical interface: 100GE0/5/0
+  User access PeVlan/CeVlan     : 34/-
+  User access slot              : 0
+  User MAC                      : aaaa-bbbb-cccc
+  User IP address               : 100.64.0.10
+  User IP netmask               : 255.255.255.255
+  User gateway address          : 100.64.0.1
+  User Primary-DNS              : 192.0.2.53
+  User Secondary-DNS            : 192.0.2.54
+  User IPv6 InterfaceID         : AAAA-BBFF-FEBB-CCCC
+  User IPv6 linkLocal address   : FE80::AAAA:BBFF:FEBB:CCCC
+  User IPv6 PD Prefix           : 2001:DB8:AA00::/56
+  IPv6 DUID                     : 00030001AAAABBBBCCCC
+  User IPv6 Primary-DNS         : 2001:DB8::53
+  User IPv6 Secondary-DNS       : 2001:DB8::54
+  User Authen IP Type           : ipv4/ipv6/ipv6-pd
+  User Basic IP Type            : ipv4/-/-
+  IPv6 address assignment mode    : -
+  RA link-prefix                  : Disable
+  IPv6CP Assign Interfaceid     : Disable
+  Coa-zero-lease                : No
+  User IPv6 lease               : 2026-12-05 07:01:00---2026-12-08 07:01:00
+  Remain IPv6 lease(sec)        : 238317
+  User access type              : PPPoE
+  User authentication type      : PPP authentication
+  Agent-Circuit-Id              : -
+  Agent-Remote-Id               : -
+  Access-line-id Information(pppoe+): -
+  Access start time             : 2026-12-05 07:00:56
+  User-Group                    : -
+  Next-hop                      : -
+  Policy-route-IPV6-address     : -
+
+AAA:
+  RADIUS-server-template        : radius-template
+  Server-template of second acct: -
+  Current authen method         : RADIUS authentication
+  Authen result                 : Success
+  Current author method         : Idle
+  Author result                 : Success
+  Action flag                   : Idle
+  Authen state                  : Authed
+  Author state                  : Idle
+  Configured accounting method  : RADIUS accounting
+  Quota-out                     : Offline
+  Current accounting method     : RADIUS accounting
+  Realtime-accounting-switch            : Open
+  Realtime-accounting-interval(sec)     : 1200      (Radius)
+  Realtime-accounting-send-update       : Yes
+  Realtime-accounting-traffic-update    : Yes
+  Accounting start time         : 2026-12-05 07:01:06
+  Online time (h:min:sec)       : 05:47:58
+  Accounting state              : Accounting
+  Accounting session ID         : BNG0000000000000000862e37AAAQjx
+  MTU                           : 1492
+  IPv6 MTU                      : 1492
+  MRU                           : 1492
+  Idle-cut direction            : Both
+  Idle-cut-data (time,rate,idle): 0 sec, 60 kbyte/min, 0 min 0 sec
+  Realtime speed                : 9 kbyte/min
+  Realtime speed inbound        : 5 kbyte/min
+  Realtime speed outbound       : 4 kbyte/min
+  Calling-station-id            : aa:aa:bb:bb:cc:cc
+  Account-copy-group: FLOW
+    Template: flow-blind                           Interval: 2 min
+
+Dot1X:
+  User MSIDSN name              : -
+  EAP user                      : No
+  MD5 end                       : No
+
+VPN&Policy-route:
+  Vpn-Instance                  : -
+  IPv6 Vpn-Instance             : -
+
+Multicast Service:
+  Multicast-profile             : -
+  Multicast-profile-ipv6        : -
+  Max Multicast List Number     : 4
+  IGMP enable                   : Yes
+  PIM-SM enable                 : No
+  PIM-SM-V6 enable              : No
+
+ACL&QoS:
+  Link bandwidth auto adapt     : Disable
+  UpPriority                    : Unchangeable
+  DownPriority                  : Unchangeable
+
+Flow Statistic:
+  If flow info contain l2-head  : Yes
+  Flow-Statistic-Up             : Yes
+  Flow-Statistic-Down           : Yes
+  Up packets number(high,low)   : (0,99096)
+  Up bytes number(high,low)     : (0,24972091)
+  Down packets number(high,low) : (0,162647)
+  Down bytes number(high,low)   : (0,150444349)
+  IPV6 Up packets number(high,low)     : (0,0)
+  IPV6 Up bytes number(high,low)       : (0,0)
+  IPV6 Down packets number(high,low)   : (0,0)
+  IPV6 Down bytes number(high,low)     : (0,0)
+
+Dslam information :
+  Circuit ID                       :-
+  Remote ID                        :-
+  Actual datarate upstream         :0(Kbps)
+  Actual datarate downstream       :0(Kbps)
+  Min datarate upstream            :0(Kbps)
+  Min datarate downstream          :0(Kbps)
+  Attainable datarate upstream     :0(Kbps)
+  Attainable datarate downstream   :0(Kbps)
+  Max datarate upstream            :0(Kbps)
+  Max datarate downstream          :0(Kbps)
+  Min lowpower datarate upstream   :0(Kbps)
+  Min lowpower datarate downstream :0(Kbps)
+  Max delay upstream               :0(s)
+  Max delay downstream             :0(s)
+  Actual delay upstream            :0(s)
+  Actual delay downstream          :0(s)
+  Access loop encapsulation        :0x000000
+  -------------------------------------------------------------------
+Are you sure to display some information? [Y/N]:   y

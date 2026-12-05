@@ -4,7 +4,7 @@ export const MODULES = [
   { key: "incidents", label: "Incidentes", path: "/incidents", desc: "alarmes da rede (Zabbix, LibreNMS, BastiON) e incidentes de segurança do SOC; reconhecer e resolver" },
   { key: "ipam", label: "Inventário e IPAM", path: "/ipam", desc: "prefixos, IPs em uso, blocos livres, inventário e NetBox" },
   { key: "compliance", label: "Conformidade", path: "/compliance", desc: "regras de configuração e inventário de firmware" },
-  { key: "gpon", label: "GPON", path: "/gpon", desc: "sinal e estado das ONUs, queda em massa, busca do cliente" },
+  { key: "gpon", label: "Rede de Acesso (GPON e Ficha do cliente)", path: "/gpon", desc: "sinal e estado das ONUs, queda em massa, ficha do cliente com diagnóstico (OLT + PPPoE)" },
   { key: "bgpmon", label: "Monitor BGP", path: "/bgp-monitor", desc: "sessões BGP e sequestro/vazamento dos prefixos" },
   { key: "bgpdoc", label: "Documentação BGP", path: "/bgp-doc", desc: "grupos, communities, prefixos, pares e config BGP padrão" },
   { key: "avail", label: "Mapa de disponibilidade", path: "/disponibilidade", desc: "mapas e submapas que ficam vermelhos quando o equipamento para de responder ao ping" },
@@ -33,7 +33,7 @@ export const MODULES = [
   { key: "assistant", label: "Assistente IA", path: null, desc: "chat e voz (consulta e propõe comandos)" },
 ];
 export const ALL_KEYS = MODULES.map(m => m.key);
-export const PATH_MODULE = { ...Object.fromEntries(MODULES.filter(m => m.path).map(m => [m.path, m.key])), "/soc/incidents": "incidents", "/kmz": "maps" };
+export const PATH_MODULE = { ...Object.fromEntries(MODULES.filter(m => m.path).map(m => [m.path, m.key])), "/soc/incidents": "incidents", "/kmz": "maps", "/acesso/cliente": "gpon" };
 
 // combinações prontas para começar
 export const PRESETS = [

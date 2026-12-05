@@ -1,0 +1,6 @@
+NOME-DO-CGNAT#show cgnv6 lsn user-quota-sessions inside-user 100.64.0.7
+LSN User-Quota Sessions:
+Inside Address  NAT Address     ICMP  UDP   TCP   Session  UDP Session  TCP Session  Pool       LID  Flag
+---------------------------------------------------------------------------------------------------------
+100.64.0.7      198.51.100.90   1     2048  2048  460      274          185          LSN1-LID1  1    -
+Total User-Quota Sessions: 1

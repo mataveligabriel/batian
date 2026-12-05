@@ -8,9 +8,10 @@ import { Badge } from "@/components/ui/badge";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter } from "@/components/ui/dialog";
 import { ModulePicker } from "@/components/ModulePicker";
+import { OpsPicker } from "@/components/OpsPicker";
 import { modulesSummary } from "@/lib/modules";
 import { toast } from "sonner";
-import { UserPlus, Trash2, Pencil, Eye, ArrowLeftRight, Loader2, Network, Gauge, ShieldCheck, ShieldAlert, ShieldOff, XCircle } from "lucide-react";
+import { UserPlus, Trash2, Pencil, Eye, ArrowLeftRight, Loader2, Network, Gauge, ShieldCheck, ShieldAlert, ShieldOff, XCircle, FileUp, Download } from "lucide-react";
 import { TransferDialog } from "@/components/TransferDialog";
 import { useAuth } from "@/context/AuthContext";
 
@@ -147,12 +148,14 @@ export default function Users() {
 
   const load = async () => setUsers((await api.get("/users")).data);
   const [editing, setEditing] = useState(null);
-  const [editForm, setEditForm] = useState({ name: "", role: "operator", password: "", modules: null, incidents_scope: "own", nets: "", login_mode: "default" });
-  const openEdit = (u) => { setEditing(u); setEditForm({ name: u.name, role: u.role, password: "", modules: Array.isArray(u.modules) ? u.modules : null,
+  const [editForm, setEditForm] = useState({ name: "", role: "operator", password: "", modules: null, op_tags: [], incidents_scope: "own", nets: "", login_mode: "default" });
+  const [importing, setImporting] = useState(false);
+  const openEdit = (u) => { setEditing(u); setEditForm({ name: u.name, role: u.role, password: "", modules: Array.isArray(u.modules) ? u.modules : null, op_tags: u.op_tags || [],
     incidents_scope: u.incidents_scope || "own", nets: (u.incident_nets || []).join("\n"), login_mode: u.login_mode || "default" }); };
   const saveEdit = async () => {
     try {
       const { data } = await api.put(`/users/${editing.id}`, { name: editForm.name, role: editForm.role, password: editForm.password || null, login_mode: editForm.login_mode,
+        op_tags: editForm.role === "admin" ? [] : editForm.op_tags,
         incidents_scope: editForm.incidents_scope, incident_nets: editForm.nets.split(/[\s,;]+/).map(x => x.trim()).filter(Boolean),
         ...(editForm.role === "operator" ? (editForm.modules ? { modules: editForm.modules } : { modules_all: true }) : {}) });
       toast.success(editForm.password ? "Usuário atualizado e senha redefinida" : "Usuário atualizado");
@@ -166,7 +169,7 @@ export default function Users() {
   const save = async () => {
     if (!form.email || !form.password || !form.name) return toast.error("Preencha todos os campos");
     try {
-      const { data } = await api.post("/users", { ...form, modules: form.role === "operator" ? form.modules : null });
+      const { data } = await api.post("/users", { ...form, modules: form.role === "operator" ? form.modules : null, op_tags: form.role === "operator" ? (form.op_tags || []) : [] });
       toast.success("Usuário criado"); setForm(empty); setOpen(false); load();
       if (data.role === "viewer") setAccess(data);   // já escolhe o que ele vai ver
     } catch (e) { toast.error(formatApiError(e)); }
@@ -189,9 +192,14 @@ export default function Users() {
         <div>
           <h1 className="font-heading text-2xl sm:text-[1.75rem] font-semibold tracking-tight text-slate-100 mt-1">Usuários</h1>
         </div>
-        <Button onClick={() => setOpen(true)} data-testid="add-user-btn" className="bg-brand hover:bg-brand-strong">
-          <UserPlus className="w-4 h-4 mr-2" /> Novo Usuário
-        </Button>
+        <div className="flex gap-2">
+          <Button variant="outline" onClick={() => setImporting(true)} data-testid="import-users-btn" className="border-line text-slate-200">
+            <FileUp className="w-4 h-4 mr-2" /> Importar (CSV)
+          </Button>
+          <Button onClick={() => setOpen(true)} data-testid="add-user-btn" className="bg-brand hover:bg-brand-strong">
+            <UserPlus className="w-4 h-4 mr-2" /> Novo Usuário
+          </Button>
+        </div>
       </div>
       <SecurityCard onChanged={load} />
       <OrphansCard key={orphKey} />
@@ -216,6 +224,7 @@ export default function Users() {
                   <Badge className={(ROLE[u.role] || ROLE.operator).cls}>{(ROLE[u.role] || ROLE.operator).label}</Badge>
                   {u.role === "viewer" && <span className="ml-2 text-[10px] font-mono text-slate-500">{(u.view_maps || []).length} mapa(s) · {(u.view_dashboards || []).length} dash</span>}
                   {modulesSummary(u) && <span className="ml-2 text-[11px] text-slate-400" data-testid={`user-modules-${u.id}`}>{modulesSummary(u)}</span>}
+                  {u.role !== "admin" && u.op_tags?.length > 0 && <span className="ml-2 text-[11px] text-sky-300" data-testid={`user-ops-${u.id}`}>operações: {u.op_tags.join(", ")}</span>}
                   {LOGIN_MODE[u.login_mode] && <span className="ml-2 text-[10px] px-1.5 py-0.5 rounded border border-brand/40 text-brand-soft" data-testid={`user-login-${u.id}`}>{LOGIN_MODE[u.login_mode]}</span>}
                 </td>
                 <td className="px-4 py-3" data-testid={`user-2fa-${u.id}`}>
@@ -267,6 +276,7 @@ export default function Users() {
               </Select>
             </div>
             {editForm.role === "operator" && <ModulePicker value={editForm.modules} onChange={(m) => setEditForm({ ...editForm, modules: m })} />}
+            {editForm.role === "operator" && <OpsPicker value={editForm.op_tags} onChange={(v) => setEditForm({ ...editForm, op_tags: v })} />}
             {editForm.role === "operator" && (
               <div className="rounded-md border border-line p-3 space-y-2" data-testid="edit-user-incidents">
                 <Label>Incidentes que ele vê</Label>
@@ -309,6 +319,7 @@ export default function Users() {
         </DialogContent>
       </Dialog>
 
+      {importing && <ImportUsersDialog onClose={(done) => { setImporting(false); if (done) load(); }} />}
       <DeleteUserDialog target={delTarget} onClose={(done) => { setDelTarget(null); if (done) { load(); setOrphKey(k => k + 1); } }} />
       <AccessDialog target={access} onClose={() => { setAccess(null); load(); }} />
       <TransferDialog open={!!transfer} onOpenChange={(v) => !v && setTransfer(null)} peer={transfer} />
@@ -328,6 +339,7 @@ export default function Users() {
               </Select>
             </div>
             {form.role === "operator" && <ModulePicker value={form.modules} onChange={(m) => setForm({ ...form, modules: m })} />}
+            {form.role === "operator" && <OpsPicker value={form.op_tags || []} onChange={(v) => setForm({ ...form, op_tags: v })} />}
           </div>
           <DialogFooter>
             <Button variant="ghost" onClick={() => setOpen(false)}>Cancelar</Button>
@@ -421,5 +433,72 @@ function OrphansCard() {
         ))}
       </div>
     </Card>
+  );
+}
+
+
+/** Importar vários usuários de uma planilha CSV: confere tudo antes de criar; senhas geradas aparecem uma única vez. */
+function ImportUsersDialog({ onClose }) {
+  const [text, setText] = useState("");
+  const [pv, setPv] = useState(null);
+  const [done, setDone] = useState(null);
+  const [busy, setBusy] = useState(false);
+  const run = async (dry) => {
+    setBusy(true);
+    try {
+      const { data } = await api.post("/users/import", { csv: text, dry_run: dry });
+      if (dry || data.dry_run) setPv(data); else { setDone(data.created); toast.success(`${data.created.length} usuário(s) criado(s)`); }
+    } catch (e) { toast.error(formatApiError(e)); } finally { setBusy(false); }
+  };
+  const template = async () => {
+    try {
+      const r = await api.get("/users/import/template", { responseType: "blob" });
+      const a = document.createElement("a"); a.href = URL.createObjectURL(r.data); a.download = "bastion-usuarios-modelo.csv"; a.click(); URL.revokeObjectURL(a.href);
+    } catch (e) { toast.error(formatApiError(e)); }
+  };
+  const readFile = (f) => { if (f) f.text().then(t => { setText(t); setPv(null); }); };
+  const copyPw = () => { const t = done.filter(d => d.password).map(d => `${d.email};${d.password}`).join("\n"); navigator.clipboard?.writeText(t).then(() => toast.success("Copiado")); };
+  return (
+    <Dialog open onOpenChange={(v) => !v && onClose(!!done)}>
+      <DialogContent className="bg-surface border-line text-slate-100 max-w-3xl max-h-[92vh] overflow-y-auto" data-testid="import-users-dialog">
+        <DialogHeader><DialogTitle>Importar usuários (CSV)</DialogTitle></DialogHeader>
+        {!done ? (
+          <div className="space-y-3">
+            <div className="text-sm text-slate-300">Uma linha por usuário com <span className="font-mono text-xs">nome; email; perfil; modulos; operacoes; senha</span>.
+              Perfil: admin, operador ou view. Módulos e operações separados por <span className="font-mono">|</span> (vazio = todos/todas). Senha vazia: o BastiON gera e mostra uma única vez.</div>
+            <div className="flex gap-2 flex-wrap">
+              <Button size="sm" variant="outline" onClick={template} className="h-8 border-line text-slate-200"><Download className="w-3.5 h-3.5 mr-1" />Baixar modelo</Button>
+              <label className="h-8 px-3 rounded-md border border-line text-sm text-slate-200 flex items-center gap-1 cursor-pointer hover:border-line2"><FileUp className="w-3.5 h-3.5" />Escolher arquivo
+                <input type="file" accept=".csv,.txt" className="hidden" onChange={e => { readFile(e.target.files?.[0]); e.target.value = ""; }} data-testid="import-users-file" /></label>
+            </div>
+            <textarea value={text} onChange={e => { setText(e.target.value); setPv(null); }} rows={6} placeholder={"nome;email;perfil;modulos;operacoes;senha\nNOME DO USUÁRIO;usuario@empresa.com.br;operador;gpon|terminal;FLEX;"}
+                      className="w-full rounded-md bg-sunken border border-line p-2 text-xs font-mono text-slate-100" data-testid="import-users-text" />
+            {pv && (
+              <div className="rounded-md border border-line max-h-72 overflow-y-auto">
+                <table className="w-full text-xs"><thead><tr className="text-slate-500 text-left"><th className="font-normal p-1.5">Linha</th><th className="font-normal">Usuário</th><th className="font-normal">Perfil</th><th className="font-normal">Módulos</th><th className="font-normal">Operações</th><th className="font-normal">Situação</th></tr></thead>
+                  <tbody>{pv.rows.map(r => (
+                    <tr key={r.line} className="border-t border-line/60 align-top"><td className="p-1.5 text-slate-500">{r.line}</td><td className="text-slate-200">{r.name}<span className="block text-slate-500">{r.email}</span></td>
+                      <td>{r.role}</td><td className="text-slate-300">{r.modules ? r.modules.join(", ") : "todos"}</td><td className="text-slate-300">{r.op_tags?.length ? r.op_tags.join(", ") : "todas"}</td>
+                      <td className={r.errors?.length ? "text-red-300" : "text-emerald-300"}>{r.errors?.length ? r.errors.join("; ") : r.generated ? "ok (senha gerada)" : "ok"}</td></tr>))}</tbody></table>
+              </div>
+            )}
+          </div>
+        ) : (
+          <div className="space-y-2">
+            <div className="text-sm text-emerald-300">{done.length} usuário(s) criado(s).</div>
+            {done.some(d => d.password) && <>
+              <div className="text-sm text-amber-200">Senhas geradas: aparecem só agora. Passe a cada pessoa e peça para trocar no primeiro acesso.</div>
+              <pre className="rounded bg-sunken border border-line p-2 text-xs font-mono text-slate-200 max-h-60 overflow-auto">{done.filter(d => d.password).map(d => `${d.email}  ${d.password}`).join("\n")}</pre>
+              <Button size="sm" variant="outline" onClick={copyPw} className="h-8 border-line text-slate-200">Copiar</Button>
+            </>}
+          </div>
+        )}
+        <DialogFooter>
+          <Button variant="ghost" onClick={() => onClose(!!done)}>{done ? "Fechar" : "Cancelar"}</Button>
+          {!done && (!pv ? <Button onClick={() => run(true)} disabled={!text.trim() || busy} className="bg-brand hover:bg-brand-strong" data-testid="import-users-check">{busy && <Loader2 className="w-4 h-4 mr-1 animate-spin" />}Conferir</Button>
+            : <Button onClick={() => run(false)} disabled={!pv.ok || busy} className="bg-brand hover:bg-brand-strong" data-testid="import-users-run">{busy && <Loader2 className="w-4 h-4 mr-1 animate-spin" />}{pv.ok ? `Criar ${pv.rows.length} usuário(s)` : "Corrija as linhas em vermelho"}</Button>)}
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
   );
 }

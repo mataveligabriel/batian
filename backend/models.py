@@ -20,6 +20,7 @@ class UserCreate(BaseModel):
     name: str
     role: str = "operator"  # 'admin' | 'operator'
     modules: Optional[List[str]] = None   # módulos liberados (operador); None = todos
+    op_tags: Optional[List[str]] = None   # operações (tags) que ele enxerga; vazio/None = todas
 
 
 class UserUpdate(BaseModel):
@@ -31,6 +32,7 @@ class UserUpdate(BaseModel):
     incidents_scope: Optional[str] = None  # "own" = só os incidentes dos equipamentos/redes dele | "all" = todos
     incident_nets: Optional[List[str]] = None  # redes (CIDR) dele: alarme com IP dentro aparece para ele
     login_mode: Optional[str] = None      # default | both | sso | password (login único x senha, por usuário)
+    op_tags: Optional[List[str]] = None   # operações (tags); [] = todas
 
 
 class ChangePasswordPayload(BaseModel):
@@ -81,7 +83,7 @@ class Agent(AgentCreate):
 
 
 # ---------- Devices ----------
-DEVICE_TYPES = ["linux", "mikrotik", "cisco", "huawei", "juniper", "ubiquiti", "datacom", "zte", "fiberhome", "other"]
+DEVICE_TYPES = ["linux", "mikrotik", "cisco", "huawei", "juniper", "ubiquiti", "datacom", "zte", "fiberhome", "a10", "other"]
 
 
 class DeviceCreate(BaseModel):

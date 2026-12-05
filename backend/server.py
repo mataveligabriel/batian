@@ -72,6 +72,8 @@ import sla as slamod
 import maint as maintmod
 import bgpmon as bgpmod
 import gpon as gponmod
+import accessdiag
+import cgnat as cgnmod
 import compliance as compmod
 import ipam as ipammod
 import shlex
@@ -658,10 +660,53 @@ async def create_user(payload: UserCreate, _: dict = Depends(require_admin)):
     }
     if payload.modules is not None and doc["role"] == "operator":
         doc["modules"] = auth_mod.clean_modules(payload.modules)
+    if payload.op_tags and doc["role"] != "admin":
+        doc["op_tags"] = clean_op_tags(payload.op_tags)
     await db.users.insert_one(doc)
     doc.pop("password_hash")
     doc.pop("_id", None)
     return doc
+
+
+class UsersImportIn(BaseModel):
+    csv: str
+    dry_run: bool = True
+
+
+@api.get("/users/import/template")
+async def users_import_template(_: dict = Depends(require_admin)):
+    import userimport
+    return Response(content=userimport.TEMPLATE.encode("utf-8-sig"), media_type="text/csv",
+                    headers={"Content-Disposition": 'attachment; filename="bastion-usuarios-modelo.csv"'})
+
+
+@api.post("/users/import")
+async def users_import(body: UsersImportIn, current: dict = Depends(require_admin)):
+    """Cria vários usuários de uma planilha (perfil, módulos e operações por linha). Senha vazia: gera e mostra uma vez."""
+    import userimport
+    if len(body.csv) > 500_000:
+        raise HTTPException(400, "Planilha grande demais (máx. 500 kB)")
+    existing = {u["email"] async for u in db.users.find({}, {"_id": 0, "email": 1})}
+    rows = userimport.parse(body.csv, auth_mod.MODULES, existing)
+    if not rows:
+        raise HTTPException(400, "Planilha vazia")
+    bad = [r for r in rows if r.get("errors")]
+    preview = [{k: r.get(k) for k in ("line", "name", "email", "role", "modules", "op_tags", "generated", "errors")} for r in rows]
+    if body.dry_run or bad:
+        return {"dry_run": True, "rows": preview, "ok": not bad}
+    now = datetime.now(timezone.utc).isoformat()
+    created = []
+    for r in rows:
+        doc = {"id": os.urandom(8).hex(), "email": r["email"], "password_hash": hash_password(r["password"]), "name": r["name"][:80],
+               "role": r["role"], "created_at": now, "created_by": current.get("email")}
+        if r["modules"] is not None:
+            doc["modules"] = auth_mod.clean_modules(r["modules"])
+        if r["op_tags"]:
+            doc["op_tags"] = clean_op_tags(r["op_tags"])
+        await db.users.insert_one(doc)
+        created.append({"email": r["email"], "name": doc["name"], "role": r["role"], **({"password": r["password"]} if r["generated"] else {})})
+    logger.info("%s importou %d usuários", current.get("email"), len(created))
+    return {"dry_run": False, "created": created}
 
 
 @api.put("/users/{user_id}")
@@ -689,6 +734,12 @@ async def update_user(user_id: str, payload: UserUpdate, current: dict = Depends
             unset["modules"] = ""                       # todos os módulos (ou papel que não usa a lista)
     elif payload.modules is not None:
         update["modules"] = auth_mod.clean_modules(payload.modules)
+    if payload.op_tags is not None:
+        ops = clean_op_tags(payload.op_tags)
+        if ops and (update.get("role") or u.get("role")) != "admin":
+            update["op_tags"] = ops
+        elif "op_tags" in u:
+            unset["op_tags"] = ""
     if payload.login_mode is not None:
         if payload.login_mode not in ssomod.LOGIN_MODES:
             raise HTTPException(status_code=400, detail="Modo de login inválido")
@@ -1268,6 +1319,26 @@ def _scope(user: dict) -> dict:
     return {"owner_id": user["id"]}
 
 
+def clean_op_tags(tags) -> List[str]:
+    return list(dict.fromkeys(t.strip()[:40] for t in (tags or []) if isinstance(t, str) and t.strip()))[:30]
+
+
+def _op_tags(user: dict) -> Optional[List[str]]:
+    """Operações (tags) que o usuário enxerga. None = sem restrição (ADM ou operador sem lista)."""
+    if user.get("role") == "admin":
+        return None
+    return user.get("op_tags") or None
+
+
+def _op_ok(user: dict, dev: dict, tag: str = "") -> bool:
+    """O equipamento pertence às operações do usuário (e à aba escolhida, se houver)."""
+    tags = set(dev.get("tags") or [])
+    ops = _op_tags(user)
+    if ops is not None and not tags & set(ops):
+        return False
+    return not tag or tag in tags
+
+
 def _is_viewer(user: dict) -> bool:
     return user.get("role") == "viewer"
 
@@ -1287,7 +1358,7 @@ async def _check_view_device(user: dict, device_id: str):
 
 async def _get_device_for(user: dict, device_id: str) -> dict:
     d = await db.devices.find_one({"id": device_id, **_scope(user)}, {"_id": 0})
-    if not d:
+    if not d or not _op_ok(user, d):
         raise HTTPException(status_code=404, detail="Equipamento não encontrado")
     return d
 
@@ -1298,7 +1369,10 @@ async def list_devices(user: dict = Depends(get_current_user)):
         ids = await _viewer_device_ids(user)
         return await db.devices.find({"id": {"$in": list(ids)}}, {"_id": 0, "id": 1, "name": 1, "host": 1, "status": 1,
                                                                    "latency_ms": 1, "device_type": 1}).to_list(5000)
-    docs = await db.devices.find(_scope(user), {"_id": 0}).to_list(50000)
+    q = _scope(user)
+    if _op_tags(user):
+        q = {**q, "tags": {"$in": _op_tags(user)}}
+    docs = await db.devices.find(q, {"_id": 0}).to_list(50000)
     return [_public(d) for d in docs]
 
 
@@ -1307,6 +1381,9 @@ async def create_device(payload: DeviceCreateRequest, user: dict = Depends(get_c
     raw = payload.model_dump()
     src_id = raw.pop("copy_password_from", None)
     data = _normalize_device(_apply_secret(raw, None), user)
+    ops = _op_tags(user)
+    if ops and not set(data.get("tags") or []) & set(ops):       # operador limitado a operações: o equipamento nasce na operação dele
+        data["tags"] = list(dict.fromkeys((data.get("tags") or []) + [ops[0]]))
     if src_id and not payload.password and not payload.clear_password:
         src = await _get_device_for(user, src_id)  # 404 se não for do usuário
         data["password"] = src.get("password", "")
@@ -9724,6 +9801,11 @@ async def sso_callback(pid: str, request: Request, code: str = "", state: str = 
                 raise ssomod.SsoError(f"{email} não tem usuário no BastiON — peça ao administrador")
             user = {"id": os.urandom(8).hex(), "email": email, "name": who["name"] or email.split("@")[0], "role": mapped or prov["default_role"],
                     "password_hash": hash_password(os.urandom(24).hex()), "sso": pid, "created_at": datetime.now(timezone.utc).isoformat()}
+            if user["role"] == "operator" and prov.get("default_modules"):
+                user["modules"] = auth_mod.clean_modules(prov["default_modules"])
+            ops = ssomod.ops_from_groups(prov, groups) or prov.get("default_op_tags") or []
+            if ops and user["role"] != "admin":
+                user["op_tags"] = clean_op_tags(ops)
             await db.users.insert_one(dict(user))
             logger.info("Usuário %s criado pelo login único (%s)", email, pid)
         elif mapped and mapped != user.get("role"):
@@ -15547,6 +15629,7 @@ async def _gpon_cycle(olt_id: str, cfg: dict, power: bool):
         prev = {(o["slot"], o["pon"], o["onu"]): o async for o in db.gpon_onus.find({"olt_id": olt_id}, {"_id": 0})}
         from pymongo import UpdateOne
         ops, by_pon, newly = [], {}, {}
+        back: Dict[tuple, List[int]] = {}           # PON -> ONUs que estavam fora e voltaram neste ciclo
         seen = set()
         for r in rows:
             k = (r["slot"], r["pon"], r["onu"])
@@ -15575,6 +15658,7 @@ async def _gpon_cycle(olt_id: str, cfg: dict, power: bool):
                     newly[(k[0], k[1])] = newly.get((k[0], k[1]), 0) + 1
                 else:
                     doc["down_since"] = None
+                    back.setdefault((k[0], k[1]), []).append(k[2])
             elif not old:
                 doc["last_change"] = nowi
                 doc["down_since"] = nowi if r["off"] else None
@@ -15603,10 +15687,18 @@ async def _gpon_cycle(olt_id: str, cfg: dict, power: bool):
                 upd["rx_base"] = round(sm["rx_median"] if base is None else base * 0.8 + sm["rx_median"] * 0.2, 2)
             mass = gponmod.mass_event(oldp.get("offline", sm["offline"]), sm["offline"], sm["total"], newly.get((sl, pt), 0), cfg) if oldp else False
             ev_open = oldp.get("mass_open")
+            cls = None
             if mass and not ev_open:
-                upd["mass_open"] = {"at": nowi, "newly": newly.get((sl, pt), 0), "offline": sm["offline"]}
+                cls = await _gpon_classify(dev, hw, fh, plat, sl, pt, onus, sm)
+                upd["mass_open"] = {"at": nowi, "newly": newly.get((sl, pt), 0), "offline": sm["offline"], "cause": cls}
             elif ev_open and gponmod.recovered(sm["offline"], sm["total"], ev_open.get("newly", 0), cfg):
                 upd["mass_open"] = None
+            # ONU com defeito (rogue): ONUs diferentes caindo e voltando na mesma PON, sem queda em massa
+            flaps = [tuple(x) for x in (oldp.get("flaps") or []) if now.timestamp() - x[0] <= 7200]
+            flaps += [(now.timestamp(), o) for o in back.get((sl, pt), [])]
+            upd["flaps"] = [list(x) for x in flaps][-300:]
+            rogue = None if (mass or ev_open) else accessdiag.rogue_suspect(flaps, sm["total"], now.timestamp())
+            upd["rogue"] = rogue
             upd["degraded"] = degraded
             await db.gpon_pons.update_one({"key": pkey}, {"$set": upd}, upsert=True)
             await db.gpon_samples.insert_one({"key": pkey, "at": now, "online": sm["online"], "offline": sm["offline"], "los": sm["los"],
@@ -15620,10 +15712,21 @@ async def _gpon_cycle(olt_id: str, cfg: dict, power: bool):
                 if not dup:
                     await inc_center.ingest("gpon", {"key": f"gpon:mass:{pkey}", "status": "problem", "severity": "critical", "device_id": olt_id,
                                                      "host": dev.get("host", ""), "host_name": dev["name"],
-                                                     "title": f"{newly.get((sl, pt), 0) or sm['offline']} ONUs caíram na {where} ({sm['los']} em LOS) — possível fibra rompida",
-                                                     "description": f"{sm['offline']} de {sm['total']} ONUs fora; {sm['dying_gasp']} por falta de energia (dying gasp)."})
+                                                     "title": f"{newly.get((sl, pt), 0) or sm['offline']} ONUs caíram na {where} — {(cls or {}).get('label') or 'possível fibra rompida'}",
+                                                     "description": f"{sm['offline']} de {sm['total']} ONUs fora. Motivos lidos nas ONUs: "
+                                                                    + (", ".join(f"{v} {k}" for k, v in ((cls or {}).get('counts') or {}).items()) or f"{sm['los']} em LOS, {sm['dying_gasp']} dying gasp")
+                                                                    + ". Fibra = LOS/LOF (rompimento, caixa); energia = dying gasp (falta de luz na região)."})
             elif ev_open and upd.get("mass_open", ev_open) is None:
                 await inc_center.ingest("gpon", {"key": f"gpon:mass:{pkey}", "status": "ok", "severity": "critical", "title": ""})
+            if rogue and not oldp.get("rogue"):
+                await inc_center.ingest("gpon", {"key": f"gpon:rogue:{pkey}", "status": "problem", "severity": "high", "device_id": olt_id,
+                                                 "host": dev.get("host", ""), "host_name": dev["name"],
+                                                 "title": f"Possível ONU com defeito (rogue) na {where}: {rogue['count']} ONUs diferentes caíram e voltaram em 1 h",
+                                                 "description": "Uma ONU emitindo luz fora de hora derruba ONUs aleatórias da PON. ONUs afetadas: "
+                                                                + ", ".join(str(o) for o in rogue["onus"][:30])
+                                                                + ". Rode a detecção de ONU rogue da OLT nessa PON ou desligue as ONUs suspeitas uma a uma."})
+            elif not rogue and oldp.get("rogue"):
+                await inc_center.ingest("gpon", {"key": f"gpon:rogue:{pkey}", "status": "ok", "severity": "high", "title": ""})
             if degraded and not oldp.get("degraded"):
                 await inc_center.ingest("gpon", {"key": f"gpon:rx:{pkey}", "status": "problem", "severity": "high", "device_id": olt_id,
                                                  "host": dev.get("host", ""), "host_name": dev["name"],
@@ -15639,6 +15742,31 @@ async def _gpon_cycle(olt_id: str, cfg: dict, power: bool):
         await db.config.update_one({"key": "gpon_status"}, {"$set": {f"{st_key}.error": str(e)[:200] or e.__class__.__name__, f"{st_key}.error_at": nowi}}, upsert=True)
     finally:
         _gpon_rt["running"].discard(olt_id)
+
+
+async def _gpon_classify(dev: dict, hw: bool, fh: bool, plat: str, sl: int, pt: int, onus: List[dict], sm: dict) -> Optional[dict]:
+    """Queda em massa: lê o motivo das ONUs que caíram (LOS = fibra, dying gasp = energia). ZTE: detail-info de até 10."""
+    try:
+        off = [o for o in onus if o.get("off")]
+        phases = [o.get("phase") or "" for o in off]
+        if hw or fh or any(accessdiag.cause_kind(p) for p in phases):
+            return accessdiag.classify_outage([p for p in phases if accessdiag.cause_kind(p)]) if any(accessdiag.cause_kind(p) for p in phases) else None
+        causes = []
+        cli = await asyncio.wait_for(_connect_device(dev), 45)
+        try:
+            sh = await cli.shell()
+            for o in off[:10]:
+                out = await sh.run(f"show gpon onu detail-info {oltgen.onu_if_name(plat, sl, pt, o['onu'])}", timeout=40)
+                h = accessdiag.parse_zte_history(out)
+                if h and h[0].get("down"):
+                    causes.append(h[0]["cause"])
+            await sh.close()
+        finally:
+            await cli.close()
+        return accessdiag.classify_outage(causes)
+    except Exception as e:
+        logger.warning(f"gpon classificar queda {dev.get('name')} {sl}/{pt}: {e}")
+        return None
 
 
 async def _gpon_loop():
@@ -15665,19 +15793,18 @@ async def _gpon_loop():
         await asyncio.sleep(30)
 
 
-async def _gpon_olt_ids(user: dict) -> List[str]:
+async def _gpon_olt_ids(user: dict, tag: str = "") -> List[str]:
     cfg = await _gpon_cfg()
     ids = cfg.get("olts") or []
-    if user.get("role") == "admin":
-        return ids
-    mine = {d["id"] async for d in db.devices.find({"id": {"$in": ids}, **_scope(user)}, {"_id": 0, "id": 1})}
-    return [i for i in ids if i in mine]
+    q = {"id": {"$in": ids}} if user.get("role") == "admin" else {"id": {"$in": ids}, **_scope(user)}
+    ok = {d["id"] async for d in db.devices.find(q, {"_id": 0, "id": 1, "tags": 1}) if _op_ok(user, d, tag)}
+    return [i for i in ids if i in ok]
 
 
 @api.get("/gpon/overview")
-async def gpon_overview(user: dict = Depends(get_current_user)):
+async def gpon_overview(tag: str = "", user: dict = Depends(get_current_user)):
     _no_viewer(user)
-    ids = await _gpon_olt_ids(user)
+    ids = await _gpon_olt_ids(user, tag)
     st = (await db.config.find_one({"key": "gpon_status"}, {"_id": 0}) or {}).get("olts") or {}
     names = {d["id"]: d["name"] async for d in db.devices.find({"id": {"$in": ids}}, {"_id": 0, "id": 1, "name": 1})}
     pons = await db.gpon_pons.find({"olt_id": {"$in": ids}}, {"_id": 0}).sort([("slot", 1), ("pon", 1)]).to_list(5000)
@@ -15705,12 +15832,12 @@ async def gpon_pon(olt_id: str, slot: int, pon: int, user: dict = Depends(get_cu
 
 
 @api.get("/gpon/search")
-async def gpon_search(q: str, user: dict = Depends(get_current_user)):
+async def gpon_search(q: str, tag: str = "", user: dict = Depends(get_current_user)):
     _no_viewer(user)
     q = q.strip()
     if len(q) < 3:
         raise HTTPException(400, "Digite pelo menos 3 caracteres (serial, nome, descrição ou usuário PPPoE)")
-    ids = await _gpon_olt_ids(user)
+    ids = await _gpon_olt_ids(user, tag)
     rx = {"$regex": re.escape(q[:60]), "$options": "i"}
     ors = [{"sn": rx}, {"name": rx}, {"description": rx}, {"pppoe": rx}]
     sn = gponmod.search_terms(q)
@@ -15779,6 +15906,291 @@ async def gpon_onu_live(body: GponLiveIn, user: dict = Depends(get_current_user)
                                   "ended_at": datetime.now(timezone.utc).isoformat(), "duration_seconds": 0, "kind": "batch",
                                   "commands": [f"show gpon onu detail-info {ifn}", f"show pon power attenuation {ifn}"], "commands_count": 2})
     return {"interface": ifn, "detail": d, "attenuation": att.strip()[-3000:], "detail_raw": det.strip()[-4000:]}
+
+
+# ---------- Rede de Acesso: Ficha do cliente (ONU + PPPoE) ----------
+_ACC_LOGIN = re.compile(r"^[\w.@+\-]{1,64}$")
+
+
+async def _access_cfg() -> dict:
+    d = await db.config.find_one({"key": "access"}, {"_id": 0}) or {}
+    return {"bngs": d.get("bngs") or [], "cgnats": d.get("cgnats") or []}
+
+
+@api.get("/accessnet/settings")
+async def access_settings_get(user: dict = Depends(get_current_user)):
+    cfg = await _access_cfg()
+    devs = await db.devices.find({"id": {"$in": cfg["bngs"] + cfg["cgnats"]}}, {"_id": 0, "id": 1, "name": 1, "device_type": 1}).to_list(100)
+    return {**cfg, "bng_devices": [d for d in devs if d["id"] in cfg["bngs"]], "cgnat_devices": [d for d in devs if d["id"] in cfg["cgnats"]]}
+
+
+class AccessSettingsIn(BaseModel):
+    bngs: List[str] = []
+    cgnats: List[str] = []
+
+
+@api.put("/accessnet/settings")
+async def access_settings_put(body: AccessSettingsIn, _: dict = Depends(require_admin)):
+    ok = {d["id"] async for d in db.devices.find({"id": {"$in": body.bngs[:30] + body.cgnats[:10]}}, {"_id": 0, "id": 1})}
+    await db.config.update_one({"key": "access"}, {"$set": {"key": "access", "bngs": [i for i in body.bngs if i in ok],
+                                                            "cgnats": [i for i in body.cgnats if i in ok]}}, upsert=True)
+    return await access_settings_get(_)
+
+
+def now_brt() -> datetime:
+    from zoneinfo import ZoneInfo
+    return datetime.now(ZoneInfo("America/Sao_Paulo")).replace(tzinfo=None)
+
+
+async def _bng_run(dev: dict, cmds: List[str]) -> List[str]:
+    """Roda comandos de leitura no BNG numa sessão só; responde 'y' quando o Huawei pergunta [Y/N]."""
+    outs = []
+    cli = await _connect_device(dev)
+    try:
+        sh = await cli.shell()
+        for c in cmds:
+            out = await sh.run(c, timeout=60) or ""
+            if re.search(r"\[Y/N\]\s*:?\s*$", out.strip()[-60:], re.I):
+                out += await sh.run("y", timeout=60) or ""
+            outs.append(out)
+        await sh.close()
+    finally:
+        await cli.close()
+    return outs
+
+
+async def _access_devs(user: dict, ids: List[str], tag: str = "") -> List[dict]:
+    """Equipamentos da Rede de Acesso que o usuário pode usar (ADM: todos os cadastrados; operador: os dele), na aba escolhida."""
+    q = {"id": {"$in": ids}} if user.get("role") == "admin" else {"id": {"$in": ids}, **_scope(user)}
+    return [d for d in await db.devices.find(q, {"_id": 0}).to_list(50) if _op_ok(user, d, tag)]
+
+
+async def _bng_lookup(user: dict, login: str, tag: str = "") -> dict:
+    """Procura a sessão PPPoE nos BNGs cadastrados na Rede de Acesso (todos ao mesmo tempo)."""
+    cfg = await _access_cfg()
+    devs = await _access_devs(user, cfg["bngs"], tag)
+    if not devs:
+        return {"configured": False}
+    sem = asyncio.Semaphore(5)
+
+    async def one(dev):
+        vendor = (dev.get("device_type") or "").lower()
+        cmd = accessdiag.BNG_CMD.get(vendor)
+        if not cmd:
+            return dev, None, f"tipo {vendor or '?'} sem suporte de BNG"
+        async with sem:
+            try:
+                out = (await asyncio.wait_for(_bng_run(dev, [cmd.format(u=login)]), 90))[0]
+            except Exception as e:
+                return dev, None, f"{type(e).__name__}: {str(e)[:120]}"
+        sess = (accessdiag.parse_bng_huawei(out) if vendor == "huawei" else accessdiag.parse_bng_juniper(out, now_brt()) if vendor == "juniper"
+                else accessdiag.parse_bng_generic(out, vendor))
+        return dev, sess, out
+    res = await asyncio.gather(*[one(d) for d in devs])
+    now = datetime.now(timezone.utc).isoformat()
+    for dev, _, _ in res:
+        await db.sessions.insert_one({"id": os.urandom(8).hex(), "user_id": user["id"], "user_email": user.get("email"), "device_id": dev["id"],
+                                      "device_name": dev["name"], "started_at": now, "ended_at": now, "duration_seconds": 0, "kind": "batch",
+                                      "commands": [accessdiag.BNG_CMD.get((dev.get("device_type") or "").lower(), "").format(u=login)], "commands_count": 1})
+    errors = [{"bng": d["name"], "error": out} for d, s_, out in res if s_ is None and out and len(out) < 200]     # falha de conexão/tipo
+    for dev, sess, out in res:
+        if sess:
+            return {"configured": True, "online": True, "bng": dev["name"], "bng_id": dev["id"], **sess, "raw": (out or "")[-6000:]}
+    # não está online: por que caiu / por que não autentica (Huawei guarda no AAA)
+    hw = next((d for d in devs if (d.get("device_type") or "").lower() == "huawei"), None)
+    reasons, raw = [], ""
+    if hw:
+        try:
+            fail, off = await asyncio.wait_for(_bng_run(hw, [accessdiag.BNG_FAIL_CMD["huawei"].format(u=login),
+                                                             accessdiag.BNG_OFF_CMD["huawei"].format(u=login)]), 90)
+            reasons = [{"kind": "falha de login", **r} for r in accessdiag.parse_reasons(fail)] + \
+                      [{"kind": "queda", **r} for r in accessdiag.parse_reasons(off)]
+            raw = (fail.strip()[-3000:] + "\n\n" + off.strip()[-3000:]).strip()
+        except Exception as e:
+            raw = f"não consegui ler os registros do AAA: {e}"
+    return {"configured": True, "online": False, "reasons": reasons, "raw": raw, "bngs": [d["name"] for d in devs], "errors": errors[:5]}
+
+
+# ----- CGNAT (A10) -----
+_cgn_cache: Dict[str, tuple] = {}          # device_id -> (quando, config lida)
+
+
+async def _a10_run(dev: dict, cmds: List[str], timeout: int = 90) -> List[str]:
+    """Comandos de leitura no A10 (ACOS). Entra no modo enable quando o login cai no '>'."""
+    outs = []
+    cli = await _connect_device(dev)
+    try:
+        sh = await cli.shell()
+        o = await sh.run("enable", timeout=20) or ""
+        if re.search(r"password\s*:\s*$", o.strip()[-40:], re.I):
+            o = await sh.run("", timeout=20) or ""                    # enable sem senha (padrão do A10)
+            if re.search(r"password\s*:\s*$", o.strip()[-40:], re.I):
+                await sh.run(vault.decrypt(dev.get("password", "")) or "", timeout=20)
+        await sh.run("terminal length 0", timeout=20)
+        for c in cmds:
+            outs.append(await sh.run(c, timeout=timeout) or "")
+        await sh.close()
+    finally:
+        await cli.close()
+    return outs
+
+
+async def _a10_cfg(dev: dict) -> dict:
+    hit = _cgn_cache.get(dev["id"])
+    if hit and time.time() - hit[0] < 3600:
+        return hit[1]
+    cfg = cgnmod.parse_config((await _a10_run(dev, ["show running-config cgnv6"]))[0])
+    _cgn_cache[dev["id"]] = (time.time(), cfg)
+    return cfg
+
+
+async def _cgnat_lookup(user: dict, ip: str, tag: str = "") -> dict:
+    """Acha o cliente (IP 100.64/10) nos CGNATs cadastrados e analisa portas, sessões e destinos."""
+    cfg = await _access_cfg()
+    devs = await _access_devs(user, cfg["cgnats"], tag)
+    if not devs:
+        return {"configured": False}
+    if not re.fullmatch(r"\d+\.\d+\.\d+\.\d+", ip or ""):
+        return {"configured": True, "found": False, "error": "IP inválido"}
+
+    async def find(dev):
+        try:
+            out = (await asyncio.wait_for(_a10_run(dev, [f"show cgnv6 lsn user-quota-sessions inside-user {ip}"]), 60))[0]
+            return dev, cgnmod.parse_quota(out), None
+        except Exception as e:
+            return dev, [], f"{type(e).__name__}: {str(e)[:120]}"
+    res = await asyncio.gather(*[find(d) for d in devs])
+    hit = next(((d, q[0]) for d, q, _ in res if q), None)
+    errors = [{"cgnat": d["name"], "error": e} for d, _, e in res if e]
+    if not hit:
+        return {"configured": True, "found": False, "ip": ip, "errors": errors, "cgnats": [d["name"] for d in devs]}
+    dev, q = hit
+    c = await _a10_cfg(dev)
+    fc_out, ss_out = await asyncio.wait_for(_a10_run(dev, [f"show cgnv6 lsn full-cone-sessions inside-user {ip}",
+                                                           f"show session ipv4 source-v4-addr {ip}"], timeout=120), 180)
+    lid = c["lids"].get(q["lid"]) or {}
+    batch = (c["pools"].get(q["pool"]) or {}).get("batch")
+    st = cgnmod.client_stats(cgnmod.parse_fullcone(fc_out), cgnmod.parse_sessions(ss_out), batch)
+    findings = cgnmod.diagnose_client(q, st, lid, batch)
+    now = datetime.now(timezone.utc).isoformat()
+    await db.sessions.insert_one({"id": os.urandom(8).hex(), "user_id": user["id"], "user_email": user.get("email"), "device_id": dev["id"],
+                                  "device_name": dev["name"], "started_at": now, "ended_at": now, "duration_seconds": 0, "kind": "batch",
+                                  "commands": [f"show cgnv6 lsn user-quota-sessions inside-user {ip}", f"show cgnv6 lsn full-cone-sessions inside-user {ip}",
+                                               f"show session ipv4 source-v4-addr {ip}"], "commands_count": 3})
+    return {"configured": True, "found": True, "cgnat": dev["name"], "ip": ip, "quota": q, "stats": st, "findings": findings,
+            "limit": lid.get("quota") or {}, "batch": batch, "pool": q["pool"],
+            "raw": (fc_out.strip()[:4000] + "\n…\n\n" + ss_out.strip()[-4000:]).strip()}
+
+
+@api.get("/accessnet/cgnat/pools")
+async def access_cgnat_pools(tag: str = "", user: dict = Depends(get_current_user)):
+    """Uso dos pools públicos de cada CGNAT e IPs com clientes demais."""
+    _no_viewer(user)
+    cfg = await _access_cfg()
+    devs = await _access_devs(user, cfg["cgnats"], tag)
+    out = []
+    for dev in devs:
+        try:
+            st_out, cfg_out = await asyncio.wait_for(_a10_run(dev, ["show cgnv6 nat pool statistics", "show running-config cgnv6"], timeout=120), 200)
+            c = cgnmod.parse_config(cfg_out)
+            _cgn_cache[dev["id"]] = (time.time(), c)
+            out.append({"cgnat": dev["name"], **cgnmod.pool_overview(cgnmod.parse_pool_stats(st_out), c), "logging": c["logging"]})
+        except Exception as e:
+            out.append({"cgnat": dev["name"], "error": f"{type(e).__name__}: {str(e)[:150]}"})
+    return {"items": out}
+
+
+@api.get("/accessnet/ops")
+async def access_ops(user: dict = Depends(get_current_user)):
+    """Abas da Rede de Acesso: as operações (tags) dos OLTs, BNGs e CGNATs que o usuário pode usar."""
+    _no_viewer(user)
+    cfg, gcfg = await _access_cfg(), await _gpon_cfg()
+    devs = await _access_devs(user, list(dict.fromkeys((gcfg.get("olts") or []) + cfg["bngs"] + cfg["cgnats"])))
+    ops = _op_tags(user)
+    from collections import Counter
+    tags = Counter(t for d in devs for t in (d.get("tags") or []) if ops is None or t in ops)
+    return {"ops": [t for t, _ in sorted(tags.items(), key=lambda x: (-x[1], x[0].lower()))], "restricted": ops is not None}
+
+
+class AccessClientIn(BaseModel):
+    tag: str = ""
+    olt_id: str = ""
+    slot: Optional[int] = None
+    pon: Optional[int] = None
+    onu: Optional[int] = None
+    login: str = ""
+
+
+@api.post("/accessnet/client")
+async def access_client(body: AccessClientIn, user: dict = Depends(get_current_user)):
+    """Ficha do cliente: consulta a ONU (sinal, histórico de quedas, vizinhos da PON) e a sessão PPPoE no BNG e dá o diagnóstico."""
+    _no_viewer(user)
+    from zoneinfo import ZoneInfo
+    now_local = datetime.now(ZoneInfo("America/Sao_Paulo")).replace(tzinfo=None)
+    onu_doc, onu_out, power, history, neighbors, live = None, None, {}, [], {}, None
+    if body.olt_id and body.slot is not None and body.pon is not None and body.onu is not None:
+        onu_doc = await db.gpon_onus.find_one({"olt_id": body.olt_id, "slot": body.slot, "pon": body.pon, "onu": body.onu}, {"_id": 0}) or {}
+        live = await gpon_onu_live(GponLiveIn(olt_id=body.olt_id, slot=body.slot, pon=body.pon, onu=body.onu), user)
+        dev = await db.devices.find_one({"id": body.olt_id}, {"_id": 0, "device_type": 1, "name": 1}) or {}
+        vt = (dev.get("device_type") or "").lower()
+        det = live.get("detail") or {}
+        if vt == "huawei":
+            extra = accessdiag.parse_hw_ont_extra(live.get("detail_raw") or "")
+            power = accessdiag.parse_hw_optical(live.get("attenuation") or "")
+            last = accessdiag._dt(extra.get("last_down") or "")
+            history = [{"up": None, "down": last, "cause": extra.get("cause") or ""}] if last else []
+            onu_out = {"off": (extra.get("run") or det.get("phase") or "").lower() not in ("online", ""), "cause": extra.get("cause") or det.get("cause") or "",
+                       "distance_m": extra.get("distance_m"), "online_s": None}
+        elif vt == "fiberhome":
+            rx = det.get("rx")
+            power = {"onu_rx": rx} if isinstance(rx, (int, float)) else {}
+            onu_out = {"off": (det.get("phase") or "").lower() not in ("up", "online", "working", "active"), "cause": ""}
+        else:
+            raw = live.get("detail_raw") or ""
+            extra = accessdiag.parse_zte_detail_extra(raw)
+            history = accessdiag.parse_zte_history(raw)
+            power = accessdiag.parse_zte_attenuation(live.get("attenuation") or "")
+            last_cause = next((h["cause"] for h in history if h.get("down")), "") if history and history[0].get("down") else ""
+            onu_out = {"off": (extra.get("phase") or det.get("phase") or "working") != "working", "cause": last_cause or det.get("cause") or "",
+                       "distance_m": extra.get("distance_m"), "online_s": extra.get("online_s")}
+        # vizinhos da mesma PON (do último ciclo de monitoramento)
+        pon_onus = await db.gpon_onus.find({"olt_id": body.olt_id, "slot": body.slot, "pon": body.pon},
+                                           {"_id": 0, "onu": 1, "off": 1, "phase": 1, "down_since": 1, "name": 1, "rx": 1}).to_list(1000)
+        mine_down = (onu_doc or {}).get("down_since")
+        same = 0
+        if onu_out["off"] and mine_down:
+            t0 = datetime.fromisoformat(mine_down)
+            for o in pon_onus:
+                if o["onu"] != body.onu and o.get("off") and o.get("down_since"):
+                    try:
+                        if abs((datetime.fromisoformat(o["down_since"]) - t0).total_seconds()) <= 900:
+                            same += 1
+                    except ValueError:
+                        pass
+        offl = [o for o in pon_onus if o.get("off")]
+        neighbors = {"total": len(pon_onus), "offline": len(offl), "same_window": same,
+                     "offline_energia": sum(1 for o in offl if "dying" in (o.get("phase") or "").lower()),
+                     "offline_list": [{"onu": o["onu"], "name": o.get("name") or "", "phase": o.get("phase") or "", "since": o.get("down_since")} for o in offl][:40]}
+    login = body.login.strip() or ((onu_doc or {}).get("pppoe") or [""])[0]
+    bng = None
+    if login:
+        if not _ACC_LOGIN.match(login):
+            raise HTTPException(400, "Login PPPoE inválido")
+        bng = await _bng_lookup(user, login, body.tag)
+    diag = accessdiag.diagnose(onu_out, power, history, neighbors, bng if bng and bng.get("configured") else None, now_local)
+    cg = None
+    if bng and bng.get("online") and cgnmod.is_cgn_ip(bng.get("ip", "")):
+        try:
+            cg = await _cgnat_lookup(user, bng["ip"], body.tag)
+        except Exception as e:
+            cg = {"configured": True, "found": False, "errors": [{"cgnat": "?", "error": f"{type(e).__name__}: {str(e)[:150]}"}]}
+        if cg.get("found"):
+            diag = accessdiag.merge_findings(diag, cg["findings"])
+    hist_out = [{"up": h["up"].strftime("%Y-%m-%d %H:%M:%S") if h.get("up") else None,
+                 "down": h["down"].strftime("%Y-%m-%d %H:%M:%S") if h.get("down") else None,
+                 "cause": h["cause"], "kind": accessdiag.cause_kind(h["cause"])} for h in history[:20]]
+    return {"login": login, "onu": onu_doc, "onu_now": onu_out, "power": power, "history": hist_out, "neighbors": neighbors,
+            "bng": bng, "cgnat": cg, "diag": diag, "live": {k: (live or {}).get(k) for k in ("interface", "detail_raw", "attenuation")} if live else None}
 
 
 class GponSettingsIn(BaseModel):

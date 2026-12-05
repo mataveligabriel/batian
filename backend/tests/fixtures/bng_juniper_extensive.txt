@@ -1,0 +1,23 @@
+user@NOME-DO-BNG> show subscribers user-name clienteteste extensive
+Type: PPPoE
+User Name: clienteteste
+IP Address: 100.64.0.20
+IP Netmask: 255.255.255.255
+Primary DNS Address: 192.0.2.53
+Secondary DNS Address: 192.0.2.54
+IPv6 Prefix: 2001:db8:5048:d000::/56
+IPv6 User Prefix: 2001:db8:6000:5c39::/64
+Logical System: default
+Routing Instance: default
+Interface: pp0.3221258252
+Interface type: Dynamic
+Underlying Interface: demux0.3221544575
+Dynamic Profile Name: PPPOE
+MAC Address: aa:aa:bb:bb:cc:cc
+State: Active
+VLAN Id: 35
+Login Time: 2026-07-18 09:07:19 AMT
+IP Address Pool: pppoe-pool
+IPv4 Input Filter Name: QUEUE1000M_UP-pp0.3221258252-in
+IPv4 Output Filter Name: QUEUE1000M_DOWN-pp0.3221258252-out
+Accounting interval: 1800

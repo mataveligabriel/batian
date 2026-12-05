@@ -81,7 +81,18 @@ def clean_provider(p: dict) -> dict:
             "admin_groups": [str(g).strip() for g in (p.get("admin_groups") or []) if str(g).strip()][:50],
             "operator_groups": [str(g).strip() for g in (p.get("operator_groups") or []) if str(g).strip()][:50],
             "viewer_groups": [str(g).strip() for g in (p.get("viewer_groups") or []) if str(g).strip()][:50],
-            "require_group": bool(p.get("require_group"))}
+            "require_group": bool(p.get("require_group")),
+            # quem é criado no 1º login: módulos (operador) e operações; op_groups = "GrupoDoProvedor=TAG" por linha
+            "default_modules": [str(m).strip() for m in (p.get("default_modules") or []) if str(m).strip()][:60],
+            "default_op_tags": [str(t).strip()[:40] for t in (p.get("default_op_tags") or []) if str(t).strip()][:30],
+            "op_groups": [{"group": str(g.get("group") or "").strip()[:120], "tag": str(g.get("tag") or "").strip()[:40]}
+                          for g in (p.get("op_groups") or []) if isinstance(g, dict) and str(g.get("group") or "").strip() and str(g.get("tag") or "").strip()][:50]}
+
+
+def ops_from_groups(prov: dict, groups) -> list:
+    """Operações (tags) a partir dos grupos do provedor (ex.: grupo do AD "NOC-FLEX" → tag FLEX)."""
+    gs = {str(g).lower() for g in (groups or [])}
+    return list(dict.fromkeys(m["tag"] for m in (prov.get("op_groups") or []) if m["group"].lower() in gs))
 
 
 def auth_url(disc: dict, prov: dict, redirect_uri: str, state: str, nonce: str, challenge: str) -> str:

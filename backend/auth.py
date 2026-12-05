@@ -154,6 +154,7 @@ _MOD_RULES = [
     ("*", r"/api/bgpdoc(/.*)?", ("bgpdoc",)),
     ("*", r"/api/avail(/.*)?", ("avail",)),
     ("*", r"/api/gpon(/.*)?", ("gpon",)),
+    ("*", r"/api/accessnet(/.*)?", ("gpon",)),
     ("*", r"/api/virt(/.*)?", ("virt",)),
     ("*", r"/api/compliance(/.*)?", ("compliance",)),
     ("*", r"/api/ipam(/.*)?", ("ipam",)),
@@ -217,7 +218,8 @@ async def get_current_user(request: Request) -> dict:
             raise HTTPException(status_code=401, detail="Sessão encerrada — entre novamente")
         user = {"id": u["id"], "email": u["email"], "name": u.get("name", ""), "role": u.get("role") or "operator",
                 "view_maps": u.get("view_maps") or [], "view_dashboards": u.get("view_dashboards") or [],
-                "modules": u.get("modules") if isinstance(u.get("modules"), list) else None}
+                "modules": u.get("modules") if isinstance(u.get("modules"), list) else None,
+                "op_tags": (u.get("op_tags") or None) if (u.get("role") or "operator") != "admin" else None}
     if user["role"] == "viewer" and not viewer_allowed(request.method, request.url.path):
         raise HTTPException(status_code=403, detail="Perfil de visualização: acesso só ao Painel NOC, Dashboards e Mapas")
     missing = module_denied(user, request.method, request.url.path)

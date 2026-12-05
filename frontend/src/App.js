@@ -39,6 +39,7 @@ import Availability from "@/pages/Availability";
 import KmzMaps from "@/pages/KmzMaps";
 import ServerHealth from "@/pages/ServerHealth";
 import Gpon from "@/pages/Gpon";
+import AccessClient from "@/pages/AccessClient";
 import Compliance from "@/pages/Compliance";
 import CmdPolicy from "@/pages/CmdPolicy";
 import Siem from "@/pages/Siem";
@@ -97,6 +98,7 @@ function App() {
             <Route path="/kmz" element={<KmzMaps />} />
             <Route path="/servidor" element={<ProtectedRoute adminOnly><ServerHealth /></ProtectedRoute>} />
             <Route path="/gpon" element={<Gpon />} />
+            <Route path="/acesso/cliente" element={<AccessClient />} />
             <Route path="/compliance" element={<Compliance />} />
             <Route path="/soc/commands" element={<CmdPolicy />} />
             <Route path="/soc/siem" element={<Siem />} />

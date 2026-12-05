@@ -11,6 +11,7 @@ import { AccountSecurity } from "@/components/AccountSecurity";
 import {
   ChevronDown, LayoutDashboard, Server, TerminalSquare, Play, Radio, KeyRound,
   History, Users as UsersIcon, LogOut, Palette, Settings as SettingsIcon, Siren, ShieldCheck, Archive, ChevronsLeft, ChevronsRight, Network, Gauge, Menu, X, Waves, Globe, Telescope, FileBadge, MonitorUp, Cpu, Router, Waypoints, ScrollText, Activity, BadgeCheck, Wrench, Share2, Cable, ClipboardCheck, Binary, Send, UserX, Radar, ShieldAlert, Bug, Fingerprint, FolderUp, Boxes, BookMarked,
+  UserSearch,
 } from "lucide-react";
 import { PushToggle, InstallHint } from "@/components/PushToggle";
 import { AssistantChat } from "@/components/AssistantChat";
@@ -34,9 +35,13 @@ const MENU = [
     { to: "/probes", icon: Activity, label: "Sondas ativas", testid: "nav-probes" },
     { to: "/logs", icon: ScrollText, label: "Syslog e Traps", testid: "nav-logs" },
     { to: "/bgp-monitor", icon: Share2, label: "Monitor BGP", testid: "nav-bgp" },
-    { to: "/gpon", icon: Cable, label: "GPON", testid: "nav-gpon" },
     { to: "/virt", icon: Boxes, label: "Virtualização", testid: "nav-virt" },
     { to: "/sla", icon: BadgeCheck, label: "SLA", testid: "nav-sla" },
+  ] },
+  { group: "accessnet", icon: Cable, label: "Rede de Acesso", items: [
+    { to: "/acesso/cliente", icon: UserSearch, label: "Ficha do cliente", testid: "nav-access-client" },
+    { to: "/gpon", icon: Cable, label: "OLTs e PONs (GPON)", testid: "nav-gpon" },
+    { to: "/olt-script", icon: Cpu, label: "Script de OLT", testid: "nav-oltgen" },
   ] },
   { group: "access", icon: TerminalSquare, label: "Acesso", items: [
     { to: "/devices", icon: Server, label: "Equipamentos", testid: "nav-devices" },
@@ -49,7 +54,6 @@ const MENU = [
   { group: "ops", icon: Wrench, label: "Operação", items: [
     { to: "/maint", icon: Wrench, label: "Manutenções", testid: "nav-maint" },
     { to: "/batch", icon: Play, label: "Execução em Lote", testid: "nav-batch" },
-    { to: "/olt-script", icon: Cpu, label: "Script de OLT", testid: "nav-oltgen" },
     { to: "/backups", icon: Archive, label: "Backups", testid: "nav-backups" },
     { to: "/ftp", icon: FolderUp, label: "Arquivos (FTP)", testid: "nav-ftp" },
     { to: "/sessions", icon: History, label: "Histórico", testid: "nav-sessions" },

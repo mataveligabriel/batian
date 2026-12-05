@@ -9,6 +9,7 @@ import { toast } from "sonner";
 import { Cable, Search, Loader2, RefreshCw, ArrowLeft, Radio, AlertTriangle, Settings2, X } from "lucide-react";
 import { useAuth } from "@/context/AuthContext";
 import { TagSelect } from "@/components/TagSelect";
+import { AccessTabs, useAccessTag } from "@/components/AccessTabs";
 
 const ago = (iso) => { if (!iso) return "—"; const s = Math.max(0, (Date.now() - new Date(iso).getTime()) / 1000); const d = Math.floor(s / 86400), h = Math.floor((s % 86400) / 3600), m = Math.floor((s % 3600) / 60); return d ? `${d}d ${h}h` : h ? `${h}h ${m}min` : `${m}min`; };
 const rxCls = (v, bad) => (v == null ? "text-slate-500" : v < bad ? "text-red-300" : v < bad + 2 ? "text-amber-300" : "text-emerald-300");
@@ -159,13 +160,14 @@ export default function Gpon() {
   const [res, setRes] = useState(null);
   const [onu, setOnu] = useState(null);
   const [cfg, setCfg] = useState(false);
-  const load = useCallback(() => api.get("/gpon/overview").then(r => setData(r.data)).catch(e => toast.error(formatApiError(e))), []);
+  const at = useAccessTag();
+  const load = useCallback(() => api.get("/gpon/overview", { params: { tag: at.tag } }).then(r => setData(r.data)).catch(e => toast.error(formatApiError(e))), [at.tag]);
   useEffect(() => { load(); if (isAdmin) api.get("/devices").then(r => setDevices(r.data || [])).catch(() => {}); const t = setInterval(() => !document.hidden && load(), 60000); return () => clearInterval(t); }, [load, isAdmin]);
   useEffect(() => {
     if (q.trim().length < 3) { setRes(null); return undefined; }
-    const t = setTimeout(() => api.get("/gpon/search", { params: { q } }).then(r => setRes(r.data)).catch(e => toast.error(formatApiError(e))), 350);
+    const t = setTimeout(() => api.get("/gpon/search", { params: { q, tag: at.tag } }).then(r => setRes(r.data)).catch(e => toast.error(formatApiError(e))), 350);
     return () => clearTimeout(t);
-  }, [q]);
+  }, [q, at.tag]);
   const bad = data?.rx_bad_limit ?? -27;
   const olt = data?.olts?.find(o => o.id === sp.get("olt"));
   const pon = olt?.pons?.find(p => `${p.slot}/${p.pon}` === sp.get("pon"));
@@ -175,7 +177,7 @@ export default function Gpon() {
     <div className="p-4 md:p-6 flex-1 overflow-y-auto" data-testid="gpon-page">
       <div className="flex items-start justify-between flex-wrap gap-3 mb-4">
         <div>
-          <h1 className="font-heading text-2xl sm:text-[1.75rem] font-semibold tracking-tight text-slate-100 flex items-center gap-2"><Cable className="w-6 h-6 text-brand-soft" /> GPON</h1>
+          <h1 className="font-heading text-2xl sm:text-[1.75rem] font-semibold tracking-tight text-slate-100 flex items-center gap-2"><Cable className="w-6 h-6 text-brand-soft" /> OLTs e PONs (GPON)</h1>
           <p className="text-sm text-slate-400 mt-1">{tot.total} ONUs · <span className="text-emerald-300">{tot.online} online</span> · <span className="text-red-300">{tot.offline} off</span> · {tot.bad} com sinal ruim{tot.alarms > 0 && <span className="text-red-300"> · {tot.alarms} PON(s) em alarme</span>}</p>
         </div>
         {isAdmin && <div className="flex gap-2">
@@ -183,6 +185,7 @@ export default function Gpon() {
           <Button size="sm" variant="ghost" onClick={() => setCfg(v => !v)} className="text-slate-300" data-testid="gpon-cfg-btn"><Settings2 className="w-4 h-4 mr-1" /> Configurar</Button>
         </div>}
       </div>
+      <AccessTabs {...at} />
       {cfg && data?.settings && <div className="mb-4"><Configure settings={data.settings} devices={devices} onSaved={() => { setCfg(false); load(); }} /></div>}
       <div className="relative mb-3">
         <Search className="w-4 h-4 absolute left-3 top-1/2 -translate-y-1/2 text-slate-500" />

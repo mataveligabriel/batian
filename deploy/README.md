@@ -1759,3 +1759,29 @@ Em **Configurações → Automação e alertas → Grupos de alerta do Telegram*
   - FTP também passa pelo jump (modo passivo pelo túnel SSH; o IP que o servidor FTP anuncia é trocado pelo do host, como no WinSCP).
   - **Conexões salvas** (no navegador) guardam protocolo, host, porta, usuário e jump — **nunca a senha**. Clique carrega, duplo clique conecta.
   - A senha só fica na memória enquanto a sessão está aberta. Conexões e transferências aparecem em "Transferências".
+
+## 101. Rede de Acesso — Ficha do cliente (OLT + PPPoE)
+- Menu novo **Rede de Acesso**: Ficha do cliente, OLTs e PONs (o antigo GPON) e Script de OLT. Permissão: módulo "Rede de Acesso (GPON e Ficha do cliente)".
+- **Ficha do cliente:** busca pelo login PPPoE, serial ou nome da ONU. Consulta a OLT e os BNGs na hora e mostra:
+  - **Veredito** em português (ex.: "Sem sinal óptico só neste cliente (LOS)", "Sem sinal junto com 6 vizinhos: provável rompimento", "ONU desligada por falta de energia", "Sinal da ONU muito baixo: −28,5 dBm", "ONU online, mas o PPPoE não está conectado") e **o que fazer**.
+  - **Fibra:** estado, sinal nos dois sentidos (ONU recebe / OLT recebe), atenuação, distância, há quanto tempo está online, quedas em 7 e 30 dias por tipo (sinal × energia) e o histórico de quedas com o motivo.
+  - **PON:** quantas ONUs online e quais estão fora.
+  - **PPPoE:** em qual BNG está, há quanto tempo, IP, prefixo IPv6, MAC do roteador, interface/VLAN, tráfego da sessão e MTU. Se não estiver conectado, os últimos registros de falha de login/queda do AAA (Huawei).
+  - As saídas cruas da OLT e do BNG ficam embaixo, para conferir.
+- **BNGs:** cadastre em "BNGs" (admin). Huawei NE8000/ME60, Juniper MX e MikroTik com leitura conferida nas saídas reais; Cisco ASR por leitura genérica. O BastiON responde sozinho o "[Y/N]" do `display access-user ... verbose`.
+- **Queda em massa classificada:** quando uma PON cai, o BastiON lê o motivo das ONUs que caíram (até 10 na ZTE) e o incidente diz "possível rompimento de fibra (LOS)", "falta de energia na região (dying gasp)" ou "causas misturadas".
+- **ONU com defeito (rogue):** muitas ONUs diferentes da mesma PON caindo e voltando em 1 hora, sem queda em massa, abre o incidente "Possível ONU com defeito (rogue)" com a lista das ONUs afetadas. Quanto menor o intervalo de leitura de estado do GPON (ex.: 5 min), melhor ele pega.
+
+## 102. Rede de Acesso — CGNAT (A10) na Ficha do cliente
+- Cadastre o A10 em Equipamentos com o tipo **A10 Thunder (CGNAT)** (SSH, usuário só de leitura basta; o BastiON entra no `enable` sozinho). Depois, em Ficha do cliente → **BNGs e CGNATs**, adicione-o em CGNATs.
+- Quando a sessão PPPoE do cliente tem IP 100.64.x.x, a Ficha mostra o bloco **CGNAT**: IP público, faixas de porta, portas em uso × limite (TCP/UDP), blocos pegos × permitidos, sessões abertas, portas de destino mais usadas e P2P.
+- O diagnóstico entra no veredito: **estouro de portas** (≥ 90% do limite), uso alto (≥ 70%), **todos os blocos já pegos**, conexões para **porta 25** (spam), varredura (Telnet/SMB/RDP/SSH para muitos IPs), muitas conexões TCP sem resposta e excesso de sessões.
+- **Pools do CGNAT** (no fim da página): uso de cada pool, clientes por IP, % de portas em uso e IPs com clientes demais caso todos peguem o máximo de portas.
+- Comandos usados (só leitura): `show cgnv6 lsn user-quota-sessions inside-user <IP>`, `show cgnv6 lsn full-cone-sessions inside-user <IP>`, `show session ipv4 source-v4-addr <IP>`, `show cgnv6 nat pool statistics`, `show running-config cgnv6`.
+
+## 103. Operações por usuário, abas na Rede de Acesso e importação de usuários
+- **Operações (tags) no usuário:** em Usuários → criar/editar operador, marque as operações (FLEX, NETDRP, HELP…). Com operações marcadas, ele só vê equipamentos com essas tags na lista de equipamentos, no terminal e na Rede de Acesso. "Todas" = sem filtro. Cada usuário continua vendo só o que é dele; o administrador vê tudo. Equipamento cadastrado por um operador limitado já nasce com a tag da operação dele.
+- **Abas na Rede de Acesso:** Ficha do cliente e OLTs/PONs ganham abas por operação (as tags dos OLTs, BNGs e CGNATs). Na aba FLEX, a busca e o diagnóstico usam só os OLTs, BNGs e CGNATs com a tag FLEX. O usuário só vê as abas das operações dele.
+- **Importar usuários (CSV):** Usuários → Importar (CSV). Modelo para baixar; colunas `nome; email; perfil; modulos; operacoes; senha` (módulos e operações separados por `|`, vazio = todos). Confere tudo antes de criar; senha vazia é gerada e mostrada uma única vez.
+- **SSO (login único):** em quem é criado no 1º login dá para definir os módulos, as operações padrão e a operação pelo grupo do provedor (`Grupo=TAG`, ex.: `NOC-FLEX=FLEX`).
+- As rotas da Rede de Acesso passaram para `/api/accessnet/...`.

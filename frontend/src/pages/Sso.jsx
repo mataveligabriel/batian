@@ -6,6 +6,8 @@ import { Input } from "@/components/ui/input";
 import { Switch } from "@/components/ui/switch";
 import { toast } from "sonner";
 import { KeyRound, Plus, Trash2, Save, Loader2, Copy, CheckCircle2, PlugZap } from "lucide-react";
+import { ModulePicker } from "@/components/ModulePicker";
+import { OpsPicker } from "@/components/OpsPicker";
 
 const lbl = "text-xs text-slate-400 mb-1 block";
 const sel = "w-full h-9 rounded-md bg-sunken border border-line px-2 text-sm text-slate-200";
@@ -54,6 +56,21 @@ function Provider({ p, onChange, onDel, onTest, testing, publicUrl }) {
         </div>
         <div className="text-[11px] text-slate-500 mt-1">Com grupos configurados, o perfil é atualizado a cada login (o único administrador nunca perde o perfil). No Entra ID os grupos vêm como IDs; no Keycloak, inclua o mapper "groups" no client.</div>
       </details>
+      {p.auto_create && (
+        <details className="text-sm" data-testid="sso-defaults">
+          <summary className="cursor-pointer text-slate-300">O que quem é criado no 1º login acessa</summary>
+          <div className="space-y-3 mt-2">
+            <ModulePicker value={p.default_modules?.length ? p.default_modules : null} onChange={(m) => set("default_modules", m || [])} />
+            <OpsPicker value={p.default_op_tags || []} onChange={(v) => set("default_op_tags", v)} label="Operações padrão"
+                       hint="Usado quando o grupo do provedor não indica a operação. Vazio = todas." />
+            <div>
+              <label className={lbl}>Operação pelo grupo do provedor (uma por linha: Grupo=TAG)</label>
+              <OpGroups value={p.op_groups || []} onChange={(v) => set("op_groups", v)} />
+              <div className="text-[11px] text-slate-500 mt-1">Vale na criação do usuário. Depois, ajuste em Usuários.</div>
+            </div>
+          </div>
+        </details>
+      )}
     </Card>
   );
 }
@@ -153,4 +170,14 @@ export default function Sso() {
       </div>
     </div>
   );
+}
+
+
+// "Grupo=TAG" por linha; guarda o texto enquanto digita e converte ao sair do campo
+function OpGroups({ value, onChange }) {
+  const [txt, setTxt] = useState(() => value.map(g => `${g.group}=${g.tag}`).join("\n"));
+  const parse = (t) => t.split("\n").map(l => l.split("=")).filter(x => x.length >= 2 && x[0].trim() && x.slice(1).join("=").trim())
+    .map(([g, ...t2]) => ({ group: g.trim(), tag: t2.join("=").trim() }));
+  return <textarea value={txt} rows={3} data-testid="sso-op-groups" onChange={e => setTxt(e.target.value)} onBlur={() => onChange(parse(txt))}
+                   placeholder={"NOC-FLEX=FLEX\nNOC-NETDRP=NETDRP"} className="w-full rounded-md bg-sunken border border-line p-2 text-xs font-mono text-slate-100" />;
 }
