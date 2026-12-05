@@ -155,6 +155,14 @@ function BngQueried({ b }) {
   );
 }
 
+// por que não tem ONU: mostra a busca pelo MAC do roteador nas OLTs
+function NoOnu({ r, long }) {
+  const m = r.mac_search;
+  if (m && !m.found) return <div className="text-sm text-slate-400">Procurei o MAC <span className="font-mono text-slate-300">{m.mac}</span> do roteador nas OLTs{m.olts?.length ? ` (${m.olts.join(", ")})` : ""} e não achei. A ONU pode estar numa OLT que não é monitorada, ou o MAC ainda não foi aprendido. {long && "Busque pelo serial ou nome da ONU para ver o sinal."}</div>;
+  if (m?.error) return <div className="text-sm text-slate-400">Achei a ONU pelo MAC, mas a consulta na OLT falhou: {m.error}</div>;
+  return <div className="text-sm text-slate-400">ONU não localizada na OLT por este login{r.bng?.online ? "" : " e sem PPPoE online para procurar pelo MAC"}. Busque pelo serial ou nome da ONU para ver o sinal{long ? ", o histórico de quedas e a PON" : ""}.</div>;
+}
+
 function Raw({ title, text }) {
   const [open, setOpen] = useState(false);
   if (!text) return null;
@@ -220,6 +228,7 @@ export function ClientDashboard({ r, onRefresh, busy, initialTab = "resumo" }) {
             <span className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-xs font-medium border ${online ? "border-emerald-500/40 bg-emerald-500/10 text-emerald-300" : b ? "border-red-500/40 bg-red-500/10 text-red-300" : "border-line text-slate-400"}`}>
               <span className={`w-1.5 h-1.5 rounded-full ${online ? "bg-emerald-400" : b ? "bg-red-400" : "bg-slate-500"}`} />{online ? "PPPoE online" : b ? "PPPoE fora" : "sem PPPoE"}</span>
             {fibra && <span className={`rounded-full px-2 py-0.5 text-xs border ${fibra === "ok" ? "border-emerald-500/40 text-emerald-300" : "border-red-500/40 text-red-300"}`}>fibra {fibra === "ok" ? "ok" : `fora${on.cause ? ` (${on.cause})` : ""}`}</span>}
+            {r.onu_via === "mac" && <span className="rounded-full px-2 py-0.5 text-xs border border-line text-slate-300" title={`MAC ${r.mac_search?.mac} aprendido na ONU`}>ONU achada pelo MAC</span>}
             {cg && <span className="rounded-full px-2 py-0.5 text-xs border border-sky-500/40 text-sky-200">CGNAT {cg.stats.nat_ips[0] || cg.quota.nat_ip}</span>}
           </div>
           <div className="mt-1 flex flex-wrap gap-x-4 gap-y-0.5 text-sm text-slate-400 font-mono">
@@ -257,7 +266,7 @@ export function ClientDashboard({ r, onRefresh, busy, initialTab = "resumo" }) {
               <SignalTile label="TX" sub={p.onu_tx != null ? "ONU transmite" : "OLT recebe"} value={p.onu_tx ?? p.olt_rx} warn={p.onu_tx != null ? 0.5 : -28} bad={p.onu_tx != null ? 0 : -30}
                           hot={p.onu_tx != null ? 5 : -8} min={p.onu_tx != null ? -2 : -34} max={p.onu_tx != null ? 7 : -6} testid="client-tx" />
             </> : (
-              <Card title="Fibra" icon={Cable}><div className="text-sm text-slate-400">ONU não localizada na OLT por este login (o PPPoE deve estar no roteador do cliente). Busque pelo serial ou nome da ONU para ver o sinal.</div></Card>
+              <Card title="Fibra" icon={Cable}><NoOnu r={r} /></Card>
             )}
           </div>
 
@@ -326,7 +335,7 @@ export function ClientDashboard({ r, onRefresh, busy, initialTab = "resumo" }) {
       {tab === "fibra" && (
         o ? <div className="grid gap-4 lg:grid-cols-3">
           <Card title="ONU" icon={Cable} className="lg:col-span-1">
-            <KV rows={[["Estado", on.off ? `fora${on.cause ? ` (${on.cause})` : ""}` : "online"], ["OLT", o.olt_name], ["Posição", onuName(o), true], ["Modelo", o.type], ["Serial", o.sn, true],
+            <KV rows={[r.onu_via === "mac" ? ["Achada por", `MAC ${r.mac_search?.mac}${r.mac_search?.vlan ? ` · VLAN ${r.mac_search.vlan}` : ""}`] : null, ["Estado", on.off ? `fora${on.cause ? ` (${on.cause})` : ""}` : "online"], ["OLT", o.olt_name], ["Posição", onuName(o), true], ["Modelo", o.type], ["Serial", o.sn, true],
               ["Nome", o.name || o.description], ["Online há", dur(on.online_s)], ["Distância", on.distance_m != null ? `${(on.distance_m / 1000).toFixed(2)} km` : "—"],
               ["ONU recebe", p.onu_rx != null ? `${p.onu_rx} dBm` : "—"], ["ONU transmite", p.onu_tx != null ? `${p.onu_tx} dBm` : "—"], ["OLT recebe", p.olt_rx != null ? `${p.olt_rx} dBm` : "—"],
               p.down_att != null ? ["Atenuação desc./sub.", `${p.down_att} / ${p.up_att} dB`] : null]} />
@@ -339,7 +348,7 @@ export function ClientDashboard({ r, onRefresh, busy, initialTab = "resumo" }) {
               <tbody>{r.history.map((h, i) => <tr key={i} className="border-t border-line/60"><td className="py-1 font-mono text-slate-300">{h.up || "—"}</td><td className="font-mono text-slate-300">{h.down || "online"}</td>
                 <td className={h.kind === "fibra" ? "text-red-300" : h.kind === "energia" ? "text-amber-200" : "text-slate-300"}>{h.cause || "—"}{h.kind === "fibra" ? " · sinal" : h.kind === "energia" ? " · energia" : ""}</td></tr>)}</tbody></table>}
           </Card>
-        </div> : <Card title="Fibra" icon={Cable}><div className="text-sm text-slate-400">ONU não localizada na OLT por este login. Busque pelo serial ou pelo nome da ONU para ver sinal, histórico de quedas e a PON.</div></Card>
+        </div> : <Card title="Fibra" icon={Cable}><NoOnu r={r} long /></Card>
       )}
 
       {tab === "diag" && <Card title="Diagnóstico" icon={Sparkles}>{d.findings.length ? <div className="space-y-2">{d.findings.map((f, i) => <Finding key={i} f={f} />)}</div> : <div className="text-sm text-emerald-300">Nada fora do normal.</div>}</Card>}

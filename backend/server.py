@@ -16248,6 +16248,110 @@ class AccessClientIn(BaseModel):
     pon: Optional[int] = None
     onu: Optional[int] = None
     login: str = ""
+    mac: str = ""
+
+
+async def _access_onu(user: dict, olt_id: str, slot: int, pon: int, onu: int):
+    """Parte da ONU na Ficha: estado agora, sinal, histórico de quedas e vizinhos da PON."""
+    onu_doc, onu_out, power, history, neighbors, live = None, None, {}, [], {}, None
+    onu_doc = await db.gpon_onus.find_one({"olt_id": olt_id, "slot": slot, "pon": pon, "onu": onu}, {"_id": 0}) or {}
+    live = await gpon_onu_live(GponLiveIn(olt_id=olt_id, slot=slot, pon=pon, onu=onu), user)
+    dev = await db.devices.find_one({"id": olt_id}, {"_id": 0, "device_type": 1, "name": 1}) or {}
+    vt = (dev.get("device_type") or "").lower()
+    det = live.get("detail") or {}
+    if vt == "huawei":
+        extra = accessdiag.parse_hw_ont_extra(live.get("detail_raw") or "")
+        power = accessdiag.parse_hw_optical(live.get("attenuation") or "")
+        last = accessdiag._dt(extra.get("last_down") or "")
+        history = [{"up": None, "down": last, "cause": extra.get("cause") or ""}] if last else []
+        onu_out = {"off": (extra.get("run") or det.get("phase") or "").lower() not in ("online", ""), "cause": extra.get("cause") or det.get("cause") or "",
+                   "distance_m": extra.get("distance_m"), "online_s": None}
+    elif vt == "fiberhome":
+        rx = det.get("rx")
+        power = {"onu_rx": rx} if isinstance(rx, (int, float)) else {}
+        onu_out = {"off": (det.get("phase") or "").lower() not in ("up", "online", "working", "active"), "cause": ""}
+    else:
+        raw = live.get("detail_raw") or ""
+        extra = accessdiag.parse_zte_detail_extra(raw)
+        history = accessdiag.parse_zte_history(raw)
+        power = accessdiag.parse_zte_attenuation(live.get("attenuation") or "")
+        last_cause = next((h["cause"] for h in history if h.get("down")), "") if history and history[0].get("down") else ""
+        onu_out = {"off": (extra.get("phase") or det.get("phase") or "working") != "working", "cause": last_cause or det.get("cause") or "",
+                   "distance_m": extra.get("distance_m"), "online_s": extra.get("online_s")}
+    # vizinhos da mesma PON (do último ciclo de monitoramento)
+    pon_onus = await db.gpon_onus.find({"olt_id": olt_id, "slot": slot, "pon": pon},
+                                       {"_id": 0, "onu": 1, "off": 1, "phase": 1, "down_since": 1, "name": 1, "rx": 1}).to_list(1000)
+    mine_down = (onu_doc or {}).get("down_since")
+    same = 0
+    if onu_out["off"] and mine_down:
+        t0 = datetime.fromisoformat(mine_down)
+        for o in pon_onus:
+            if o["onu"] != onu and o.get("off") and o.get("down_since"):
+                try:
+                    if abs((datetime.fromisoformat(o["down_since"]) - t0).total_seconds()) <= 900:
+                        same += 1
+                except ValueError:
+                    pass
+    offl = [o for o in pon_onus if o.get("off")]
+    neighbors = {"total": len(pon_onus), "offline": len(offl), "same_window": same,
+                 "offline_energia": sum(1 for o in offl if "dying" in (o.get("phase") or "").lower()),
+                 "offline_list": [{"onu": o["onu"], "name": o.get("name") or "", "phase": o.get("phase") or "", "since": o.get("down_since")} for o in offl][:40]}
+    return onu_doc, onu_out, power, history, neighbors, live
+
+
+_MAC_SEM = asyncio.Semaphore(6)
+
+
+async def _onu_by_mac(user: dict, mac: str, tag: str = "") -> Optional[dict]:
+    """Procura nas OLTs da operação em qual ONU o MAC do roteador (o que o BNG vê no PPPoE) foi aprendido."""
+    if not accessdiag.mac_hex(mac):
+        return None
+    ids = await _gpon_olt_ids(user, tag)
+    devs = [d async for d in db.devices.find({"id": {"$in": ids}}, {"_id": 0})]
+
+    async def one(dev):
+        # mesma busca do "Procurar ONU pelo serial (ou MAC)" do Script de OLT, que já funciona nas OLTs
+        vt = (dev.get("device_type") or "").lower()
+        key = oltgen.norm_mac(mac)
+        try:
+            async with _MAC_SEM:
+                if vt == "huawei":
+                    hit = await _hw_find(dev, "mac", olthw.hw_mac(key))
+                    return dev, ({"vendor": "huawei", "frame": hit["frame"], "slot": hit["slot"], "pon": hit["port"], "onu": hit["ont"],
+                                  "vlan": hit.get("vlan")} if hit else None), [c.format(mac=olthw.hw_mac(key)) for c in olthw.MAC_COMMANDS]
+                if vt != "zte":
+                    return dev, None, []
+                cli = await asyncio.wait_for(_connect_device(dev), 30)
+                cmds = []
+                try:
+                    for c in oltgen.MAC_COMMANDS:
+                        cmds.append(c.format(mac=key))
+                        raw = _out_text(await cli.run_command(cmds[-1], timeout=60))
+                        hit = oltgen.parse_mac_lookup(raw, key)
+                        if hit:
+                            return dev, {"vendor": "zte", "slot": hit["slot"], "pon": hit["pon"], "onu": hit["onu"], "vlan": hit.get("vlan"),
+                                         "platform": hit.get("platform")}, cmds
+                        if not re.search(r"invalid|unrecognized|error|%", raw, re.I):
+                            break
+                finally:
+                    await cli.close()
+                return dev, None, cmds
+        except Exception as e:
+            logger.info("busca de MAC na OLT %s falhou: %s", dev.get("name"), e)
+        return dev, None, []
+    if not devs:
+        return None
+    found, tried = None, []
+    for r in await asyncio.gather(*[asyncio.wait_for(one(d), 150) for d in devs], return_exceptions=True):
+        if isinstance(r, Exception):
+            continue
+        dev, loc, cmds = r
+        tried.append(dev["name"])
+        if loc and not found:
+            found = {"olt_id": dev["id"], "olt": dev["name"], **loc}
+        if cmds:
+            await _olt_log(user, dev, commands=cmds, commands_count=len(cmds))
+    return found or {"found": False, "olts": tried}
 
 
 @api.post("/accessnet/client")
@@ -16257,55 +16361,46 @@ async def access_client(body: AccessClientIn, user: dict = Depends(get_current_u
     from zoneinfo import ZoneInfo
     now_local = datetime.now(ZoneInfo("America/Sao_Paulo")).replace(tzinfo=None)
     onu_doc, onu_out, power, history, neighbors, live = None, None, {}, [], {}, None
+    via = ""
+    mac_search = None
     if body.olt_id and body.slot is not None and body.pon is not None and body.onu is not None:
-        onu_doc = await db.gpon_onus.find_one({"olt_id": body.olt_id, "slot": body.slot, "pon": body.pon, "onu": body.onu}, {"_id": 0}) or {}
-        live = await gpon_onu_live(GponLiveIn(olt_id=body.olt_id, slot=body.slot, pon=body.pon, onu=body.onu), user)
-        dev = await db.devices.find_one({"id": body.olt_id}, {"_id": 0, "device_type": 1, "name": 1}) or {}
-        vt = (dev.get("device_type") or "").lower()
-        det = live.get("detail") or {}
-        if vt == "huawei":
-            extra = accessdiag.parse_hw_ont_extra(live.get("detail_raw") or "")
-            power = accessdiag.parse_hw_optical(live.get("attenuation") or "")
-            last = accessdiag._dt(extra.get("last_down") or "")
-            history = [{"up": None, "down": last, "cause": extra.get("cause") or ""}] if last else []
-            onu_out = {"off": (extra.get("run") or det.get("phase") or "").lower() not in ("online", ""), "cause": extra.get("cause") or det.get("cause") or "",
-                       "distance_m": extra.get("distance_m"), "online_s": None}
-        elif vt == "fiberhome":
-            rx = det.get("rx")
-            power = {"onu_rx": rx} if isinstance(rx, (int, float)) else {}
-            onu_out = {"off": (det.get("phase") or "").lower() not in ("up", "online", "working", "active"), "cause": ""}
-        else:
-            raw = live.get("detail_raw") or ""
-            extra = accessdiag.parse_zte_detail_extra(raw)
-            history = accessdiag.parse_zte_history(raw)
-            power = accessdiag.parse_zte_attenuation(live.get("attenuation") or "")
-            last_cause = next((h["cause"] for h in history if h.get("down")), "") if history and history[0].get("down") else ""
-            onu_out = {"off": (extra.get("phase") or det.get("phase") or "working") != "working", "cause": last_cause or det.get("cause") or "",
-                       "distance_m": extra.get("distance_m"), "online_s": extra.get("online_s")}
-        # vizinhos da mesma PON (do último ciclo de monitoramento)
-        pon_onus = await db.gpon_onus.find({"olt_id": body.olt_id, "slot": body.slot, "pon": body.pon},
-                                           {"_id": 0, "onu": 1, "off": 1, "phase": 1, "down_since": 1, "name": 1, "rx": 1}).to_list(1000)
-        mine_down = (onu_doc or {}).get("down_since")
-        same = 0
-        if onu_out["off"] and mine_down:
-            t0 = datetime.fromisoformat(mine_down)
-            for o in pon_onus:
-                if o["onu"] != body.onu and o.get("off") and o.get("down_since"):
-                    try:
-                        if abs((datetime.fromisoformat(o["down_since"]) - t0).total_seconds()) <= 900:
-                            same += 1
-                    except ValueError:
-                        pass
-        offl = [o for o in pon_onus if o.get("off")]
-        neighbors = {"total": len(pon_onus), "offline": len(offl), "same_window": same,
-                     "offline_energia": sum(1 for o in offl if "dying" in (o.get("phase") or "").lower()),
-                     "offline_list": [{"onu": o["onu"], "name": o.get("name") or "", "phase": o.get("phase") or "", "since": o.get("down_since")} for o in offl][:40]}
+        onu_doc, onu_out, power, history, neighbors, live = await _access_onu(user, body.olt_id, body.slot, body.pon, body.onu)
+    elif body.mac:
+        # busca direta pelo MAC do roteador (digitado na Ficha): acha a ONU onde a OLT aprendeu o MAC
+        if not accessdiag.mac_hex(body.mac):
+            raise HTTPException(400, "MAC inválido")
+        loc = await _onu_by_mac(user, body.mac, body.tag)
+        mac_search = {"mac": body.mac, **(loc or {"found": False})}
+        if loc and loc.get("olt_id"):
+            mac_search["found"] = True
+            onu_doc, onu_out, power, history, neighbors, live = await _access_onu(user, loc["olt_id"], loc["slot"], loc["pon"], loc["onu"])
+            onu_doc = {"olt_id": loc["olt_id"], "olt_name": loc.get("olt"), "slot": loc["slot"], "pon": loc["pon"], "onu": loc["onu"],
+                       "frame": loc.get("frame", 0), "platform": "huawei" if loc.get("vendor") == "huawei" else loc.get("platform"), **(onu_doc or {})}
+            via = "mac"
     login = body.login.strip() or ((onu_doc or {}).get("pppoe") or [""])[0]
     bng = None
     if login:
         if not _ACC_LOGIN.match(login):
             raise HTTPException(400, "Login PPPoE inválido")
         bng = await _bng_lookup(user, login, body.tag)
+    if not onu_doc and not mac_search and bng and bng.get("online") and bng.get("mac"):
+        key = accessdiag.mac_hex(bng["mac"])
+        hit = await db.access_mac_cache.find_one({"mac": key}, {"_id": 0})
+        loc = hit if hit and hit.get("at", 0) > time.time() - 7 * 86400 and hit.get("olt_id") in await _gpon_olt_ids(user, body.tag) else None
+        if not loc:
+            loc = await _onu_by_mac(user, bng["mac"], body.tag)
+            if loc and loc.get("olt_id"):
+                await db.access_mac_cache.update_one({"mac": key}, {"$set": {**loc, "mac": key, "login": login, "at": time.time()}}, upsert=True)
+        mac_search = {"mac": bng["mac"], **(loc or {"found": False})}
+        if loc and loc.get("olt_id"):
+            mac_search["found"] = True
+            try:
+                onu_doc, onu_out, power, history, neighbors, live = await _access_onu(user, loc["olt_id"], loc["slot"], loc["pon"], loc["onu"])
+                onu_doc = {"olt_id": loc["olt_id"], "olt_name": loc.get("olt"), "slot": loc["slot"], "pon": loc["pon"], "onu": loc["onu"],
+                           "frame": loc.get("frame", 0), "platform": "huawei" if loc.get("vendor") == "huawei" else loc.get("platform"), **(onu_doc or {})}
+                via = "mac"
+            except Exception as e:
+                mac_search["error"] = f"{type(e).__name__}: {str(e)[:150]}"
     diag = accessdiag.diagnose(onu_out, power, history, neighbors, bng if bng and bng.get("configured") else None, now_local)
     cg = None
     if bng and bng.get("online") and cgnmod.is_cgn_ip(bng.get("ip", "")):
@@ -16318,7 +16413,7 @@ async def access_client(body: AccessClientIn, user: dict = Depends(get_current_u
     hist_out = [{"up": h["up"].strftime("%Y-%m-%d %H:%M:%S") if h.get("up") else None,
                  "down": h["down"].strftime("%Y-%m-%d %H:%M:%S") if h.get("down") else None,
                  "cause": h["cause"], "kind": accessdiag.cause_kind(h["cause"])} for h in history[:20]]
-    return {"login": login, "onu": onu_doc, "onu_now": onu_out, "power": power, "history": hist_out, "neighbors": neighbors,
+    return {"login": login, "onu": onu_doc, "onu_via": via, "mac_search": mac_search, "onu_now": onu_out, "power": power, "history": hist_out, "neighbors": neighbors,
             "bng": bng, "cgnat": cg, "diag": diag, "live": {k: (live or {}).get(k) for k in ("interface", "detail_raw", "attenuation")} if live else None}
 
 

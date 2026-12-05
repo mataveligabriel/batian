@@ -8,6 +8,7 @@ import { useAuth } from "@/context/AuthContext";
 import { DeviceSelect } from "@/components/TagSelect";
 import { AccessTabs, useAccessTag } from "@/components/AccessTabs";
 import { ClientDashboard } from "@/components/ClientDashboard";
+import { cleanMac, isMac } from "@/lib/mac";
 import { Search, Loader2, UserSearch, Cable, Router, AlertTriangle, CheckCircle2, Info, XCircle, Settings2, RefreshCw, X, ChevronDown, ChevronRight, Network } from "lucide-react";
 
 // Ficha do cliente (Rede de Acesso): acha a ONU pelo login PPPoE / serial / nome, consulta a OLT e o BNG agora
@@ -236,8 +237,15 @@ export default function AccessClient() {
   const at = useAccessTag();
   useEffect(() => { setFound(null); setRes(null); setCur(null); }, [at.tag]);
   const search = async (text) => {
-    const t = (text ?? q).trim();
+    const t = cleanMac((text ?? q).trim());
     if (!t) return;
+    if (isMac(t)) {                       // MAC do roteador: acha a ONU direto nas OLTs
+      setQ(t); setSp({ q: t }); setFound([]); setRes(null);
+      setCur({ o: null, login: "", mac: t }); setBusy("diag");
+      try { setRes((await api.post("/accessnet/client", { tag: at.tag, mac: t })).data); }
+      catch (e) { toast.error(formatApiError(e)); } finally { setBusy(""); }
+      return;
+    }
     setBusy("search"); setRes(null); setCur(null); setSp({ q: t });
     try {
       const r = await api.get("/gpon/search", { params: { q: t, tag: at.tag } });
@@ -258,7 +266,7 @@ export default function AccessClient() {
       <div className="flex items-start justify-between flex-wrap gap-3 mb-4">
         <div>
           <h1 className="font-heading text-2xl sm:text-[1.75rem] font-semibold tracking-tight text-slate-100 flex items-center gap-2"><UserSearch className="w-6 h-6 text-brand-soft" />Ficha do cliente</h1>
-          <p className="text-sm text-slate-400 mt-1 max-w-3xl">Digite o login PPPoE, o serial ou o nome da ONU. O BastiON consulta a OLT e o BNG agora e diz o que está acontecendo: fibra, energia, sinal ou PPPoE.</p>
+          <p className="text-sm text-slate-400 mt-1 max-w-3xl">Digite o login PPPoE, o serial, o nome da ONU ou o MAC do roteador. O BastiON consulta a OLT e o BNG agora e diz o que está acontecendo: fibra, energia, sinal ou PPPoE.</p>
         </div>
         {admin && <Button variant="outline" onClick={() => setCfg(v => !v)} className="h-9 border-line text-slate-200" data-testid="access-cfg-btn"><Settings2 className="w-4 h-4 mr-1" />BNGs e CGNATs</Button>}
       </div>
@@ -266,7 +274,7 @@ export default function AccessClient() {
       {cfg && <div className="mb-3"><Settings onClose={() => setCfg(false)} /></div>}
       <form onSubmit={e => { e.preventDefault(); search(); }} className="flex gap-2 mb-4 max-w-2xl">
         <div className="relative flex-1"><Search className="w-4 h-4 absolute left-3 top-1/2 -translate-y-1/2 text-slate-500" />
-          <Input value={q} onChange={e => setQ(e.target.value)} placeholder="login PPPoE, serial (ZTEG…) ou nome da ONU" className="h-10 pl-9 bg-sunken border-line" autoFocus data-testid="access-q" /></div>
+          <Input value={q} onChange={e => setQ(cleanMac(e.target.value))} placeholder="login PPPoE, serial (ZTEG…), nome da ONU ou MAC do roteador" className="h-10 pl-9 bg-sunken border-line" autoFocus data-testid="access-q" /></div>
         <Button type="submit" disabled={!!busy} className="h-10 bg-brand hover:bg-brand-strong" data-testid="access-go">{busy === "search" ? <Loader2 className="w-4 h-4 animate-spin" /> : "Diagnosticar"}</Button>
       </form>
       {found && found.length > 1 && !cur && (
@@ -280,7 +288,7 @@ export default function AccessClient() {
         </div>
       )}
       {busy === "diag" && <div className="flex items-center gap-2 text-sm text-slate-400"><Loader2 className="w-4 h-4 animate-spin" />Consultando a OLT e o BNG…</div>}
-      {res && <div className="max-w-7xl"><ClientDashboard r={res} busy={busy === "diag"} onRefresh={() => cur && open(cur.o, cur.login)} /></div>}
+      {res && <div className="max-w-7xl"><ClientDashboard r={res} busy={busy === "diag"} onRefresh={() => cur && (cur.mac ? search(cur.mac) : open(cur.o, cur.login))} /></div>}
       <div className="mt-6"><CgnatPools key={at.tag} tag={at.tag} /></div>
       {found && !found.length && !res && busy !== "diag" && <div className="text-sm text-slate-500">Nenhuma ONU com esse login/serial/nome nas OLTs monitoradas (GPON).</div>}
     </div>

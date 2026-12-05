@@ -113,3 +113,13 @@ def test_hw_list_line_brief_session():
     s = A.hw_list_line(t, "clienteteste")
     assert s["online"] and s["index"] == 24585 and s["ip"] == "100.64.15.231" and s["brief"]
     assert A.hw_list_line(t, "outrocliente") is None
+
+
+def test_mac_location_zte_huawei():
+    z = "0000.5e00.5301     3016  Dynamic  gpon-onu_1/2/3:14       vport 1"
+    assert A.parse_mac_location(z, "00:00:5E:00:53:01") == {"vendor": "zte", "slot": 2, "pon": 3, "onu": 14, "vlan": 3016}
+    assert A.parse_mac_location("0000.5e00.5301  3016  Dynamic  vport-1/4/7.22:1", "0000-5e00-5301")["onu"] == 22
+    hw = "   125      -  gpon 0000-5e00-5301 dynamic  0 /1 /5   12   1     3016"
+    assert A.parse_mac_location(hw, "0000.5e00.5301")["onu"] == 12
+    assert A.parse_mac_location(z, "0000-5e00-5302") is None
+    assert A.mac_fmt("D4:01:C3:7D:96:68", "dash") == "d401-c37d-9668"

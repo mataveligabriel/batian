@@ -383,3 +383,46 @@ def hw_ids_for(text: str, login: str) -> List[int]:
         if name == low or name.split("@")[0] == low:
             out.append(int(m.group(1)))
     return list(dict.fromkeys(out))[:3]
+
+
+# ----- PPPoE -> ONU pelo MAC (o MAC que o BNG vê é aprendido pela OLT na porta da ONU) -----
+def mac_hex(mac: str) -> str:
+    h = re.sub(r"[^0-9a-f]", "", (mac or "").lower())
+    return h if len(h) == 12 else ""
+
+
+def mac_fmt(mac: str, style: str) -> str:
+    h = mac_hex(mac)
+    if not h:
+        return ""
+    if style == "dot":                    # ZTE: d401.c37d.9668
+        return f"{h[0:4]}.{h[4:8]}.{h[8:12]}"
+    if style == "dash":                   # Huawei: d401-c37d-9668
+        return f"{h[0:4]}-{h[4:8]}-{h[8:12]}"
+    return ":".join(h[i:i + 2] for i in range(0, 12, 2))
+
+
+def parse_mac_location(text: str, mac: str) -> Optional[dict]:
+    """Acha a ONU onde a OLT aprendeu o MAC. ZTE: gpon-onu_1/2/3:14, gpon_onu-1/2/3:14 ou vport-1/2/3.14:1.
+    Huawei (display mac-address / display location): F/S/P e o ONT-ID na mesma linha ou em linhas 'F/S/P' e 'ONT-ID'."""
+    h = mac_hex(mac)
+    if not h or not text:
+        return None
+    lines = text.splitlines()
+    for ln in lines:
+        flat = re.sub(r"[^0-9a-f]", "", ln.lower())
+        if h not in flat:
+            continue
+        m = re.search(r"gpon[-_]onu[-_](\d+)/(\d+)/(\d+):(\d+)", ln, re.I) or re.search(r"vport-(\d+)/(\d+)/(\d+)\.(\d+):\d+", ln, re.I)
+        if m:
+            vl = re.search(r"\b(\d{1,4})\b\s+(?:dynamic|static|Dynamic)", ln)
+            return {"vendor": "zte", "slot": int(m.group(2)), "pon": int(m.group(3)), "onu": int(m.group(4)), "vlan": int(vl.group(1)) if vl else None}
+        m = re.search(r"\b(\d+)\s*/\s*(\d+)\s*/\s*(\d+)\s+(\d+)\s+(\d+)\s+(\d+)\s*$", ln)     # Huawei: F /S /P  VPI(ONT)  VCI(GEM)  VLAN
+        if m:
+            return {"vendor": "huawei", "frame": int(m.group(1)), "slot": int(m.group(2)), "pon": int(m.group(3)), "onu": int(m.group(4)), "vlan": int(m.group(6))}
+    # display location: campos em linhas separadas
+    fsp = re.search(r"F\s*/\s*S\s*/\s*P\s*:\s*(\d+)\s*/\s*(\d+)\s*/\s*(\d+)", text, re.I)
+    ont = re.search(r"ONT[- ]?ID\s*:\s*(\d+)", text, re.I)
+    if fsp and ont and h in re.sub(r"[^0-9a-f]", "", text.lower()):
+        return {"vendor": "huawei", "frame": int(fsp.group(1)), "slot": int(fsp.group(2)), "pon": int(fsp.group(3)), "onu": int(ont.group(1)), "vlan": None}
+    return None

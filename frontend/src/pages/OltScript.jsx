@@ -8,6 +8,7 @@ import { Checkbox } from "@/components/ui/checkbox";
 import { toast } from "sonner";
 import { DeviceSelect } from "@/components/TagSelect";
 import { OltMigration } from "@/components/OltMigration";
+import { cleanMac } from "@/lib/mac";
 import { Cpu, Copy, Download, Loader2, Plus, Trash2, ScanSearch, AlertTriangle, RotateCcw, Router, Search, Unplug, CheckCircle2, XCircle, Send, PowerOff, History, ArrowLeftRight } from "lucide-react";
 
 const KEY = "bastion_oltgen_form";                       // formulário lembrado neste navegador, sem senhas
@@ -752,7 +753,7 @@ function OnuRemove({ meta, devices }) {
           <div className="flex flex-wrap items-end gap-2">
             <div className="w-56">
               <Field label="Serial da ONU (ou MAC do cliente)">
-                <Input value={mac} onChange={e => setMac(e.target.value)} onKeyDown={e => e.key === "Enter" && findMac()}
+                <Input value={mac} onChange={e => setMac(cleanMac(e.target.value))} onKeyDown={e => e.key === "Enter" && findMac()}
                   placeholder="ZTEGD4F3D9EC" className={inp} data-testid="onumac-mac" />
               </Field>
             </div>
@@ -1373,7 +1374,7 @@ function HwRemove({ devices }) {
           <div className="text-sm font-semibold text-slate-200">Procurar ONT pelo serial ou MAC</div>
           <div className="flex flex-wrap items-end gap-2">
             <div className="w-56"><Field label="Serial (ou MAC do cliente)">
-              <Input value={q} onChange={e => setQ(e.target.value)} onKeyDown={e => e.key === "Enter" && find()} placeholder="HWTC-A1B2C3D4" className={inp} data-testid="hw-find-q" /></Field></div>
+              <Input value={q} onChange={e => setQ(cleanMac(e.target.value))} onKeyDown={e => e.key === "Enter" && find()} placeholder="HWTC-A1B2C3D4" className={inp} data-testid="hw-find-q" /></Field></div>
             <div className="flex-1 min-w-[180px]"><Field label="Em qual OLT">
               <DeviceSelect value={qDev} onChange={e => setQDev(e.target.value)} className="w-full h-9 rounded-md bg-sunken border border-line px-2 text-slate-100" data-testid="hw-find-dev" devices={devices} label={d => `${d.name} · ${d.host}`}>
                 <option value="all">Todas as OLTs Huawei ({devices.length})</option>
