@@ -183,7 +183,12 @@ class TelnetClientWrapper:
         if not self._pump:
             await self.open_shell()
         banner = await self._read_until_idle(idle=2.0, hard=15)
-        from ssh_service import PAGINATION_OFF, learn_prompt
+        from ssh_service import PAGINATION_OFF, learn_prompt, login_question
+        for _ in range(2):
+            if not login_question(banner):
+                break
+            self._send(b"N\r\n")
+            banner = await self._read_until_idle(idle=2.0, hard=15) or banner
         for pre in (PAGINATION_OFF.get(self.device_type) or "").splitlines():
             self._send(pre.encode() + b"\r\n")
             banner = await self._read_until_idle(idle=1.0, hard=8) or banner

@@ -62,6 +62,17 @@ _QUESTION = re.compile(r"(\[y/n\]|\(y/n\)|yes/no|\by\|n\b|password|senha|usernam
 _ANSI_B = re.compile(rb"\x1b\[[0-9;?]*[A-Za-z]")
 
 
+# Pergunta no login (Huawei VRP com senha inicial/expirada): "The password needs to be changed. Change now? [Y/N]:"
+_LOGIN_Q = re.compile(r"(change\s+now|change\s+the\s+password|modify\s+the\s+password|password\s+needs\s+to\s+be\s+changed|password\s+has\s+expired)"
+                      r"[^\n]*?[\[(]\s*y\s*/\s*n\s*[\])][^\n]*$", re.I)
+
+
+def login_question(buf: bytes) -> bool:
+    """O equipamento parou no login perguntando se quer trocar a senha (responder N, senão o 1º comando vira a resposta)."""
+    tail = _ANSI_B.sub(b"", (buf or b"")[-400:]).decode("utf-8", "replace").replace("\r", "\n").rstrip(" ")
+    return bool(_LOGIN_Q.search(tail))
+
+
 def learn_prompt(buf: bytes) -> Optional[str]:
     """Do que o equipamento mostrou ao entrar, tira o 'miolo' do prompt (o nome do host):
     'OLT-PENHA#' → 'OLT-PENHA', '<SW-CGS>' → 'SW-CGS', '[admin@MikroTik] >' → 'admin@MikroTik'."""
@@ -375,6 +386,11 @@ class SSHClientWrapper:
         proc = await self.conn.create_process(term_type="vt100", term_size=(200, 100), encoding=None)
         try:
             banner = await self._read_until_idle(proc, idle=1.5, hard=10)
+            for _ in range(2):
+                if not login_question(banner):
+                    break
+                proc.stdin.write(b"N\n")
+                banner = await self._read_until_idle(proc, idle=1.5, hard=10) or banner
             for pre in (PAGINATION_OFF.get(self.device_type) or "").splitlines():
                 proc.stdin.write((pre + "\n").encode())
                 banner = await self._read_until_idle(proc, idle=1.0, hard=8) or banner
@@ -442,6 +458,11 @@ class ShellSession:
     async def open(self):
         self.proc = await self.w.conn.create_process(term_type="vt100", term_size=(200, 100), encoding=None)
         banner = await self.w._read_until_idle(self.proc, idle=1.5, hard=10)
+        for _ in range(2):
+            if not login_question(banner):
+                break
+            self.proc.stdin.write(b"N\n")
+            banner = await self.w._read_until_idle(self.proc, idle=1.5, hard=10) or banner
         for pre in (PAGINATION_OFF.get(self.w.device_type) or "").splitlines():
             self.proc.stdin.write((pre + "\n").encode())
             banner = await self.w._read_until_idle(self.proc, idle=1.0, hard=8) or banner
