@@ -177,6 +177,10 @@ export function Ficha({ r, onRefresh, busy }) {
                 <div className="text-red-300">Não está conectado em nenhum BNG ({(b.bngs || []).join(", ")}).</div>
                 {(b.reasons || []).slice(-6).reverse().map((x, i) => <div key={i} className="text-slate-300"><span className="text-slate-500">{x.time} · {x.kind}:</span> {x.reason}</div>)}
                 {b.errors?.length > 0 && b.errors.map((e, i) => <div key={i} className="text-amber-300">{e.bng}: {e.error}</div>)}
+                {b.raw && <div className="pt-1">
+                  <div className="text-slate-400">O que o BNG respondeu:</div>
+                  <pre className="mt-1 max-h-64 overflow-auto rounded bg-sunken border border-line p-2 text-[11px] text-slate-300 whitespace-pre" data-testid="bng-raw-inline">{b.raw.slice(0, 4000)}</pre>
+                </div>}
               </div>
             )}
         </div>

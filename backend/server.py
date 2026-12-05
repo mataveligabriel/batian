@@ -15985,18 +15985,18 @@ async def _bng_lookup(user: dict, login: str, tag: str = "") -> dict:
         tries = []
         async with sem:
             try:
-                out = (await asyncio.wait_for(_bng_run(dev, [cmd.format(u=login)]), 90))[0]
+                out = (await asyncio.wait_for(_bng_run(dev, [cmd.format(u=login)]), 150))[0]
                 tries.append({"command": cmd.format(u=login), "output": out.strip()[-2500:]})
                 sess = (accessdiag.parse_bng_huawei(out) if vendor == "huawei" else accessdiag.parse_bng_juniper(out, now_brt()) if vendor == "juniper"
                         else accessdiag.parse_bng_generic(out, vendor))
                 if not sess and vendor == "huawei":
                     # login gravado com domínio ou versão que não acha pelo nome: procura na lista e consulta pelo ID
                     c2 = f"display access-user | include {login}"
-                    lst = (await asyncio.wait_for(_bng_run(dev, [c2]), 120))[0]
+                    lst = (await asyncio.wait_for(_bng_run(dev, [c2]), 180))[0]
                     tries.append({"command": c2, "output": lst.strip()[-2500:]})
                     for uid in accessdiag.hw_ids_for(lst, login):
                         c3 = f"display access-user user-id {uid} verbose"
-                        out = (await asyncio.wait_for(_bng_run(dev, [c3]), 90))[0]
+                        out = (await asyncio.wait_for(_bng_run(dev, [c3]), 150))[0]
                         tries.append({"command": c3, "output": out.strip()[-2500:]})
                         sess = accessdiag.parse_bng_huawei(out)
                         if sess:
