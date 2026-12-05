@@ -352,3 +352,14 @@ def merge_findings(diag: dict, extra: List[dict]) -> dict:
     if worst in ("bad", "warn"):
         return {**diag, "findings": F, "status": worst, "headline": F[0]["title"]}
     return {**diag, "findings": F}
+
+
+def hw_ids_for(text: str, login: str) -> List[int]:
+    """Linhas do `display access-user | include <login>`: ID do usuário (1ª coluna) quando o nome bate (com ou sem @domínio)."""
+    out = []
+    low = (login or "").lower()
+    for m in re.finditer(r"^\s*(\d+)\s+(\S+)\s", text or "", re.M):
+        name = m.group(2).lower()
+        if name == low or name.split("@")[0] == low:
+            out.append(int(m.group(1)))
+    return list(dict.fromkeys(out))[:3]

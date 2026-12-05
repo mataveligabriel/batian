@@ -1785,3 +1785,4 @@ Em **Configurações → Automação e alertas → Grupos de alerta do Telegram*
 - **Importar usuários (CSV):** Usuários → Importar (CSV). Modelo para baixar; colunas `nome; email; perfil; modulos; operacoes; senha` (módulos e operações separados por `|`, vazio = todos). Confere tudo antes de criar; senha vazia é gerada e mostrada uma única vez.
 - **SSO (login único):** em quem é criado no 1º login dá para definir os módulos, as operações padrão e a operação pelo grupo do provedor (`Grupo=TAG`, ex.: `NOC-FLEX=FLEX`).
 - As rotas da Rede de Acesso passaram para `/api/accessnet/...`.
+- BNG Huawei (NE20/NE8000): se `display access-user username <login> verbose` não achar o login (login gravado com domínio, versão diferente), o BastiON procura em `display access-user | include <login>`, pega o ID do usuário e consulta `display access-user user-id <ID> verbose`. Quando não acha em nenhum BNG, a Ficha mostra em "Saída do BNG" o que cada comando respondeu.

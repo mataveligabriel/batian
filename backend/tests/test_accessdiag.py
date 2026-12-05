@@ -94,3 +94,13 @@ def test_bng_mikrotik():
     assert b["user"] == "clienteteste" and b["ip"] == "100.64.0.30" and b["mac"] == "AA:AA:BB:BB:CC:CC"
     assert b["uptime_s"] == 3600 + 13 * 60 + 25
     assert A.parse_bng_generic("Flags: R - radius", "mikrotik") is None
+
+
+def test_hw_list_ids():
+    t = """<BNG>display access-user | include clienteteste
+  1536       clienteteste                    Eth-Trunk0.1356   100.64.5.88     aaaa-bbbb-cccc
+  1600       clienteteste2                   Eth-Trunk0.1356   100.64.5.89     aaaa-bbbb-cccd
+  1700       clienteteste@dominio            Eth-Trunk0.1356   100.64.5.90     aaaa-bbbb-ccce
+"""
+    assert A.hw_ids_for(t, "clienteteste") == [1536, 1700]
+    assert A.hw_ids_for(t, "outro") == []

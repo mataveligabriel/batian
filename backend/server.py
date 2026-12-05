@@ -15977,23 +15977,38 @@ async def _bng_lookup(user: dict, login: str, tag: str = "") -> dict:
         vendor = (dev.get("device_type") or "").lower()
         cmd = accessdiag.BNG_CMD.get(vendor)
         if not cmd:
-            return dev, None, f"tipo {vendor or '?'} sem suporte de BNG"
+            return dev, None, f"ERRO tipo {vendor or '?'} sem suporte de BNG (cadastre com o tipo Huawei, Juniper, MikroTik ou Cisco)", []
+        tries = []
         async with sem:
             try:
                 out = (await asyncio.wait_for(_bng_run(dev, [cmd.format(u=login)]), 90))[0]
+                tries.append({"command": cmd.format(u=login), "output": out.strip()[-2500:]})
+                sess = (accessdiag.parse_bng_huawei(out) if vendor == "huawei" else accessdiag.parse_bng_juniper(out, now_brt()) if vendor == "juniper"
+                        else accessdiag.parse_bng_generic(out, vendor))
+                if not sess and vendor == "huawei":
+                    # login gravado com domínio ou versão que não acha pelo nome: procura na lista e consulta pelo ID
+                    c2 = f"display access-user | include {login}"
+                    lst = (await asyncio.wait_for(_bng_run(dev, [c2]), 120))[0]
+                    tries.append({"command": c2, "output": lst.strip()[-2500:]})
+                    for uid in accessdiag.hw_ids_for(lst, login):
+                        c3 = f"display access-user user-id {uid} verbose"
+                        out = (await asyncio.wait_for(_bng_run(dev, [c3]), 90))[0]
+                        tries.append({"command": c3, "output": out.strip()[-2500:]})
+                        sess = accessdiag.parse_bng_huawei(out)
+                        if sess:
+                            break
             except Exception as e:
-                return dev, None, f"{type(e).__name__}: {str(e)[:120]}"
-        sess = (accessdiag.parse_bng_huawei(out) if vendor == "huawei" else accessdiag.parse_bng_juniper(out, now_brt()) if vendor == "juniper"
-                else accessdiag.parse_bng_generic(out, vendor))
-        return dev, sess, out
+                return dev, None, f"ERRO {type(e).__name__}: {str(e)[:160]}", tries
+        return dev, sess, out, tries
     res = await asyncio.gather(*[one(d) for d in devs])
     now = datetime.now(timezone.utc).isoformat()
-    for dev, _, _ in res:
+    for dev, _, _, _ in res:
         await db.sessions.insert_one({"id": os.urandom(8).hex(), "user_id": user["id"], "user_email": user.get("email"), "device_id": dev["id"],
                                       "device_name": dev["name"], "started_at": now, "ended_at": now, "duration_seconds": 0, "kind": "batch",
                                       "commands": [accessdiag.BNG_CMD.get((dev.get("device_type") or "").lower(), "").format(u=login)], "commands_count": 1})
-    errors = [{"bng": d["name"], "error": out} for d, s_, out in res if s_ is None and out and len(out) < 200]     # falha de conexão/tipo
-    for dev, sess, out in res:
+    errors = [{"bng": d["name"], "error": out[5:]} for d, s_, out, _ in res if s_ is None and (out or "").startswith("ERRO ")]     # falha de conexão/tipo
+    tries = [{"bng": d["name"], **t} for d, _, _, tr in res for t in tr]
+    for dev, sess, out, _ in res:
         if sess:
             return {"configured": True, "online": True, "bng": dev["name"], "bng_id": dev["id"], **sess, "raw": (out or "")[-6000:]}
     # não está online: por que caiu / por que não autentica (Huawei guarda no AAA)
@@ -16008,6 +16023,7 @@ async def _bng_lookup(user: dict, login: str, tag: str = "") -> dict:
             raw = (fail.strip()[-3000:] + "\n\n" + off.strip()[-3000:]).strip()
         except Exception as e:
             raw = f"não consegui ler os registros do AAA: {e}"
+    raw = "\n\n".join(f"== {t['bng']} · {t['command']}\n{t['output']}" for t in tries) + ("\n\n== registros do AAA\n" + raw if raw else "")
     return {"configured": True, "online": False, "reasons": reasons, "raw": raw, "bngs": [d["name"] for d in devs], "errors": errors[:5]}
 
 
