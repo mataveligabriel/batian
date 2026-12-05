@@ -11,6 +11,16 @@ const svc = (p) => PORTS[p] || "";
 const bps = (v) => (v == null ? "—" : v >= 1e9 ? `${(v / 1e9).toFixed(2)} Gbps` : v >= 1e6 ? `${(v / 1e6).toFixed(1)} Mbps` : v >= 1e3 ? `${Math.round(v / 1e3)} kbps` : `${Math.round(v)} bps`);
 const bytes = (b) => (b == null ? "—" : b >= 1e9 ? `${(b / 1e9).toFixed(2)} GB` : b >= 1e6 ? `${(b / 1e6).toFixed(1)} MB` : `${Math.round(b / 1e3)} kB`);
 const hhmm = (ms) => new Date(ms).toLocaleTimeString("pt-BR", { hour: "2-digit", minute: "2-digit" });
+const dt = (ms) => { const d = new Date(ms); const today = new Date().toDateString() === d.toDateString();
+  return today ? hhmm(ms) : `${d.toLocaleDateString("pt-BR", { day: "2-digit", month: "2-digit" })} ${hhmm(ms)}`; };
+// quando a conversa aconteceu: primeiro e último intervalo com tráfego e o pico
+function timing(values, ts, step) {
+  if (!values?.length || !ts?.length) return {};
+  let first = -1, last = -1, pk = 0;
+  values.forEach((v, i) => { if (v > 0) { if (first < 0) first = i; last = i; } if (v > values[pk]) pk = i; });
+  if (first < 0) return {};
+  return { first: ts[first], last: ts[last] + step * 1000, peakAt: ts[pk], peak: values[pk] };
+}
 const errMsg = (e) => e?.response?.data?.detail || e?.message || "falhou";
 
 export function useClientFlow(r) {
@@ -34,12 +44,13 @@ export function useClientFlow(r) {
 function conversations(data) {
   if (!data) return [];
   const me = data.ip;
+  const { ts, step } = data;
   const row = (dir) => (x) => {
     const [peer, proto, port] = x.parts;
     const p = Number(port?.value) || 0;
     return { id: `${dir}${x.id}`, dir, proto: proto?.label || "", peer: peer?.value, port: p, portLabel: p ? String(p) : "efêmera",
       src: dir === "up" ? me : `${peer?.value}${p ? `:${p}` : ""}`, dst: dir === "up" ? `${peer?.value}${p ? `:${p}` : ""}` : me,
-      svc: svc(p), bytes: x.bytes, avg: x.avg_bps, max: x.max_bps, values: x.values, share: x.share };
+      svc: svc(p), bytes: x.bytes, avg: x.avg_bps, max: x.max_bps, values: x.values, share: x.share, ...timing(x.values, ts, step) };
   };
   return [...data.up.peers.map(row("up")), ...data.down.peers.map(row("down"))].sort((a, b) => b.bytes - a.bytes);
 }
@@ -76,11 +87,24 @@ function AreaChart({ ts, down, up, height = 170 }) {
   );
 }
 
-function Spark({ values }) {
+function Spark({ values, ts }) {
+  const [h, setH] = useState(null);
   if (!values?.length) return null;
-  const max = Math.max(1, ...values);
-  const pts = values.map((v, i) => `${((i / Math.max(1, values.length - 1)) * 80).toFixed(1)},${(18 - (v / max) * 16).toFixed(1)}`).join(" ");
-  return <svg width="80" height="20" viewBox="0 0 80 20" aria-hidden className="text-brand-soft"><polyline points={pts} fill="none" stroke="currentColor" strokeWidth="1.3" /></svg>;
+  const n = values.length, max = Math.max(1, ...values);
+  const x = (i) => (i / Math.max(1, n - 1)) * 120;
+  const pts = values.map((v, i) => `${x(i).toFixed(1)},${(22 - (v / max) * 20).toFixed(1)}`).join(" ");
+  return (
+    <div className="relative w-[120px]">
+      <svg width="120" height="24" viewBox="0 0 120 24" className="text-brand-soft block"
+           onMouseMove={(e) => { const r = e.currentTarget.getBoundingClientRect(); setH(Math.max(0, Math.min(n - 1, Math.round(((e.clientX - r.left) / r.width) * (n - 1))))); }}
+           onMouseLeave={() => setH(null)}>
+        <polyline points={pts} fill="none" stroke="currentColor" strokeWidth="1.3" />
+        {h != null && <line x1={x(h)} x2={x(h)} y1="0" y2="24" stroke="currentColor" className="text-slate-400" />}
+      </svg>
+      {h != null && ts && <div className="absolute z-10 right-full mr-2 top-0 whitespace-nowrap rounded-md border border-line bg-panel px-2 py-0.5 text-[11px] text-slate-200 pointer-events-none">
+        {dt(ts[h])} · {bps(values[h])}</div>}
+    </div>
+  );
 }
 
 // resumo curto para o Resumo da Ficha
@@ -263,7 +287,7 @@ export function TrafficTab({ r, flow }) {
         </header>
         <div className="max-h-[24rem] overflow-auto">
           <table className="w-full text-[12px]">
-            <thead className="sticky top-0 bg-panel text-slate-400 text-left"><tr>{["", "Origem", "Destino", "Proto", "Serviço", "Volume", "Média", "No tempo"].map(h => <th key={h} className="font-normal px-2 py-1.5 whitespace-nowrap">{h}</th>)}</tr></thead>
+            <thead className="sticky top-0 bg-panel text-slate-400 text-left"><tr>{["", "Origem", "Destino", "Proto", "Serviço", "Quando", "Volume", "Média", "No tempo"].map(h => <th key={h} className="font-normal px-2 py-1.5 whitespace-nowrap">{h}</th>)}</tr></thead>
             <tbody>{shown.map(c => (
               <tr key={c.id} className={`border-t border-line/40 ${c.proto === "TCP" ? "bg-violet-400/[0.05]" : c.proto === "UDP" ? "bg-sky-400/[0.06]" : ""}`}>
                 <td className="px-2 py-1">{c.dir === "up" ? <ArrowUp className="w-3.5 h-3.5 text-sky-400" /> : <ArrowDown className="w-3.5 h-3.5 text-brand" />}</td>
@@ -271,11 +295,13 @@ export function TrafficTab({ r, flow }) {
                 <td className="px-2 py-1 font-mono whitespace-nowrap text-slate-200">{c.dst}</td>
                 <td className="px-2 py-1 text-slate-300">{c.proto}</td>
                 <td className="px-2 py-1 text-slate-300 whitespace-nowrap">{c.svc || (c.port ? "" : "portas altas")}</td>
+                <td className="px-2 py-1 whitespace-nowrap tabular-nums" title={c.first ? `de ${new Date(c.first).toLocaleString("pt-BR")} até ${new Date(c.last).toLocaleString("pt-BR")}` : undefined}>
+                  {c.first ? <><div className="text-slate-200">{dt(c.first)} → {dt(c.last)}</div><div className="text-[11px] text-slate-500">pico {dt(c.peakAt)} · {bps(c.peak)}</div></> : "—"}</td>
                 <td className="px-2 py-1 tabular-nums text-slate-100 whitespace-nowrap"><div>{bytes(c.bytes)}</div><div className="h-0.5 mt-0.5 rounded bg-sunken w-20"><div className="h-0.5 rounded bg-brand/70" style={{ width: `${Math.max(3, (c.bytes / top) * 100)}%` }} /></div></td>
                 <td className="px-2 py-1 tabular-nums text-slate-300 whitespace-nowrap">{bps(c.avg)}</td>
-                <td className="px-2 py-1"><Spark values={c.values} /></td>
+                <td className="px-2 py-1"><Spark values={c.values} ts={d.ts} /></td>
               </tr>))}
-              {!shown.length && <tr><td colSpan={8} className="px-3 py-6 text-center text-sm text-slate-500">{conv.length ? "Nada casa com o filtro." : "Sem conversas deste cliente no flow neste período."}</td></tr>}
+              {!shown.length && <tr><td colSpan={9} className="px-3 py-6 text-center text-sm text-slate-500">{conv.length ? "Nada casa com o filtro." : "Sem conversas deste cliente no flow neste período."}</td></tr>}
             </tbody>
           </table>
         </div>
