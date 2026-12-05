@@ -49,6 +49,7 @@ export default function Devices() {
   const [agents, setAgents] = useState([]);
   const [q, setQ] = useState("");
   const [tagFilter, setTagFilter] = useState("");
+  const [typeFilter, setTypeFilter] = useState("");
   const [open, setOpen] = useState(false);
   const [editing, setEditing] = useState(null);
   const [cloneOf, setCloneOf] = useState(null);
@@ -168,20 +169,26 @@ export default function Devices() {
   };
 
   const allTags = Array.from(new Set(devices.flatMap(d => d.tags || []))).sort();
+  // marcas/modelos (tipo do equipamento) dentro do grupo escolhido
+  const groupTypes = tagFilter ? Object.entries(devices.filter(d => (d.tags || []).includes(tagFilter))
+    .reduce((acc, d) => { const t = d.device_type || "linux"; acc[t] = (acc[t] || 0) + 1; return acc; }, {}))
+    .sort((a, b) => typeLabel(a[0]).localeCompare(typeLabel(b[0]))) : [];
   const tagCount = devices.reduce((acc, d) => { (d.tags || []).forEach(t => { acc[t] = (acc[t] || 0) + 1; }); return acc; }, {});
   const filtered = useMemo(() => devices.filter(d => {
     const ql = q.toLowerCase();
     const matchQ = !q || d.name.toLowerCase().includes(ql) || d.host.includes(q) || (d.description || "").toLowerCase().includes(ql);
     const matchTag = !tagFilter || (d.tags || []).includes(tagFilter);
+    const matchType = !tagFilter || !typeFilter || (d.device_type || "linux") === typeFilter;
     const st = d.status === "online" || d.status === "offline" ? d.status : "unknown";
     const matchStatus = !statusFilter || (statusFilter === "muted" ? !!d.no_alert : st === statusFilter);
-    return matchQ && matchTag && matchStatus;
-  }), [devices, q, tagFilter, statusFilter]);
+    return matchQ && matchTag && matchType && matchStatus;
+  }), [devices, q, tagFilter, typeFilter, statusFilter]);
 
   // ---- desenho em partes: com milhares de equipamentos, montar todas as linhas de uma vez travava a tela ----
   const PAGE = 150;
   const [limit, setLimit] = useState(PAGE);
-  useEffect(() => { setLimit(PAGE); }, [q, tagFilter, statusFilter]);
+  useEffect(() => { setLimit(PAGE); }, [q, tagFilter, typeFilter, statusFilter]);
+  useEffect(() => { setTypeFilter(""); }, [tagFilter]);
   const shown = useMemo(() => filtered.slice(0, limit), [filtered, limit]);
   const more = filtered.length - shown.length;
   const sentinel = useRef(null);
@@ -311,6 +318,21 @@ export default function Devices() {
               <SelectItem value="__all" data-testid="tag-filter-all">Todos <span className="text-slate-500">({devices.length})</span></SelectItem>
               {allTags.map(t => (
                 <SelectItem key={t} value={t} data-testid={`tag-filter-${t}`}>{t} <span className="text-slate-500">({tagCount[t] || 0})</span></SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
+        )}
+        {tagFilter && groupTypes.length > 0 && (
+          <Select value={typeFilter || "__all"} onValueChange={v => setTypeFilter(v === "__all" ? "" : v)}>
+            <SelectTrigger data-testid="type-filter" aria-label="Filtrar por tipo"
+              className={`h-9 w-auto min-w-[11rem] gap-2 rounded-full px-4 text-sm ${typeFilter ? "border-brand bg-brand/15 text-slate-100" : "border-line bg-surface text-slate-200"}`}>
+              <span className="text-[11px] font-semibold tracking-wide text-slate-400">TIPO</span>
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent className="max-h-80">
+              <SelectItem value="__all" data-testid="type-filter-all">Todos <span className="text-slate-500">({tagCount[tagFilter] || 0})</span></SelectItem>
+              {groupTypes.map(([t, n]) => (
+                <SelectItem key={t} value={t} data-testid={`type-filter-${t}`}>{typeLabel(t)} <span className="text-slate-500">({n})</span></SelectItem>
               ))}
             </SelectContent>
           </Select>
