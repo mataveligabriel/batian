@@ -15942,7 +15942,7 @@ def now_brt() -> datetime:
     return datetime.now(ZoneInfo("America/Sao_Paulo")).replace(tzinfo=None)
 
 
-async def _bng_run(dev: dict, cmds: List[str]) -> List[str]:
+async def _bng_run(dev: dict, cmds: List[str], timeout: int = 90) -> List[str]:
     """Roda comandos de leitura no BNG numa sessão só; responde 'y' quando o Huawei pergunta [Y/N]."""
     outs = []
     cli = await _connect_device(dev)
@@ -15951,7 +15951,7 @@ async def _bng_run(dev: dict, cmds: List[str]) -> List[str]:
         for c in cmds:
             # BNG grande (NE20 com milhares de usuários) demora segundos para começar a responder: espera até 6 s de
             # silêncio (a leitura termina antes, assim que o prompt volta)
-            out = await sh.run(c, timeout=90, idle=6.0) or ""
+            out = await sh.run(c, timeout=timeout, idle=6.0) or ""
             for _ in range(2):          # confirmação ("[Y/N]", "(y/n)", "Continue?")
                 if not re.search(r"(\[\s*y\s*/\s*n\s*\]|\(\s*y\s*/\s*n\s*\)|continue\s*\?)[^\n]*$", out.strip()[-80:], re.I):
                     break
@@ -15990,10 +15990,12 @@ async def _bng_lookup(user: dict, login: str, tag: str = "") -> dict:
                 sess = (accessdiag.parse_bng_huawei(out) if vendor == "huawei" else accessdiag.parse_bng_juniper(out, now_brt()) if vendor == "juniper"
                         else accessdiag.parse_bng_generic(out, vendor))
                 if not sess and vendor == "huawei":
-                    # login gravado com domínio ou versão que não acha pelo nome: procura na lista e consulta pelo ID
-                    c2 = f"display access-user | include {login}"
-                    lst = (await asyncio.wait_for(_bng_run(dev, [c2]), 180))[0]
+                    # login gravado com domínio ou versão que não acha pelo nome: procura na lista de PPPoE e consulta pelo ID
+                    # (BNG com 10 mil usuários demora para filtrar: espera até 4 min)
+                    c2 = f"display access-user user-type pppoe | include {login}"
+                    lst = (await asyncio.wait_for(_bng_run(dev, [c2], timeout=230), 260))[0]
                     tries.append({"command": c2, "output": lst.strip()[-2500:]})
+                    brief = accessdiag.hw_list_line(lst, login)
                     for uid in accessdiag.hw_ids_for(lst, login):
                         c3 = f"display access-user user-id {uid} verbose"
                         out = (await asyncio.wait_for(_bng_run(dev, [c3]), 150))[0]
@@ -16001,6 +16003,8 @@ async def _bng_lookup(user: dict, login: str, tag: str = "") -> dict:
                         sess = accessdiag.parse_bng_huawei(out)
                         if sess:
                             break
+                    if not sess and brief:
+                        sess = brief            # o detalhe não veio, mas a lista mostra o cliente conectado: usa o que ela tem
             except Exception as e:
                 return dev, None, f"ERRO {type(e).__name__}: {str(e)[:160]}", tries
         return dev, sess, out, tries
@@ -16014,7 +16018,8 @@ async def _bng_lookup(user: dict, login: str, tag: str = "") -> dict:
     tries = [{"bng": d["name"], **t} for d, _, _, tr in res for t in tr]
     for dev, sess, out, _ in res:
         if sess:
-            return {"configured": True, "online": True, "bng": dev["name"], "bng_id": dev["id"], **sess, "raw": (out or "")[-6000:]}
+            return {"configured": True, "online": True, "bng": dev["name"], "bng_id": dev["id"], **sess, "raw": (out or "")[-6000:],
+                    "bngs": [d["name"] for d in devs]}
     # não está online: por que caiu / por que não autentica (Huawei guarda no AAA)
     hw = next((d for d in devs if (d.get("device_type") or "").lower() == "huawei"), None)
     reasons, raw = [], ""

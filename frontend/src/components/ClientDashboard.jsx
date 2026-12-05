@@ -141,6 +141,20 @@ function Finding({ f }) {
   );
 }
 
+// quais BNGs foram consultados e o que cada um respondeu (para entender quando não acha)
+function BngQueried({ b }) {
+  if (!b) return null;
+  const errs = b.errors || [];
+  return (
+    <div className="mt-2 text-xs text-slate-400 space-y-1">
+      {b.bngs?.length > 0 && <div>Consultei: {b.bngs.join(", ")}</div>}
+      {errs.map((e, i) => <div key={i} className="text-red-300">{e.bng}: {e.error}</div>)}
+      {!b.bngs?.length && <div className="text-amber-200">Nenhum BNG cadastrado para esta operação (botão "BNGs e CGNATs").</div>}
+      {b.raw && <Raw title="O que o BNG respondeu" text={b.raw} />}
+    </div>
+  );
+}
+
 function Raw({ title, text }) {
   const [open, setOpen] = useState(false);
   if (!text) return null;
@@ -268,9 +282,10 @@ export function ClientDashboard({ r, onRefresh, busy, initialTab = "resumo" }) {
           <Card title="Sessão PPPoE" icon={Router} testid="client-session">
             {online ? <>
               <div className="flex items-center gap-2"><Clock className="w-4 h-4 text-slate-400" /><span className="text-2xl font-semibold text-slate-100">{dur(b.uptime_s)}</span></div>
-              <div className="text-xs text-slate-400 mb-2">conectado desde {b.start || "—"}</div>
-              <KV rows={[["IP", b.ip, true], ["MAC", b.mac, true], ["VLAN", b.vlan, true], b.plan ? ["Plano", b.plan] : null, ["MTU", b.mtu]]} />
-            </> : b ? <div className="text-sm text-red-300">Não conectado em nenhum BNG.{(b.reasons || []).slice(-2).reverse().map((x, i) => <div key={i} className="text-xs text-slate-400 mt-1">{x.time} · {x.reason}</div>)}</div>
+              <div className="text-xs text-slate-400 mb-2">{b.brief ? "achado pela lista de usuários do BNG (o detalhe não respondeu)" : `conectado desde ${b.start || "—"}`}</div>
+              <KV rows={[["BNG", b.bng], ["IP", b.ip, true], ["MAC", b.mac, true], ["Interface", b.brief ? b.interface : null, true], ["VLAN", b.vlan, true], b.plan ? ["Plano", b.plan] : null, ["MTU", b.mtu]]} />
+            </> : b ? <div className="text-sm text-red-300">Não conectado em nenhum BNG.{(b.reasons || []).slice(-2).reverse().map((x, i) => <div key={i} className="text-xs text-slate-400 mt-1">{x.time} · {x.reason}</div>)}
+                <BngQueried b={b} /></div>
               : <div className="text-sm text-slate-400">Sem login PPPoE.</div>}
           </Card>
 

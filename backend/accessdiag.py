@@ -362,6 +362,18 @@ def merge_findings(diag: dict, extra: List[dict]) -> dict:
     return {**diag, "findings": F}
 
 
+def hw_list_line(text: str, login: str) -> Optional[dict]:
+    """Uma linha do `display access-user ... | include <login>` (ID, nome, interface, IP, MAC) vira uma sessão resumida."""
+    low = (login or "").lower()
+    for m in re.finditer(r"^\s*(\d+)\s+(\S+)\s+(\S+)\s+(\d+\.\d+\.\d+\.\d+|-)\s+([0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4})", text or "", re.M | re.I):
+        name = m.group(2)
+        if name.lower() == low or name.lower().split("@")[0] == low:
+            ip = m.group(4) if m.group(4) != "-" else ""
+            return {"online": True, "user": name, "index": int(m.group(1)), "interface": m.group(3), "ip": ip, "mac": m.group(5),
+                    "brief": True, "vlan": "", "ipv6_pd": "", "uptime_s": None, "start": "", "up_bytes": None, "down_bytes": None}
+    return None
+
+
 def hw_ids_for(text: str, login: str) -> List[int]:
     """Linhas do `display access-user | include <login>`: ID do usuário (1ª coluna) quando o nome bate (com ou sem @domínio)."""
     out = []

@@ -104,3 +104,12 @@ def test_hw_list_ids():
 """
     assert A.hw_ids_for(t, "clienteteste") == [1536, 1700]
     assert A.hw_ids_for(t, "outro") == []
+
+
+def test_hw_list_line_brief_session():
+    t = ("<NOME-DO-BNG>display access-user user-type pppoe | include clienteteste\n"
+         "Info: It will take a long time if the content you search is too much or the string you input is too long, you can press CTRL_C to break\n"
+         "  24585      clienteteste        Eth-Trunk2.1165  100.64.15.231    0000-5e00-5301\n<NOME-DO-BNG>")
+    s = A.hw_list_line(t, "clienteteste")
+    assert s["online"] and s["index"] == 24585 and s["ip"] == "100.64.15.231" and s["brief"]
+    assert A.hw_list_line(t, "outrocliente") is None
