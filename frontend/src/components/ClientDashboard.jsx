@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { api } from "@/lib/api";
+import { TrafficTab, TopTalkers, useClientFlow } from "@/components/ClientTraffic";
 import { Router, Cable, Network, Activity, RefreshCw, Loader2, XCircle, AlertTriangle, CheckCircle2, Info, ArrowDown, ArrowUp, Radio, ChevronDown, ChevronRight, Sparkles, Clock, Zap } from "lucide-react";
 
 // Ficha do cliente em formato de painel (estilo ACS): cabeçalho, abas e cartões grandes com os dados de OLT, BNG e CGNAT.
@@ -183,13 +184,14 @@ function useLive(r) {
   return { pts, state };
 }
 
-const TABS = [["resumo", "Resumo"], ["conect", "Conectividade"], ["fibra", "Fibra"], ["diag", "Diagnóstico"], ["saidas", "Saídas"]];
+const TABS = [["resumo", "Resumo"], ["trafego", "Tráfego"], ["conect", "Conectividade"], ["fibra", "Fibra"], ["diag", "Diagnóstico"], ["saidas", "Saídas"]];
 
 export function ClientDashboard({ r, onRefresh, busy, initialTab = "resumo" }) {
   const [tab, setTab] = useState(initialTab);
   const d = r.diag, s = SEV[d.status] || SEV.ok;
   const o = r.onu || null, on = r.onu_now || {}, p = r.power || {}, b = r.bng, cg = r.cgnat?.found ? r.cgnat : null, nb = r.neighbors || {};
   const live = useLive(r);
+  const flow = useClientFlow(r);
   const last = live.pts[live.pts.length - 1];
   const online = b?.online;
   const fibra = o ? (on.off ? "fora" : "ok") : null;
@@ -259,6 +261,10 @@ export function ClientDashboard({ r, onRefresh, busy, initialTab = "resumo" }) {
               {live.pts.length > 1 ? <UsageChart points={live.pts} /> : <div className="h-40 grid place-items-center text-xs text-slate-500">{live.state === "unsupported" ? "Gráfico ao vivo disponível para BNG Huawei." : "Juntando leituras para o gráfico…"}</div>}
             </> : <div className="text-sm text-slate-400">Sem sessão PPPoE ativa.</div>}
           </Card>
+          <Card title="Com quem está falando" icon={Network} className="lg:col-span-1 lg:row-span-1" testid="client-talkers"
+                right={<span className="text-xs text-slate-500">flow · 1 h</span>}>
+            <TopTalkers flow={flow} onOpen={() => setTab("trafego")} />
+          </Card>
           <Card title="Sessão PPPoE" icon={Router} testid="client-session">
             {online ? <>
               <div className="flex items-center gap-2"><Clock className="w-4 h-4 text-slate-400" /><span className="text-2xl font-semibold text-slate-100">{dur(b.uptime_s)}</span></div>
@@ -275,11 +281,13 @@ export function ClientDashboard({ r, onRefresh, busy, initialTab = "resumo" }) {
               <KV rows={[["IP público", cg.stats.nat_ips.join(", ") || cg.quota.nat_ip, true], ["Sessões", cg.quota.sessions], ["Blocos", `${cg.stats.blocks}${cg.batch && cg.limit.tcp ? ` de ${Math.floor(cg.limit.tcp / cg.batch)}` : ""}`]]} />
             </div> : <div className="text-sm text-slate-400">{!r.cgnat.configured ? "Cliente em CGNAT, mas nenhum CGNAT cadastrado." : `Sem sessões do ${r.cgnat.ip} nos CGNATs agora.`}</div>}
           </Card>}
-          <Card title="Quedas da ONU" icon={Zap} className={cg || r.cgnat ? "" : "lg:col-span-3"} testid="client-drops">
-            {o ? <DropsChart history={r.history} /> : <div className="text-sm text-slate-400">Sem ONU localizada.</div>}
-          </Card>
+          {o && <Card title="Quedas da ONU" icon={Zap} className={cg || r.cgnat ? "lg:col-span-3" : "lg:col-span-2"} testid="client-drops">
+            <DropsChart history={r.history} />
+          </Card>}
         </div>
       )}
+
+      {tab === "trafego" && <TrafficTab r={r} flow={flow} />}
 
       {tab === "conect" && (
         <div className="grid gap-4 lg:grid-cols-2">

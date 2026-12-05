@@ -16097,7 +16097,8 @@ async def _cgnat_lookup(user: dict, ip: str, tag: str = "") -> dict:
                                   "device_name": dev["name"], "started_at": now, "ended_at": now, "duration_seconds": 0, "kind": "batch",
                                   "commands": [f"show cgnv6 lsn user-quota-sessions inside-user {ip}", f"show cgnv6 lsn full-cone-sessions inside-user {ip}",
                                                f"show session ipv4 source-v4-addr {ip}"], "commands_count": 3})
-    return {"configured": True, "found": True, "cgnat": dev["name"], "ip": ip, "quota": q, "stats": st, "findings": findings,
+    return {"configured": True, "found": True, "cgnat": dev["name"], "cgnat_id": dev["id"], "ip": ip, "quota": q, "stats": st, "findings": findings,
+            "sessions": cgnmod.parse_sessions(ss_out)[:800],
             "limit": lid.get("quota") or {}, "batch": batch, "pool": q["pool"],
             "raw": (fc_out.strip()[:4000] + "\n…\n\n" + ss_out.strip()[-4000:]).strip()}
 
@@ -16145,6 +16146,82 @@ async def access_client_speed(body: AccessSpeedIn, user: dict = Depends(get_curr
         return {"online": False, "at": time.time()}
     return {"online": True, "at": time.time(), "up_bytes": sess.get("up_bytes"), "down_bytes": sess.get("down_bytes"),
             "speed_in": sess.get("speed_in_kbyte_min"), "speed_out": sess.get("speed_out_kbyte_min"), "uptime_s": sess.get("uptime_s")}
+
+
+class AccessSessionsIn(BaseModel):
+    cgnat_id: str
+    ip: str
+
+
+@api.post("/accessnet/cgnat/sessions")
+async def access_cgnat_sessions(body: AccessSessionsIn, user: dict = Depends(get_current_user)):
+    """Captura das sessões do cliente no A10 agora (a tabela estilo Wireshark da Ficha atualiza por aqui)."""
+    _no_viewer(user)
+    import ipaddress as _ipa
+    try:
+        ip = str(_ipa.IPv4Address(body.ip.strip()))
+    except ValueError:
+        raise HTTPException(400, "IP inválido")
+    cfg = await _access_cfg()
+    dev = next((d for d in await _access_devs(user, cfg["cgnats"]) if d["id"] == body.cgnat_id), None)
+    if not dev:
+        raise HTTPException(404, "CGNAT não encontrado")
+    out = (await asyncio.wait_for(_a10_run(dev, [f"show session ipv4 source-v4-addr {ip}"]), 90))[0]
+    return {"at": time.time(), "sessions": cgnmod.parse_sessions(out)[:800]}
+
+
+class AccessFlowIn(BaseModel):
+    ip: str
+    nat_ip: Optional[str] = None
+    ranges: List[str] = []
+    minutes: int = 60
+
+
+def _flow_side_specs(prefix: str, flt: List[dict], peer: str, pport: str, peer_as: str) -> List[dict]:
+    out = []
+    for dr in ("in", "out"):
+        out += [{"id": f"{prefix}_{dr}", "direction": dr, "filters": flt},
+                {"id": f"{prefix}_{dr}_peer", "direction": dr, "filters": flt, "group_by": [peer, "proto", pport], "top": 40},
+                {"id": f"{prefix}_{dr}_as", "direction": dr, "filters": flt, "group_by": [peer_as], "top": 8},
+                {"id": f"{prefix}_{dr}_svc", "direction": dr, "filters": flt, "group_by": ["proto", pport], "top": 8}]
+    return out
+
+
+@api.post("/accessnet/client/flow")
+async def access_client_flow(body: AccessFlowIn, user: dict = Depends(get_current_user)):
+    """Tráfego do cliente no flow que o BastiON já coleta: com quem fala, portas e serviços, no tempo.
+    Procura primeiro pelo IP do cliente (100.64.x visto no BNG); se não houver, pelo IP público do CGNAT
+    filtrando só as portas que o A10 entregou para ele."""
+    _no_viewer(user)
+    import ipaddress as _ipa
+    try:
+        ip = str(_ipa.ip_address(body.ip.strip()))
+    except ValueError:
+        raise HTTPException(400, "IP inválido")
+    start, end = _raw_window(max(5, min(body.minutes, 1440)), None, None)
+    keys, labels = await _raw_ifaces(user, [])
+    tries = [("cliente", ip, [{"dim": "src_ip", "values": [ip]}], [{"dim": "dst_ip", "values": [ip]}])]
+    rng = [x.replace("–", "-").strip() for x in body.ranges if re.fullmatch(r"\d{1,5}\s*[-–]\s*\d{1,5}", x.strip())][:8]
+    if body.nat_ip and rng:
+        try:
+            nat = str(_ipa.ip_address(body.nat_ip.strip()))
+            tries.append(("cgnat", nat, [{"dim": "src_ip", "values": [nat]}, {"dim": "sport", "values": rng}],
+                          [{"dim": "dst_ip", "values": [nat]}, {"dim": "dport", "values": rng}]))
+        except ValueError:
+            pass
+    for mode, used, up_f, down_f in tries:
+        specs = _flow_side_specs("up", up_f, "dst_ip", "dport", "dst_as") + _flow_side_specs("down", down_f, "src_ip", "sport", "src_as")
+        res, asn = await _raw_run(start, end, keys, specs)
+        by = {r["id"]: r for r in res["results"]}
+        side = {}
+        for k in ("up", "down"):
+            dr = max(("in", "out"), key=lambda d: by[f"{k}_{d}"]["total"]["bytes"])   # o mesmo flow pode ser visto nas 2 pontas: usa a maior
+            side[k] = {"total": _raw_summary(by[f"{k}_{dr}"]["total"], res["end"] - res["start"]),
+                       "peers": _raw_rows(by[f"{k}_{dr}_peer"], asn, labels), "as": _raw_rows(by[f"{k}_{dr}_as"], asn, labels),
+                       "svc": _raw_rows(by[f"{k}_{dr}_svc"], asn, labels)}
+        if side["up"]["total"]["bytes"] or side["down"]["total"]["bytes"] or mode == tries[-1][0]:
+            return {"mode": mode, "ip": used, "ts": res["ts"], "step": res["step"], "minutes": res["minutes"], "files": res["files"],
+                    "up": side["up"], "down": side["down"]}
 
 
 @api.get("/accessnet/ops")
