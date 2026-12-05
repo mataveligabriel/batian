@@ -15949,9 +15949,13 @@ async def _bng_run(dev: dict, cmds: List[str]) -> List[str]:
     try:
         sh = await cli.shell()
         for c in cmds:
-            out = await sh.run(c, timeout=60) or ""
-            if re.search(r"\[Y/N\]\s*:?\s*$", out.strip()[-60:], re.I):
-                out += await sh.run("y", timeout=60) or ""
+            # BNG grande (NE20 com milhares de usuários) demora segundos para começar a responder: espera até 6 s de
+            # silêncio (a leitura termina antes, assim que o prompt volta)
+            out = await sh.run(c, timeout=90, idle=6.0) or ""
+            for _ in range(2):          # confirmação ("[Y/N]", "(y/n)", "Continue?")
+                if not re.search(r"(\[\s*y\s*/\s*n\s*\]|\(\s*y\s*/\s*n\s*\)|continue\s*\?)[^\n]*$", out.strip()[-80:], re.I):
+                    break
+                out += await sh.run("y", timeout=90, idle=6.0) or ""
             outs.append(out)
         await sh.close()
     finally:
@@ -16044,7 +16048,7 @@ async def _a10_run(dev: dict, cmds: List[str], timeout: int = 90) -> List[str]:
                 await sh.run(vault.decrypt(dev.get("password", "")) or "", timeout=20)
         await sh.run("terminal length 0", timeout=20)
         for c in cmds:
-            outs.append(await sh.run(c, timeout=timeout) or "")
+            outs.append(await sh.run(c, timeout=timeout, idle=5.0) or "")
         await sh.close()
     finally:
         await cli.close()
