@@ -1786,3 +1786,8 @@ Em **Configurações → Automação e alertas → Grupos de alerta do Telegram*
 - **SSO (login único):** em quem é criado no 1º login dá para definir os módulos, as operações padrão e a operação pelo grupo do provedor (`Grupo=TAG`, ex.: `NOC-FLEX=FLEX`).
 - As rotas da Rede de Acesso passaram para `/api/accessnet/...`.
 - BNG Huawei (NE20/NE8000): se `display access-user username <login> verbose` não achar o login (login gravado com domínio, versão diferente), o BastiON procura em `display access-user | include <login>`, pega o ID do usuário e consulta `display access-user user-id <ID> verbose`. Quando não acha em nenhum BNG, a Ficha mostra em "Saída do BNG" o que cada comando respondeu.
+
+## 104. Ficha do cliente em painel (estilo ACS)
+- A Ficha virou um painel com abas: **Resumo** (análise do BastiON, sinal RX/TX da ONU com régua de cores, uso da conexão, sessão PPPoE, CGNAT em anéis de portas TCP/UDP e quedas da ONU nos últimos 30 dias por dia: sinal × energia), **Conectividade** (todos os dados da sessão PPPoE e do CGNAT), **Fibra** (ONU, PON, ONUs fora na mesma PON e histórico), **Diagnóstico** e **Saídas** (texto cru da OLT/BNG/CGNAT).
+- **Uso ao vivo**: com a ficha aberta e o cliente online num BNG Huawei, o BastiON lê a sessão a cada 20 s (`POST /api/accessnet/client/speed`, pelo user-id) por até 10 min e desenha download/upload pelos contadores de bytes. Outros BNGs mostram só o total da sessão.
+- O IP e os prefixos IPv6 não trazem mais o sufixo "(Radius)"; a sessão também mostra gateway, prefixo IPv6 da LAN (NDRA), grupo e velocidade de entrada/saída.

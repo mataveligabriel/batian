@@ -16120,6 +16120,33 @@ async def access_cgnat_pools(tag: str = "", user: dict = Depends(get_current_use
     return {"items": out}
 
 
+class AccessSpeedIn(BaseModel):
+    bng_id: str
+    login: str
+    index: Optional[int] = None
+
+
+@api.post("/accessnet/client/speed")
+async def access_client_speed(body: AccessSpeedIn, user: dict = Depends(get_current_user)):
+    """Leitura rápida da sessão para o gráfico ao vivo da Ficha: contadores de bytes e velocidade do BNG (Huawei)."""
+    _no_viewer(user)
+    if not _ACC_LOGIN.match(body.login or ""):
+        raise HTTPException(400, "Login inválido")
+    cfg = await _access_cfg()
+    dev = next((d for d in await _access_devs(user, cfg["bngs"]) if d["id"] == body.bng_id), None)
+    if not dev:
+        raise HTTPException(404, "BNG não encontrado")
+    if (dev.get("device_type") or "").lower() != "huawei":
+        raise HTTPException(400, "Gráfico ao vivo por enquanto só no BNG Huawei")
+    cmd = f"display access-user user-id {int(body.index)} verbose" if body.index else f"display access-user username {body.login} verbose"
+    out = (await asyncio.wait_for(_bng_run(dev, [cmd]), 120))[0]
+    sess = accessdiag.parse_bng_huawei(out)
+    if not sess or (sess.get("user") or "").lower() != body.login.lower():
+        return {"online": False, "at": time.time()}
+    return {"online": True, "at": time.time(), "up_bytes": sess.get("up_bytes"), "down_bytes": sess.get("down_bytes"),
+            "speed_in": sess.get("speed_in_kbyte_min"), "speed_out": sess.get("speed_out_kbyte_min"), "uptime_s": sess.get("uptime_s")}
+
+
 @api.get("/accessnet/ops")
 async def access_ops(user: dict = Depends(get_current_user)):
     """Abas da Rede de Acesso: as operações (tags) dos OLTs, BNGs e CGNATs que o usuário pode usar."""

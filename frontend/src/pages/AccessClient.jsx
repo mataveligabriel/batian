@@ -7,6 +7,7 @@ import { toast } from "sonner";
 import { useAuth } from "@/context/AuthContext";
 import { DeviceSelect } from "@/components/TagSelect";
 import { AccessTabs, useAccessTag } from "@/components/AccessTabs";
+import { ClientDashboard } from "@/components/ClientDashboard";
 import { Search, Loader2, UserSearch, Cable, Router, AlertTriangle, CheckCircle2, Info, XCircle, Settings2, RefreshCw, X, ChevronDown, ChevronRight, Network } from "lucide-react";
 
 // Ficha do cliente (Rede de Acesso): acha a ONU pelo login PPPoE / serial / nome, consulta a OLT e o BNG agora
@@ -279,7 +280,7 @@ export default function AccessClient() {
         </div>
       )}
       {busy === "diag" && <div className="flex items-center gap-2 text-sm text-slate-400"><Loader2 className="w-4 h-4 animate-spin" />Consultando a OLT e o BNG…</div>}
-      {res && <div className="max-w-5xl"><Ficha r={res} busy={busy === "diag"} onRefresh={() => cur && open(cur.o, cur.login)} /></div>}
+      {res && <div className="max-w-7xl"><ClientDashboard r={res} busy={busy === "diag"} onRefresh={() => cur && open(cur.o, cur.login)} /></div>}
       <div className="mt-6"><CgnatPools key={at.tag} tag={at.tag} /></div>
       {found && !found.length && !res && busy !== "diag" && <div className="text-sm text-slate-500">Nenhuma ONU com esse login/serial/nome nas OLTs monitoradas (GPON).</div>}
     </div>

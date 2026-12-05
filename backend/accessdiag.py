@@ -103,6 +103,11 @@ def _hilo(s: str) -> Optional[int]:
     return int(m.group(1)) * (1 << 32) + int(m.group(2)) if m else None
 
 
+def _int0(s) -> Optional[int]:
+    m = re.match(r"\s*(\d+)", s or "")
+    return int(m.group(1)) if m else None
+
+
 def parse_bng_huawei(text: str) -> Optional[dict]:
     """`display access-user username X verbose` (NE8000/ME60). None = usuário não está online."""
     kv = _kv(text)
@@ -110,14 +115,17 @@ def parse_bng_huawei(text: str) -> Optional[dict]:
         return None
     vlan = kv.get("user access pevlan/cevlan", "")
     return {
-        "online": True, "user": kv.get("user name"), "domain": kv.get("domain name", ""),
+        "online": True, "user": kv.get("user name"), "domain": kv.get("domain name", ""), "index": _int0(kv.get("user access index")),
         "interface": kv.get("user access interface", ""), "phys": kv.get("user access physical interface", ""),
-        "vlan": vlan.replace("/-", "").strip(), "mac": kv.get("user mac", ""), "ip": kv.get("user ip address", ""),
-        "ipv6_pd": kv.get("user ipv6 pd prefix", "").strip("- ") or "", "auth_ip_type": kv.get("user authen ip type", ""),
+        "vlan": vlan.replace("/-", "").strip(), "mac": kv.get("user mac", ""), "ip": kv.get("user ip address", "").split("(")[0].strip(),
+        "ipv6_pd": kv.get("user ipv6 pd prefix", "").split("(")[0].strip("- ") or "",
+        "ipv6_lan": kv.get("user ipv6 ndra prefix", "").split("(")[0].strip("- ") or "", "auth_ip_type": kv.get("user authen ip type", ""),
         "start": kv.get("access start time", ""), "uptime_s": _hms(kv.get("online time (h:min:sec)", "")),
         "authen": kv.get("authen result", ""), "acct": kv.get("accounting state", ""), "radius": kv.get("radius-server-template", ""),
         "mtu": int(kv["mtu"]) if kv.get("mtu", "").isdigit() else None,
-        "speed_kbyte_min": int(re.match(r"\d+", kv.get("realtime speed", "x")).group()) if re.match(r"\d+", kv.get("realtime speed", "")) else None,
+        "speed_kbyte_min": _int0(kv.get("realtime speed")),
+        "speed_in_kbyte_min": _int0(kv.get("realtime speed inbound")), "speed_out_kbyte_min": _int0(kv.get("realtime speed outbound")),
+        "user_group": kv.get("user-group", "").strip("- "), "gateway": kv.get("user gateway address", ""),
         "up_bytes": _hilo(kv.get("up bytes number(high,low)")), "down_bytes": _hilo(kv.get("down bytes number(high,low)")),
         "dns": [x for x in (kv.get("user primary-dns"), kv.get("user secondary-dns")) if x and x != "-"],
     }
