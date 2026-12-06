@@ -84,6 +84,8 @@ import vendorscan
 import rdp
 import oltgen
 import olthw
+import cameras as cammod
+import camworker
 import oltfh
 import oltmig
 import bgpdoc
@@ -274,6 +276,7 @@ async def startup():
     _bg_tasks.append(asyncio.create_task(_ftp_loop()))
     _bg_tasks.append(asyncio.create_task(_sftp_loop()))
     _bg_tasks.append(asyncio.create_task(_gpon_loop()))
+    _bg_tasks.append(asyncio.create_task(_cam_bg_loop()))
     _bg_tasks.append(asyncio.create_task(_siem_loop()))
     _bg_tasks.append(asyncio.create_task(_ti_loop()))
     _bg_tasks.append(asyncio.create_task(_cert_loop()))
@@ -19382,6 +19385,326 @@ async def root():
     return {"ok": True, "service": "SSH BastiON Central"}
 
 
+# =====================================================================================
+# Câmeras com IA (Monitoramento → Câmeras): RTSP/HTTP/RTMP, pessoa passando ou parada na zona, aviso no Telegram com foto
+# =====================================================================================
+_cam_mgr = camworker.Manager()
+_cam_loop_ref: Dict[str, Any] = {}
+CAM_DIR = Path("/data/cameras") if Path("/data").is_dir() else Path(__file__).parent / "data" / "cameras"
+CAM_DEFAULTS = {"retention_days": 15}
+
+
+def _cam_model_path() -> Optional[Path]:
+    p = CAM_DIR / "model.onnx"
+    return p if p.is_file() else None
+
+
+def _cam_now_local() -> datetime:
+    from zoneinfo import ZoneInfo
+    return datetime.now(ZoneInfo(os.environ.get("TZ") or "America/Sao_Paulo")).replace(tzinfo=None)
+
+
+async def _cam_settings() -> dict:
+    s = await db.config.find_one({"key": "cameras"}, {"_id": 0}) or {}
+    return {**CAM_DEFAULTS, **{k: v for k, v in s.items() if k != "key"}}
+
+
+def _cam_public(c: dict) -> dict:
+    w = _cam_mgr.get(c["id"])
+    st = w.status() if w else {"state": "disabled" if not c.get("enabled") else "starting"}
+    return {**{k: v for k, v in c.items() if k != "password_enc"}, "has_password": bool(c.get("password_enc")), "status": st}
+
+
+async def _cam_for(user: dict, cid: str) -> dict:
+    c = await db.cameras.find_one({"id": cid}, {"_id": 0})
+    if not c or not _op_ok(user, c):
+        raise HTTPException(404, "Câmera não encontrada")
+    return c
+
+
+def _cam_make_worker(c: dict):
+    loop = _cam_loop_ref.get("loop")
+    if loop is None:
+        return None
+    pw = vault.decrypt(c.get("password_enc") or "")
+    url = cammod.build_url(c["url"], c.get("username") or "", pw)
+    mp = _cam_model_path()
+
+    def emit(cid, ev, img):
+        loop.call_soon_threadsafe(lambda: asyncio.ensure_future(_cam_event(cid, ev, img)))
+    return camworker.Worker(c, url, (pw, c.get("username") or ""), lambda: cammod.Detector(str(mp) if mp else None), emit, _cam_now_local)
+
+
+async def _cam_sync():
+    cams = [c async for c in db.cameras.find({}, {"_id": 0})]
+    _cam_mgr.sync(cams, _cam_make_worker)
+
+
+async def _tg_photo(chat: str, caption: str, img: Optional[bytes]) -> str:
+    st = await automation.get_settings(db)
+    token = vault.decrypt(st.get("telegram_bot_token", ""))
+    chat = chat or str(st.get("telegram_chat_id") or "").strip()
+    if not token or not chat:
+        return "Telegram não configurado (Automação → Telegram)"
+    try:
+        async with httpx.AsyncClient(timeout=30) as c:
+            if img:
+                r = await c.post(f"https://api.telegram.org/bot{token}/sendPhoto", data={"chat_id": chat, "caption": caption[:1000]},
+                                 files={"photo": ("camera.jpg", img, "image/jpeg")})
+            else:
+                r = await c.post(f"https://api.telegram.org/bot{token}/sendMessage", json={"chat_id": chat, "text": caption[:4000]})
+        if r.status_code == 200:
+            return "ok"
+        try:
+            return str(r.json().get("description") or r.status_code)[:200]
+        except Exception:
+            return f"HTTP {r.status_code}"
+    except Exception as e:
+        return f"{type(e).__name__}"
+
+
+async def _cam_event(cid: str, ev: dict, img: Optional[bytes]):
+    cam = await db.cameras.find_one({"id": cid}, {"_id": 0})
+    if not cam:
+        return
+    now = _cam_now_local()
+    eid = os.urandom(8).hex()
+    rel = ""
+    if img:
+        rel = f"events/{now.strftime('%Y%m%d')}/{eid}.jpg"
+        path = CAM_DIR / rel
+
+        def save():
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(img)
+        await asyncio.to_thread(save)
+    tg = "desligado"
+    if (cam.get("telegram") or {}).get("enabled"):
+        tg = await _tg_photo((cam.get("telegram") or {}).get("chat_id") or "", cammod.caption(cam, ev, now), img)
+    await db.camera_events.insert_one({"id": eid, "camera_id": cid, "camera_name": cam["name"], "tags": cam.get("tags") or [],
+                                       "kind": ev["kind"], "count": ev.get("count"), "duration_s": ev.get("duration_s"),
+                                       "detail": ev.get("detail") or "", "at": now.isoformat(timespec="seconds"), "ts": time.time(),
+                                       "image": rel, "telegram": tg})
+
+
+async def _cam_bg_loop():
+    _cam_loop_ref["loop"] = asyncio.get_running_loop()
+    try:
+        await db.camera_events.create_index([("ts", -1)])
+        await db.camera_events.create_index("camera_id")
+    except Exception:
+        pass
+    last_clean = 0.0
+    while True:
+        try:
+            await _cam_sync()
+            if time.time() - last_clean > 3600:
+                last_clean = time.time()
+                days = int((await _cam_settings()).get("retention_days") or 15)
+                cut = time.time() - days * 86400
+                old = [e async for e in db.camera_events.find({"ts": {"$lt": cut}}, {"_id": 0, "image": 1})]
+
+                def rm():
+                    for e in old:
+                        if e.get("image"):
+                            try:
+                                (CAM_DIR / e["image"]).unlink()
+                            except OSError:
+                                pass
+                    ev_dir = CAM_DIR / "events"
+                    if ev_dir.is_dir():
+                        for d in ev_dir.iterdir():
+                            try:
+                                d.rmdir()          # só some se ficou vazia
+                            except OSError:
+                                pass
+                await asyncio.to_thread(rm)
+                await db.camera_events.delete_many({"ts": {"$lt": cut}})
+        except Exception as e:
+            logger.warning(f"câmeras: {e}")
+        await asyncio.sleep(20)
+
+
+@api.get("/cameras")
+async def cameras_list(user: dict = Depends(get_current_user)):
+    cams = [c async for c in db.cameras.find({}, {"_id": 0}).sort("name", 1) if _op_ok(user, c)]
+    s = await _cam_settings()
+    return {"cameras": [_cam_public(c) for c in cams], "detector": "yolo" if _cam_model_path() else "hog",
+            "retention_days": s["retention_days"], "can_edit": not _is_viewer(user), "is_admin": user.get("role") == "admin"}
+
+
+async def _cam_save(user: dict, body: dict, old: Optional[dict]) -> dict:
+    _no_viewer(user)
+    try:
+        cam, pw = cammod.clean(body or {}, old)
+    except cammod.CamError as e:
+        raise HTTPException(400, str(e))
+    ops = _op_tags(user)
+    if ops is not None:                      # usuário de operação: a câmera fica na(s) operação(ões) dele
+        cam["tags"] = [t for t in cam["tags"] if t in ops] or list(ops)[:1]
+    cam["password_enc"] = vault.encrypt(pw) if pw else (old or {}).get("password_enc", "")
+    if body.get("clear_password"):
+        cam["password_enc"] = ""
+    cam["updated_at"] = datetime.now(timezone.utc).isoformat()
+    if not old:
+        if await db.cameras.count_documents({}) >= 64:
+            raise HTTPException(400, "Limite de 64 câmeras")
+        cam["created_at"] = cam["updated_at"]
+    await db.cameras.replace_one({"id": cam["id"]}, cam, upsert=True)
+    await _cam_sync()
+    return _cam_public(cam)
+
+
+@api.post("/cameras")
+async def cameras_create(body: dict, user: dict = Depends(get_current_user)):
+    return await _cam_save(user, body, None)
+
+
+@api.put("/cameras/{cid}")
+async def cameras_update(cid: str, body: dict, user: dict = Depends(get_current_user)):
+    return await _cam_save(user, body, await _cam_for(user, cid))
+
+
+@api.delete("/cameras/{cid}")
+async def cameras_delete(cid: str, user: dict = Depends(get_current_user)):
+    _no_viewer(user)
+    await _cam_for(user, cid)
+    await db.cameras.delete_one({"id": cid})
+    await _cam_sync()
+    return {"ok": True}
+
+
+@api.post("/cameras/{cid}/arm")
+async def cameras_arm(cid: str, body: dict, user: dict = Depends(get_current_user)):
+    _no_viewer(user)
+    await _cam_for(user, cid)
+    await db.cameras.update_one({"id": cid}, {"$set": {"armed": bool(body.get("armed"))}})
+    await _cam_sync()
+    return {"ok": True}
+
+
+def _cam_frame_jpeg(cid: str, cam: dict, boxes: bool = True) -> Optional[bytes]:
+    w = _cam_mgr.get(cid)
+    if not w:
+        return None
+    frame, bx = w.latest()
+    if frame is None:
+        return None
+    return cammod.jpeg(cammod.draw(frame, bx if boxes else [], cam.get("zone") or []), 75)
+
+
+@api.get("/cameras/{cid}/snapshot")
+async def cameras_snapshot(cid: str, boxes: int = 1, user: dict = Depends(get_current_user)):
+    cam = await _cam_for(user, cid)
+    img = await asyncio.to_thread(_cam_frame_jpeg, cid, cam, bool(boxes))
+    if not img:
+        raise HTTPException(503, "Sem imagem agora")
+    return Response(content=img, media_type="image/jpeg", headers={"Cache-Control": "no-store"})
+
+
+@api.post("/cameras/test")
+async def cameras_test(body: dict, user: dict = Depends(get_current_user)):
+    """Abre o vídeo uma vez e devolve um quadro (para conferir o endereço e desenhar a zona)."""
+    _no_viewer(user)
+    import base64 as _b64
+    try:
+        url, u_user, u_pw = cammod.split_url(body.get("url") or "")
+    except cammod.CamError as e:
+        raise HTTPException(400, str(e))
+    user_ = (body.get("username") or "").strip() or u_user
+    pw = body.get("password") or u_pw
+    if not pw and body.get("id"):
+        old = await _cam_for(user, body["id"])
+        pw = vault.decrypt(old.get("password_enc") or "")
+    try:
+        frame, err = await asyncio.to_thread(camworker.grab_once, cammod.build_url(url, user_, pw), 20.0)
+    except ImportError:
+        raise HTTPException(500, "OpenCV não está instalado no servidor (atualize com o update.sh)")
+    if frame is None:
+        return {"ok": False, "error": cammod.mask(err, pw, user_)}
+    h, w = frame.shape[:2]
+    return {"ok": True, "w": w, "h": h, "image": "data:image/jpeg;base64," + _b64.b64encode(cammod.jpeg(frame, 80)).decode()}
+
+
+@api.post("/cameras/{cid}/telegram-test")
+async def cameras_tg_test(cid: str, user: dict = Depends(get_current_user)):
+    _no_viewer(user)
+    cam = await _cam_for(user, cid)
+    img = await asyncio.to_thread(_cam_frame_jpeg, cid, cam, True)
+    res = await _tg_photo((cam.get("telegram") or {}).get("chat_id") or "", f"🧪 Teste da câmera {cam['name']}\n{_cam_now_local().strftime('%d/%m/%Y %H:%M:%S')}", img)
+    if res != "ok":
+        raise HTTPException(400, f"Telegram: {res}")
+    return {"ok": True}
+
+
+@api.get("/camera-events")
+async def camera_events(camera_id: str = "", kind: str = "", limit: int = 120, before: float = 0, user: dict = Depends(get_current_user)):
+    allowed = [c["id"] async for c in db.cameras.find({}, {"_id": 0, "id": 1, "tags": 1}) if _op_ok(user, c)]
+    q: dict = {"camera_id": {"$in": [camera_id] if camera_id in allowed else allowed} if camera_id else {"$in": allowed}}
+    if kind in cammod.KINDS:
+        q["kind"] = kind
+    if before:
+        q["ts"] = {"$lt": before}
+    items = await db.camera_events.find(q, {"_id": 0}).sort("ts", -1).limit(max(1, min(limit, 500))).to_list(500)
+    since = time.time() - 86400
+    return {"events": items, "kinds": cammod.KINDS,
+            "today": await db.camera_events.count_documents({**{k: v for k, v in q.items() if k != "ts"}, "ts": {"$gte": since}})}
+
+
+@api.get("/camera-events/{eid}/image")
+async def camera_event_image(eid: str, user: dict = Depends(get_current_user)):
+    e = await db.camera_events.find_one({"id": eid}, {"_id": 0})
+    if not e or not e.get("image"):
+        raise HTTPException(404, "Sem imagem")
+    await _cam_for(user, e["camera_id"])
+    path = (CAM_DIR / e["image"]).resolve()
+    if CAM_DIR.resolve() not in path.parents or not path.is_file():
+        raise HTTPException(404, "Imagem já apagada")
+    return FileResponse(str(path), media_type="image/jpeg")
+
+
+@api.put("/camera-settings")
+async def camera_settings(body: dict, _: dict = Depends(require_admin)):
+    try:
+        days = int(body.get("retention_days") or 15)
+    except (TypeError, ValueError):
+        raise HTTPException(400, "Dias inválidos")
+    await db.config.update_one({"key": "cameras"}, {"$set": {"retention_days": max(1, min(365, days))}}, upsert=True)
+    return await _cam_settings()
+
+
+@api.post("/camera-model")
+async def camera_model_upload(file: UploadFile = File(...), _: dict = Depends(require_admin)):
+    """Modelo YOLO (v5/v8) exportado em ONNX, 640x640. Sem modelo o BastiON usa o detector HOG do OpenCV."""
+    if not (file.filename or "").lower().endswith(".onnx"):
+        raise HTTPException(400, "Envie um arquivo .onnx")
+    data = await file.read(200 * 1024 * 1024 + 1)
+    if len(data) > 200 * 1024 * 1024:
+        raise HTTPException(400, "Arquivo grande demais (máx. 200 MB)")
+    CAM_DIR.mkdir(parents=True, exist_ok=True)
+    tmp = CAM_DIR / "model.tmp.onnx"
+    tmp.write_bytes(data)
+    try:
+        await asyncio.to_thread(lambda: cammod.Detector(str(tmp)))
+    except Exception as e:
+        tmp.unlink(missing_ok=True)
+        raise HTTPException(400, f"O OpenCV não conseguiu carregar o modelo: {str(e)[:200]}")
+    os.replace(tmp, CAM_DIR / "model.onnx")
+    _cam_mgr.restart_all()
+    await _cam_sync()
+    return {"ok": True, "detector": "yolo"}
+
+
+@api.delete("/camera-model")
+async def camera_model_delete(_: dict = Depends(require_admin)):
+    p = _cam_model_path()
+    if p:
+        p.unlink(missing_ok=True)
+    _cam_mgr.restart_all()
+    await _cam_sync()
+    return {"ok": True, "detector": "hog"}
+
+
 app.include_router(api)
 
 app.add_middleware(
@@ -19395,6 +19718,10 @@ app.add_middleware(
 
 @app.on_event("shutdown")
 async def shutdown_db_client():
+    try:
+        _cam_mgr.stop()
+    except Exception:
+        pass
     try:
         await ftp_mgr.stop_all()
     except Exception:

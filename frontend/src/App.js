@@ -31,6 +31,7 @@ import Settings from "@/pages/Settings";
 import Incidents from "@/pages/Incidents";
 import Logs from "@/pages/Logs";
 import Probes from "@/pages/Probes";
+import Cameras from "@/pages/Cameras";
 import Sla, { SlaReport } from "@/pages/Sla";
 import Maint from "@/pages/Maint";
 import Bgp from "@/pages/Bgp";
@@ -90,6 +91,7 @@ function App() {
             <Route path="/soc/incidents" element={<Incidents key="soc" area="soc" />} />
             <Route path="/logs" element={<Logs />} />
             <Route path="/probes" element={<Probes />} />
+            <Route path="/cameras" element={<Cameras />} />
             <Route path="/sla" element={<Sla />} />
             <Route path="/maint" element={<Maint />} />
             <Route path="/bgp-monitor" element={<Bgp />} />

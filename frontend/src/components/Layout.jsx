@@ -10,7 +10,7 @@ import { ChangePasswordDialog } from "@/components/ChangePasswordDialog";
 import { AccountSecurity } from "@/components/AccountSecurity";
 import {
   ChevronDown, LayoutDashboard, Server, TerminalSquare, Play, Radio, KeyRound,
-  History, Users as UsersIcon, LogOut, Palette, Settings as SettingsIcon, Siren, ShieldCheck, Archive, ChevronsLeft, ChevronsRight, Network, Gauge, Menu, X, Waves, Globe, Telescope, FileBadge, MonitorUp, Cpu, Router, Waypoints, ScrollText, Activity, BadgeCheck, Wrench, Share2, Cable, ClipboardCheck, Binary, Send, UserX, Radar, ShieldAlert, Bug, Fingerprint, FolderUp, Boxes, BookMarked,
+  Cctv, History, Users as UsersIcon, LogOut, Palette, Settings as SettingsIcon, Siren, ShieldCheck, Archive, ChevronsLeft, ChevronsRight, Network, Gauge, Menu, X, Waves, Globe, Telescope, FileBadge, MonitorUp, Cpu, Router, Waypoints, ScrollText, Activity, BadgeCheck, Wrench, Share2, Cable, ClipboardCheck, Binary, Send, UserX, Radar, ShieldAlert, Bug, Fingerprint, FolderUp, Boxes, BookMarked,
   UserSearch,
 } from "lucide-react";
 import { PushToggle, InstallHint } from "@/components/PushToggle";
@@ -33,6 +33,7 @@ const MENU = [
     { to: "/servidor", icon: Cpu, label: "Servidor do BastiON", adminOnly: true, testid: "nav-server" },
     { to: "/dashboards", icon: Gauge, label: "Dashboards", testid: "nav-dashboards" },
     { to: "/probes", icon: Activity, label: "Sondas ativas", testid: "nav-probes" },
+    { to: "/cameras", icon: Cctv, label: "Câmeras", testid: "nav-cameras" },
     { to: "/logs", icon: ScrollText, label: "Syslog e Traps", testid: "nav-logs" },
     { to: "/bgp-monitor", icon: Share2, label: "Monitor BGP", testid: "nav-bgp" },
     { to: "/virt", icon: Boxes, label: "Virtualização", testid: "nav-virt" },
