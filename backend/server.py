@@ -15696,11 +15696,11 @@ async def _gpon_cycle(olt_id: str, cfg: dict, power: bool):
                 upd["mass_open"] = {"at": nowi, "newly": newly.get((sl, pt), 0), "offline": sm["offline"], "cause": cls}
             elif ev_open and gponmod.recovered(sm["offline"], sm["total"], ev_open.get("newly", 0), cfg):
                 upd["mass_open"] = None
-            # ONU com defeito (rogue): ONUs diferentes caindo e voltando na mesma PON, sem queda em massa
+            # ONU com defeito (rogue): só uma ONU de pé e todas as outras que caíram em LOS/LOFi (queda de energia não conta)
             flaps = [tuple(x) for x in (oldp.get("flaps") or []) if now.timestamp() - x[0] <= 7200]
             flaps += [(now.timestamp(), o) for o in back.get((sl, pt), [])]
             upd["flaps"] = [list(x) for x in flaps][-300:]
-            rogue = None if (mass or ev_open) else accessdiag.rogue_suspect(flaps, sm["total"], now.timestamp())
+            rogue = accessdiag.rogue_pattern(onus, now.timestamp())
             upd["rogue"] = rogue
             upd["degraded"] = degraded
             await db.gpon_pons.update_one({"key": pkey}, {"$set": upd}, upsert=True)
@@ -15724,10 +15724,13 @@ async def _gpon_cycle(olt_id: str, cfg: dict, power: bool):
             if rogue and not oldp.get("rogue"):
                 await inc_center.ingest("gpon", {"key": f"gpon:rogue:{pkey}", "status": "problem", "severity": "high", "device_id": olt_id,
                                                  "host": dev.get("host", ""), "host_name": dev["name"],
-                                                 "title": f"Possível ONU com defeito (rogue) na {where}: {rogue['count']} ONUs diferentes caíram e voltaram em 1 h",
-                                                 "description": "Uma ONU emitindo luz fora de hora derruba ONUs aleatórias da PON. ONUs afetadas: "
+                                                 "title": f"Possível ONU rogue na {where}: só a ONU {rogue['suspect']} ficou de pé e {rogue['count']} caíram em LOS/LOFi",
+                                                 "description": f"Suspeita: ONU {rogue['suspect']}"
+                                                                + (f" ({rogue['suspect_name']})" if rogue.get("suspect_name") else "")
+                                                                + (f" SN {rogue['suspect_sn']}" if rogue.get("suspect_sn") else "")
+                                                                + ". Uma ONU emitindo luz fora de hora derruba as vizinhas em LOS/LOFi e continua online. ONUs em LOS/LOFi: "
                                                                 + ", ".join(str(o) for o in rogue["onus"][:30])
-                                                                + ". Rode a detecção de ONU rogue da OLT nessa PON ou desligue as ONUs suspeitas uma a uma."})
+                                                                + ". Desative a ONU suspeita e veja se as outras voltam."})
             elif not rogue and oldp.get("rogue"):
                 await inc_center.ingest("gpon", {"key": f"gpon:rogue:{pkey}", "status": "ok", "severity": "high", "title": ""})
             if degraded and not oldp.get("degraded"):

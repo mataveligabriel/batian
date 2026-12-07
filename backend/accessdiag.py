@@ -351,6 +351,37 @@ def rogue_suspect(flaps: List[tuple], total: int, now_ts: float, window_s: int =
     return None
 
 
+_LOS_PHASES = ("los", "losi", "lof", "lofi")
+
+
+def rogue_pattern(onus: List[dict], now_ts: float, recent_s: int = 3600, min_down: int = 3) -> Optional[dict]:
+    """Assinatura de ONU rogue: só UMA ONU continua de pé e todas as outras que caíram há pouco estão em LOS/LOFi
+    (a rogue ilumina fora de hora e as vizinhas perdem o sinal; ela mesma segue online).
+    Queda de energia (dying gasp) ou mistura de motivos não conta. ONUs que já estavam fora antes (cliente
+    cancelado, ONU desligada há dias) são ignoradas."""
+    from datetime import datetime as _dt
+    up = [o for o in onus if not o.get("off")]
+    if len(up) != 1:
+        return None
+    recent = []
+    for o in onus:
+        if not o.get("off"):
+            continue
+        try:
+            ts = _dt.fromisoformat(str(o.get("down_since"))).timestamp()
+        except (TypeError, ValueError):
+            continue
+        if now_ts - ts <= recent_s:
+            recent.append(o)
+    if len(recent) < min_down:
+        return None
+    if any((o.get("phase") or "").lower() not in _LOS_PHASES for o in recent):
+        return None                      # dying gasp, offline sem motivo etc.: não é a assinatura de rogue
+    s = up[0]
+    return {"suspect": s.get("onu"), "suspect_name": s.get("name") or s.get("description") or "", "suspect_sn": s.get("sn") or "",
+            "onus": sorted(o.get("onu") for o in recent), "count": len(recent)}
+
+
 def merge_findings(diag: dict, extra: List[dict]) -> dict:
     """Junta achados de outra fonte (ex.: CGNAT) e recalcula o veredito."""
     F = list(diag.get("findings") or []) + list(extra or [])

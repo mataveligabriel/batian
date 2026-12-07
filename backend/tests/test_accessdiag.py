@@ -123,3 +123,25 @@ def test_mac_location_zte_huawei():
     assert A.parse_mac_location(hw, "0000.5e00.5301")["onu"] == 12
     assert A.parse_mac_location(z, "0000-5e00-5302") is None
     assert A.mac_fmt("D4:01:C3:7D:96:68", "dash") == "d401-c37d-9668"
+
+
+def test_rogue_pattern_only_one_up_rest_los():
+    from datetime import datetime, timezone
+    now = datetime(2026, 12, 7, 9, 35, tzinfo=timezone.utc)
+    ts = now.timestamp()
+    rec = (datetime(2026, 12, 7, 9, 20, tzinfo=timezone.utc)).isoformat()
+    old = (datetime(2026, 12, 1, 9, 0, tzinfo=timezone.utc)).isoformat()
+    up = {"onu": 7, "off": False, "name": "clienteteste", "sn": "ZTEG00000001"}
+    los = [{"onu": i, "off": True, "phase": "LOS" if i % 2 else "LOFi", "down_since": rec} for i in (1, 2, 3, 8)]
+    stale = {"onu": 30, "off": True, "phase": "DyingGasp", "down_since": old}          # fora há dias: não conta
+    r = A.rogue_pattern([up, *los, stale], ts)
+    assert r and r["suspect"] == 7 and r["onus"] == [1, 2, 3, 8] and r["suspect_sn"] == "ZTEG00000001"
+    # queda de energia: as que caíram agora estão em dying gasp -> não é rogue
+    power = [{**o, "phase": "DyingGasp"} for o in los]
+    assert A.rogue_pattern([up, *power], ts) is None
+    # mistura (uma em dying gasp) -> não é rogue
+    assert A.rogue_pattern([up, *los[:3], {**los[3], "phase": "DyingGasp"}], ts) is None
+    # mais de uma ONU de pé -> não é rogue
+    assert A.rogue_pattern([up, {**up, "onu": 9}, *los], ts) is None
+    # poucas caíram
+    assert A.rogue_pattern([up, *los[:2]], ts) is None
