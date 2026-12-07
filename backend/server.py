@@ -665,6 +665,8 @@ async def create_user(payload: UserCreate, _: dict = Depends(require_admin)):
         doc["modules"] = auth_mod.clean_modules(payload.modules)
     if payload.op_tags and doc["role"] != "admin":
         doc["op_tags"] = clean_op_tags(payload.op_tags)
+    if payload.avail_maps and doc["role"] != "admin":
+        doc["avail_maps"] = await _clean_avail_ids(payload.avail_maps)
     await db.users.insert_one(doc)
     doc.pop("password_hash")
     doc.pop("_id", None)
@@ -743,6 +745,12 @@ async def update_user(user_id: str, payload: UserUpdate, current: dict = Depends
             update["op_tags"] = ops
         elif "op_tags" in u:
             unset["op_tags"] = ""
+    if payload.avail_maps is not None:
+        am = await _clean_avail_ids(payload.avail_maps)
+        if am and (update.get("role") or u.get("role")) != "admin":
+            update["avail_maps"] = am
+        elif "avail_maps" in u:
+            unset["avail_maps"] = ""
     if payload.login_mode is not None:
         if payload.login_mode not in ssomod.LOGIN_MODES:
             raise HTTPException(status_code=400, detail="Modo de login inválido")
@@ -4822,6 +4830,7 @@ async def map_import(body: dict, user: dict = Depends(get_current_user)):
 async def avail_export(map_id: str, submaps: bool = True, user: dict = Depends(get_current_user)):
     """Arquivo do mapa de disponibilidade (com os submapas, por padrão) para levar a outro BastiON."""
     maps = await _avail_all_maps()
+    await _avail_need(user, map_id, maps=maps)
     if map_id not in maps:
         raise HTTPException(status_code=404, detail="Mapa não encontrado")
     mids = mapxfer.descendants(map_id, maps) if submaps else [map_id]
@@ -4835,6 +4844,8 @@ async def avail_export(map_id: str, submaps: bool = True, user: dict = Depends(g
 async def avail_import(body: dict, user: dict = Depends(get_current_user)):
     """Mesmo esquema de /maps/import para Disponibilidade; os mapas entram como mapas principais (ou dentro de parent_id)."""
     _no_viewer(user)
+    if _avail_restricted(user):
+        raise HTTPException(status_code=403, detail="Usuário com mapas restritos não importa nem restaura mapas")
     data, match, preview, created = await _xfer_prepare(user, body, "availability")
     if not body.get("apply"):
         return preview
@@ -5450,6 +5461,49 @@ async def _avail_map(map_id: str) -> dict:
     return m
 
 
+async def _clean_avail_ids(ids) -> List[str]:
+    want = [str(i) for i in (ids or []) if str(i).strip()][:500]
+    have = {m["id"] async for m in db.avail_maps.find({"id": {"$in": want}}, {"_id": 0, "id": 1})}
+    return [i for i in dict.fromkeys(want) if i in have]
+
+
+def _avail_allowed(user: dict, maps: Dict[str, dict]) -> Optional[set]:
+    """Mapas de disponibilidade que o usuário vê: os liberados no cadastro e tudo que está abaixo deles.
+    None = sem restrição (administrador ou usuário sem lista)."""
+    roots = [] if user.get("role") == "admin" else (user.get("avail_maps") or [])
+    if not roots:
+        return None
+    out = set()
+    for r in roots:
+        if r in maps:
+            out.add(r)
+            out |= availmap.descendants(r, maps)
+    return out
+
+
+async def _avail_need(user: dict, *map_ids: str, maps: Optional[Dict[str, dict]] = None) -> Dict[str, dict]:
+    """Garante que o usuário pode ver/mexer nesses mapas (404 para não revelar que existem)."""
+    maps = maps if maps is not None else await _avail_all_maps()
+    ok = _avail_allowed(user, maps)
+    if ok is not None and any(m not in ok for m in map_ids if m):
+        raise HTTPException(status_code=404, detail="Mapa não encontrado")
+    return maps
+
+
+async def _avail_need_device(user: dict, device_id: str):
+    """Equipamento precisa estar em algum mapa que o usuário vê."""
+    if not _avail_restricted(user):
+        return
+    maps = await _avail_all_maps()
+    ok = _avail_allowed(user, maps) or set()
+    if not any(n.get("device_id") == device_id for mid in ok for n in maps[mid].get("nodes", []) if n["kind"] == "device"):
+        raise HTTPException(status_code=404, detail="Equipamento não encontrado")
+
+
+def _avail_restricted(user: dict) -> bool:
+    return user.get("role") != "admin" and bool(user.get("avail_maps"))
+
+
 async def _avail_poll(dev_ids: List[str], cfg: dict):
     """Um ciclo de ICMP: do servidor para quem não tem jump; pelo jump (um script por agente) para quem tem."""
     devs = await db.devices.find({"id": {"$in": dev_ids}}, {"_id": 0, "id": 1, "name": 1, "host": 1, "agent_id": 1}).to_list(5000)
@@ -5637,8 +5691,13 @@ async def avail_list(user: dict = Depends(get_current_user)):
     status = {x["device_id"]: x async for x in db.avail_status.find({}, {"_id": 0, "device_id": 1, "state": 1})}
     par = availmap.parents(maps)
     ifst = {x["key"]: x async for x in db.avail_ifs.find({}, {"_id": 0, "key": 1, "oper": 1})}
-    rows = sorted((_avail_summary_row(m, maps, status, par, ifst) for m in maps.values()), key=lambda r: r["name"].lower())
-    trash = await db.avail_maps_trash.find({}, {"_id": 0, "id": 1, "name": 1, "deleted_at": 1, "deleted_by": 1}).sort("deleted_at", -1).to_list(50)
+    ok = _avail_allowed(user, maps)
+    rows = sorted((_avail_summary_row(m, maps, status, par, ifst) for m in maps.values() if ok is None or m["id"] in ok), key=lambda r: r["name"].lower())
+    if ok is not None:                 # usuário restrito: os mapas liberados viram os "principais" dele
+        for r in rows:
+            r["parents"] = [p for p in r["parents"] if p in ok]
+            r["children"] = [c for c in r["children"] if c in ok]
+    trash = [] if ok is not None else await db.avail_maps_trash.find({}, {"_id": 0, "id": 1, "name": 1, "deleted_at": 1, "deleted_by": 1}).sort("deleted_at", -1).to_list(50)
     return {"maps": rows, "trash": trash, "can_edit": not _is_viewer(user), "info": _avail_info, "settings": await _avail_cfg()}
 
 
@@ -5648,6 +5707,10 @@ async def avail_create(body: dict, user: dict = Depends(get_current_user)):
     name = str(body.get("name") or "").strip()[:80]
     if not name:
         raise HTTPException(status_code=400, detail="Dê um nome ao mapa")
+    if _avail_restricted(user):
+        if not body.get("parent_id"):
+            raise HTTPException(status_code=403, detail="Crie o mapa dentro de um dos mapas liberados para você")
+        await _avail_need(user, str(body["parent_id"]))
     now = datetime.now(timezone.utc).isoformat()
     doc = {"id": availmap.new_id(), "name": name, "description": "", "nodes": [], "links": [], "bg": "grid",
            "created_at": now, "updated_at": now, "created_by": user.get("email")}
@@ -5664,6 +5727,7 @@ async def avail_create(body: dict, user: dict = Depends(get_current_user)):
 
 @api.get("/avail/maps/{map_id}")
 async def avail_get(map_id: str, user: dict = Depends(get_current_user)):
+    await _avail_need(user, map_id)
     return await _avail_map(map_id)
 
 
@@ -5671,6 +5735,7 @@ async def avail_get(map_id: str, user: dict = Depends(get_current_user)):
 async def avail_update(map_id: str, body: dict, user: dict = Depends(get_current_user)):
     _no_viewer(user)
     await _avail_map(map_id)
+    await _avail_need(user, map_id)
     dev_ids = {d["id"] for d in await db.devices.find({}, {"_id": 0, "id": 1}).to_list(20000)}
     map_ids = {m["id"] for m in await db.avail_maps.find({}, {"_id": 0, "id": 1}).to_list(2000)}
     try:
@@ -5723,6 +5788,7 @@ async def avail_tts(text: str, voice: str = "faber", rate: float = 1.0, user: di
 async def avail_voice(map_id: str, body: dict, user: dict = Depends(get_current_user)):
     """Liga/ajusta o alerta falado deste mapa (vale também para os submapas abertos a partir dele)."""
     _no_viewer(user)
+    await _avail_need(user, map_id)
     await _avail_map(map_id)
     v = availmap.clean_voice(body)
     await db.avail_maps.update_one({"id": map_id}, {"$set": {"voice": v, "updated_at": datetime.now(timezone.utc).isoformat()}})
@@ -5733,6 +5799,7 @@ async def avail_voice(map_id: str, body: dict, user: dict = Depends(get_current_
 async def avail_add_devices(map_id: str, body: dict, user: dict = Depends(get_current_user)):
     """Coloca equipamentos direto num mapa (ex.: dentro de um submapa sem precisar abrir), em grade abaixo do que já existe."""
     _no_viewer(user)
+    await _avail_need(user, map_id)
     m = await _avail_map(map_id)
     have = {n.get("device_id") for n in m["nodes"] if n["kind"] == "device"}
     want = [d for d in dict.fromkeys(body.get("device_ids") or []) if d not in have][:500]
@@ -5752,6 +5819,9 @@ async def avail_add_devices(map_id: str, body: dict, user: dict = Depends(get_cu
 async def avail_delete(map_id: str, user: dict = Depends(get_current_user)):
     """Vai para a lixeira (dá para restaurar); some dos mapas que o tinham como submapa."""
     _no_viewer(user)
+    await _avail_need(user, map_id)
+    if _avail_restricted(user) and map_id in (user.get("avail_maps") or []):
+        raise HTTPException(status_code=403, detail="Este mapa foi liberado para você pelo administrador: só ele pode excluir")
     m = await _avail_map(map_id)
     await db.avail_maps_trash.insert_one({**m, "deleted_at": datetime.now(timezone.utc).isoformat(), "deleted_by": user.get("email")})
     await db.avail_maps.delete_one({"id": map_id})
@@ -5786,6 +5856,9 @@ async def avail_delete_many(body: dict, user: dict = Depends(get_current_user)):
     """Exclusão em lote (vai para a lixeira). with_submaps: leva junto os submapas que só são usados por eles."""
     _no_viewer(user)
     maps = await _avail_all_maps()
+    await _avail_need(user, *[str(i) for i in (body.get("ids") or [])][:5000], maps=maps)
+    if _avail_restricted(user) and set(map(str, body.get("ids") or [])) & set(user.get("avail_maps") or []):
+        raise HTTPException(status_code=403, detail="Mapas liberados pelo administrador só ele pode excluir")
     out = availmap.delete_set([str(i) for i in (body.get("ids") or [])][:5000], maps, bool(body.get("with_submaps")))
     if not out:
         raise HTTPException(status_code=400, detail="Nenhum mapa selecionado")
@@ -5808,6 +5881,7 @@ async def avail_transfer(body: dict, user: dict = Depends(get_current_user)):
     maps = await _avail_all_maps()
     if target not in maps:
         raise HTTPException(status_code=404, detail="Mapa de destino não encontrado")
+    await _avail_need(user, target, str(body.get("source_id") or ""), *ids, maps=maps)
     # itens marcados no mapa de origem (submapas e equipamentos)
     source = maps.get(str(body.get("source_id") or ""))
     extra = []
@@ -5886,6 +5960,7 @@ async def avail_detach(map_id: str, body: dict, user: dict = Depends(get_current
     o outro mapa continua com os originais, sem mexer. with_submaps: copia também o que está dentro deles."""
     _no_viewer(user)
     maps = await _avail_all_maps()
+    await _avail_need(user, map_id, maps=maps)
     m = maps.get(map_id)
     if not m:
         raise HTTPException(status_code=404, detail="Mapa não encontrado")
@@ -5915,6 +5990,8 @@ async def avail_detach(map_id: str, body: dict, user: dict = Depends(get_current
 @api.post("/avail/trash/{map_id}/restore")
 async def avail_restore(map_id: str, user: dict = Depends(get_current_user)):
     _no_viewer(user)
+    if _avail_restricted(user):
+        raise HTTPException(status_code=403, detail="Usuário com mapas restritos não importa nem restaura mapas")
     m = await db.avail_maps_trash.find_one({"id": map_id}, {"_id": 0})
     if not m:
         raise HTTPException(status_code=404, detail="Não está na lixeira")
@@ -6017,6 +6094,7 @@ async def _avail_live_data(map_id: str, maps: Dict[str, dict], show_hosts: bool 
 @api.get("/avail/maps/{map_id}/live")
 async def avail_live(map_id: str, user: dict = Depends(get_current_user)):
     maps = await _avail_all_maps()
+    await _avail_need(user, map_id, maps=maps)
     if map_id not in maps:
         raise HTTPException(status_code=404, detail="Mapa não encontrado")
     out = await _avail_live_data(map_id, maps)
@@ -6029,6 +6107,7 @@ async def avail_ignore(body: dict, user: dict = Depends(get_current_user)):
     """Para de pingar um equipamento por um tempo (ou até reativar): não alarma, não acende o mapa, não entra em incidentes."""
     _no_viewer(user)
     did = str(body.get("device_id") or "")
+    await _avail_need_device(user, did)
     d = await db.devices.find_one({"id": did}, {"_id": 0, "id": 1, "name": 1})
     if not d:
         raise HTTPException(status_code=404, detail="Equipamento não encontrado")
@@ -6046,6 +6125,7 @@ async def avail_ignore(body: dict, user: dict = Depends(get_current_user)):
 @api.delete("/avail/ignore/{device_id}")
 async def avail_unignore(device_id: str, user: dict = Depends(get_current_user)):
     _no_viewer(user)
+    await _avail_need_device(user, device_id)
     now = datetime.now(timezone.utc).isoformat()
     r = await db.avail_status.update_one({"device_id": device_id, "state": availmap.IGNORED},
                                          {"$set": {"state": "pending", "fails": 0, "since": now},
@@ -6068,6 +6148,8 @@ _dude_imports: Dict[str, dict] = {}
 async def avail_dude_upload(file: UploadFile = File(...), user: dict = Depends(get_current_user)):
     """Recebe o .tgz do `/dude export-db` (ou o dude.db), lê os mapas e devolve a prévia. Nada é gravado ainda."""
     _no_viewer(user)
+    if _avail_restricted(user):
+        raise HTTPException(status_code=403, detail="Usuário com mapas restritos não importa nem restaura mapas")
     tmp = tempfile.mkdtemp(prefix="dude-")
     try:
         raw = os.path.join(tmp, "upload.bin")
@@ -6101,6 +6183,8 @@ async def avail_dude_upload(file: UploadFile = File(...), user: dict = Depends(g
 @api.post("/avail/import/dude/{iid}/apply")
 async def avail_dude_apply(iid: str, body: dict, user: dict = Depends(get_current_user)):
     _no_viewer(user)
+    if _avail_restricted(user):
+        raise HTTPException(status_code=403, detail="Usuário com mapas restritos não importa nem restaura mapas")
     job = _dude_imports.get(iid)
     if not job or job["owner"] != user["id"]:
         raise HTTPException(status_code=404, detail="Importação expirou: envie o arquivo de novo")
@@ -6178,16 +6262,26 @@ def _avs_out(d: dict) -> dict:
     return {k: d.get(k) for k in ("id", "map_id", "name", "show_hosts", "enabled", "created_at", "last_seen", "last_ip")} | {"token": token}
 
 
+async def _avs_need(user: dict, sid: str):
+    if _avail_restricted(user):
+        d = await db.avail_shares.find_one({"id": sid}, {"_id": 0, "map_id": 1})
+        if not d:
+            raise HTTPException(status_code=404, detail="Link não encontrado")
+        await _avail_need(user, d["map_id"])
+
+
 @api.get("/avail/shares")
 async def avs_list(map_id: str = "", user: dict = Depends(get_current_user)):
     _no_viewer(user)
     q = {"map_id": map_id} if map_id else {}
-    return [_avs_out(d) for d in await db.avail_shares.find(q, {"_id": 0}).sort("created_at", 1).to_list(200)]
+    ok = _avail_allowed(user, await _avail_all_maps())
+    return [_avs_out(d) for d in await db.avail_shares.find(q, {"_id": 0}).sort("created_at", 1).to_list(200) if ok is None or d.get("map_id") in ok]
 
 
 @api.post("/avail/shares")
 async def avs_create(body: dict, user: dict = Depends(get_current_user)):
     _no_viewer(user)
+    await _avail_need(user, str(body.get("map_id") or ""))
     m = await _avail_map(str(body.get("map_id") or ""))
     token = secrets.token_urlsafe(32)
     doc = {"id": availmap.new_id(), "map_id": m["id"], "name": (str(body.get("name") or "").strip() or m["name"])[:80],
@@ -6200,6 +6294,7 @@ async def avs_create(body: dict, user: dict = Depends(get_current_user)):
 @api.put("/avail/shares/{sid}")
 async def avs_update(sid: str, body: dict, user: dict = Depends(get_current_user)):
     _no_viewer(user)
+    await _avs_need(user, sid)
     upd = {k: bool(body[k]) for k in ("show_hosts", "enabled") if k in body}
     if body.get("name"):
         upd["name"] = str(body["name"]).strip()[:80]
@@ -6215,6 +6310,7 @@ async def avs_update(sid: str, body: dict, user: dict = Depends(get_current_user
 @api.delete("/avail/shares/{sid}")
 async def avs_delete(sid: str, user: dict = Depends(get_current_user)):
     _no_viewer(user)
+    await _avs_need(user, sid)
     return {"deleted": (await db.avail_shares.delete_one({"id": sid})).deleted_count}
 
 

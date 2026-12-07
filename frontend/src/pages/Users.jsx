@@ -9,6 +9,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter } from "@/components/ui/dialog";
 import { ModulePicker } from "@/components/ModulePicker";
 import { OpsPicker } from "@/components/OpsPicker";
+import { AvailMapsPicker } from "@/components/AvailMapsPicker";
 import { modulesSummary } from "@/lib/modules";
 import { toast } from "sonner";
 import { UserPlus, Trash2, Pencil, Eye, ArrowLeftRight, Loader2, Network, Gauge, ShieldCheck, ShieldAlert, ShieldOff, XCircle, FileUp, Download } from "lucide-react";
@@ -148,14 +149,15 @@ export default function Users() {
 
   const load = async () => setUsers((await api.get("/users")).data);
   const [editing, setEditing] = useState(null);
-  const [editForm, setEditForm] = useState({ name: "", role: "operator", password: "", modules: null, op_tags: [], incidents_scope: "own", nets: "", login_mode: "default" });
+  const [editForm, setEditForm] = useState({ name: "", role: "operator", password: "", modules: null, op_tags: [], avail_maps: [], incidents_scope: "own", nets: "", login_mode: "default" });
   const [importing, setImporting] = useState(false);
-  const openEdit = (u) => { setEditing(u); setEditForm({ name: u.name, role: u.role, password: "", modules: Array.isArray(u.modules) ? u.modules : null, op_tags: u.op_tags || [],
+  const openEdit = (u) => { setEditing(u); setEditForm({ name: u.name, role: u.role, password: "", modules: Array.isArray(u.modules) ? u.modules : null, op_tags: u.op_tags || [], avail_maps: u.avail_maps || [],
     incidents_scope: u.incidents_scope || "own", nets: (u.incident_nets || []).join("\n"), login_mode: u.login_mode || "default" }); };
   const saveEdit = async () => {
     try {
       const { data } = await api.put(`/users/${editing.id}`, { name: editForm.name, role: editForm.role, password: editForm.password || null, login_mode: editForm.login_mode,
         op_tags: editForm.role === "admin" ? [] : editForm.op_tags,
+        avail_maps: editForm.role === "admin" ? [] : (editForm.avail_maps || []),
         incidents_scope: editForm.incidents_scope, incident_nets: editForm.nets.split(/[\s,;]+/).map(x => x.trim()).filter(Boolean),
         ...(editForm.role === "operator" ? (editForm.modules ? { modules: editForm.modules } : { modules_all: true }) : {}) });
       toast.success(editForm.password ? "Usuário atualizado e senha redefinida" : "Usuário atualizado");
@@ -169,7 +171,7 @@ export default function Users() {
   const save = async () => {
     if (!form.email || !form.password || !form.name) return toast.error("Preencha todos os campos");
     try {
-      const { data } = await api.post("/users", { ...form, modules: form.role === "operator" ? form.modules : null, op_tags: form.role === "operator" ? (form.op_tags || []) : [] });
+      const { data } = await api.post("/users", { ...form, modules: form.role === "operator" ? form.modules : null, op_tags: form.role === "operator" ? (form.op_tags || []) : [], avail_maps: form.role !== "admin" ? (form.avail_maps || []) : [] });
       toast.success("Usuário criado"); setForm(empty); setOpen(false); load();
       if (data.role === "viewer") setAccess(data);   // já escolhe o que ele vai ver
     } catch (e) { toast.error(formatApiError(e)); }
@@ -224,6 +226,7 @@ export default function Users() {
                   <Badge className={(ROLE[u.role] || ROLE.operator).cls}>{(ROLE[u.role] || ROLE.operator).label}</Badge>
                   {u.role === "viewer" && <span className="ml-2 text-[10px] font-mono text-slate-500">{(u.view_maps || []).length} mapa(s) · {(u.view_dashboards || []).length} dash</span>}
                   {modulesSummary(u) && <span className="ml-2 text-[11px] text-slate-400" data-testid={`user-modules-${u.id}`}>{modulesSummary(u)}</span>}
+                  {u.role !== "admin" && u.avail_maps?.length > 0 && <span className="ml-2 text-[11px] text-amber-200" data-testid={`user-avail-${u.id}`}>disponibilidade: {u.avail_maps.length} mapa(s)</span>}
                   {u.role !== "admin" && u.op_tags?.length > 0 && <span className="ml-2 text-[11px] text-sky-300" data-testid={`user-ops-${u.id}`}>operações: {u.op_tags.join(", ")}</span>}
                   {LOGIN_MODE[u.login_mode] && <span className="ml-2 text-[10px] px-1.5 py-0.5 rounded border border-brand/40 text-brand-soft" data-testid={`user-login-${u.id}`}>{LOGIN_MODE[u.login_mode]}</span>}
                 </td>
@@ -277,6 +280,7 @@ export default function Users() {
             </div>
             {editForm.role === "operator" && <ModulePicker value={editForm.modules} onChange={(m) => setEditForm({ ...editForm, modules: m })} />}
             {editForm.role === "operator" && <OpsPicker value={editForm.op_tags} onChange={(v) => setEditForm({ ...editForm, op_tags: v })} />}
+            {editForm.role !== "admin" && <AvailMapsPicker value={editForm.avail_maps} onChange={(v) => setEditForm({ ...editForm, avail_maps: v })} />}
             {editForm.role === "operator" && (
               <div className="rounded-md border border-line p-3 space-y-2" data-testid="edit-user-incidents">
                 <Label>Incidentes que ele vê</Label>
@@ -340,6 +344,7 @@ export default function Users() {
             </div>
             {form.role === "operator" && <ModulePicker value={form.modules} onChange={(m) => setForm({ ...form, modules: m })} />}
             {form.role === "operator" && <OpsPicker value={form.op_tags || []} onChange={(v) => setForm({ ...form, op_tags: v })} />}
+            {form.role !== "admin" && <AvailMapsPicker value={form.avail_maps || []} onChange={(v) => setForm({ ...form, avail_maps: v })} />}
           </div>
           <DialogFooter>
             <Button variant="ghost" onClick={() => setOpen(false)}>Cancelar</Button>

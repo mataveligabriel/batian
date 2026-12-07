@@ -21,6 +21,7 @@ class UserCreate(BaseModel):
     role: str = "operator"  # 'admin' | 'operator'
     modules: Optional[List[str]] = None   # módulos liberados (operador); None = todos
     op_tags: Optional[List[str]] = None   # operações (tags) que ele enxerga; vazio/None = todas
+    avail_maps: Optional[List[str]] = None  # mapas de disponibilidade que ele vê (com os submapas); vazio/None = todos
 
 
 class UserUpdate(BaseModel):
@@ -33,6 +34,7 @@ class UserUpdate(BaseModel):
     incident_nets: Optional[List[str]] = None  # redes (CIDR) dele: alarme com IP dentro aparece para ele
     login_mode: Optional[str] = None      # default | both | sso | password (login único x senha, por usuário)
     op_tags: Optional[List[str]] = None   # operações (tags); [] = todas
+    avail_maps: Optional[List[str]] = None  # mapas de disponibilidade liberados; [] = todos
 
 
 class ChangePasswordPayload(BaseModel):
