@@ -269,13 +269,14 @@ class Incidents:
             return {"action": "repeated", "incident": cur}
         own = await self.owners(ev.get("host", ""), ev.get("host_name", ""), ev.get("device_id", ""))
         dev = own["device"]
-        owner_ids = sorted(set(own["owner_ids"]) | set(ev.get("owner_ids") or []))
+        # owners_exact: só quem o evento diz (ex.: agente/jump = só o dono dele, não quem tem a rede do IP)
+        owner_ids = sorted(set(ev.get("owner_ids") or [])) if ev.get("owners_exact") else sorted(set(own["owner_ids"]) | set(ev.get("owner_ids") or []))
         inc = {"id": os.urandom(8).hex(), "number": await self._number(), "key": key, "source": source,
                "status": "open", "severity": ev["severity"] if ev["severity"] in SEVERITIES else "medium",
                "title": ev["title"], "description": ev.get("description", ""), "url": ev.get("url", ""),
                "host": ev.get("host", ""), "host_name": ev.get("host_name", ""),
                "device_id": (dev or {}).get("id"), "device_name": (dev or {}).get("name") or ev.get("host_name") or "",
-               "owner_ids": owner_ids,
+               "owner_ids": owner_ids, "owners_exact": bool(ev.get("owners_exact")),
                "created_at": now, "updated_at": now, "last_seen": now, "count": 1,
                "ack_by": None, "ack_at": None, "assignee": None, "resolved_at": None, "resolved_by": None,
                "timeline": [{"at": now, "by": SOURCES.get(source, source), "type": "open", "text": "Aberto"}]}

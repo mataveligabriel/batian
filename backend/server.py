@@ -267,6 +267,7 @@ async def startup():
     await db.net_reports_raw.create_index("rid")
     scheduler.start()
     _bg_tasks.append(asyncio.create_task(inc_center.backfill()))
+    _bg_tasks.append(asyncio.create_task(_inc_fix_agent_owners()))
     _bg_tasks.append(asyncio.create_task(_oncall_loop()))
     _bg_tasks.append(asyncio.create_task(_rec_retention_loop()))
     _bg_tasks.append(asyncio.create_task(_probe_loop()))
@@ -6995,6 +6996,7 @@ async def _inc_internal(kind: str, data: dict):
         if data["kind"] == "agent":
             ag = await db.agents.find_one({"id": data.get("id")}, {"_id": 0, "owner_id": 1}) if data.get("id") else None
             ev["owner_ids"] = [ag["owner_id"]] if ag and ag.get("owner_id") else []
+            ev["owners_exact"] = True      # jump/agente: só o dono vê (não entra pela rede do IP de outro usuário)
     else:
         dev = data["device"]
         nm = f"{data['if_name']}" + (f" ({data['alias']})" if data.get("alias") else "")
@@ -7013,10 +7015,26 @@ async def _inc_scope(user: dict) -> dict:
     return incmod.scope_filter(u or user)
 
 
+async def _inc_fix_agent_owners():
+    """Incidentes de agente (jump) abertos antes desta regra: ficam só com o dono do agente."""
+    try:
+        async for i in db.incidents.find({"key": {"$regex": "^bastion:agent:"}, "owners_exact": {"$ne": True},
+                                          "status": {"$in": ["open", "ack"]}}, {"_id": 0, "id": 1, "key": 1}):
+            aid = i["key"].split(":", 2)[2]
+            ag = await db.agents.find_one({"$or": [{"id": aid}, {"name": aid}]}, {"_id": 0, "owner_id": 1})
+            own = [ag["owner_id"]] if ag and ag.get("owner_id") else []
+            adm = {u["id"] async for u in db.users.find({"role": "admin"}, {"_id": 0, "id": 1})}
+            await db.incidents.update_one({"id": i["id"]}, [{"$set": {"owner_ids": own, "owners_exact": True,
+                                                                      "watchers": {"$filter": {"input": {"$ifNull": ["$watchers", []]}, "as": "w",
+                                                                                               "cond": {"$in": ["$$w", own + sorted(adm)]}}}}}])
+    except Exception as e:
+        logger.warning(f"donos dos incidentes de agente: {e}")
+
+
 async def _inc_reown():
     """Recalcula os donos dos incidentes ativos (depois de mudar as redes de algum usuário)."""
     try:
-        async for i in db.incidents.find({"status": {"$in": ["open", "ack"]}}, {"_id": 0}):
+        async for i in db.incidents.find({"status": {"$in": ["open", "ack"]}, "owners_exact": {"$ne": True}}, {"_id": 0}):
             o = await inc_center.owners(i.get("host", ""), i.get("host_name") or i.get("device_name", ""), i.get("device_id") or "")
             await db.incidents.update_one({"id": i["id"]}, {"$set": {"owner_ids": sorted(set(o["owner_ids"]) | set(i.get("owner_ids") or []))}})
     except Exception as e:
@@ -7325,6 +7343,9 @@ async def oncall_put(body: dict, _: dict = Depends(require_admin)):
 async def _escalate(inc: dict, level_idx: int, cfg: dict) -> List[str]:
     lv = cfg["levels"][level_idx]
     uids = [u for u in oncallmod.targets_for(cfg, lv) if u]
+    if inc.get("owners_exact"):        # incidente restrito (ex.: jump): o plantão só aciona o dono e os administradores
+        adm = {u["id"] async for u in db.users.find({"role": "admin"}, {"_id": 0, "id": 1})}
+        uids = [u for u in uids if u in set(inc.get("owner_ids") or []) or u in adm]
     names = await _user_names(uids)
     now = incmod.now_iso()
     label = {"oncall": "plantão", "next": "próximo da escala", "all": "toda a escala"}.get(lv["target"], "usuário")
