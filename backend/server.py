@@ -4730,7 +4730,35 @@ async def update_map(map_id: str, payload: MapUpdate, user: dict = Depends(get_c
     if payload.geo is not None:
         upd["geo"] = _map_geo(payload.geo.model_dump())
     await db.maps.update_one({"id": map_id}, {"$set": upd})
-    return await _map_for(user, map_id)
+    out = await _map_for(user, map_id)
+    _bg(_sync_copies("map", out))              # cópias enviadas a outros usuários acompanham o original
+    return out
+
+
+async def _sync_copies(kind: str, doc: dict):
+    try:
+        full = await (db.maps if kind == "map" else db.dashboards).find_one({"id": doc["id"]}, {"_id": 0})
+        if full:
+            n = await (sharing.sync_map_copies(db, full) if kind == "map" else sharing.sync_dash_copies(db, full))
+            if n:
+                logger.info(f"{'mapa' if kind == 'map' else 'dashboard'} {full['name']}: {n} cópia(s) atualizada(s)")
+    except Exception as e:
+        logger.warning(f"sincronizar cópias: {e}")
+
+
+@api.post("/maps/{map_id}/unlink")
+async def unlink_map(map_id: str, user: dict = Depends(get_current_user)):
+    """A cópia recebida deixa de acompanhar o original (vira um mapa só seu)."""
+    await _map_for(user, map_id)
+    await db.maps.update_one({"id": map_id}, {"$set": {"sync": False}})
+    return {"ok": True}
+
+
+@api.post("/dashboards/{dash_id}/unlink")
+async def unlink_dash(dash_id: str, user: dict = Depends(get_current_user)):
+    await _dash_for(user, dash_id)
+    await db.dashboards.update_one({"id": dash_id}, {"$set": {"sync": False}})
+    return {"ok": True}
 
 
 @api.delete("/maps/{map_id}")
@@ -4743,7 +4771,7 @@ async def delete_map(map_id: str, user: dict = Depends(get_current_user)):
 async def duplicate_map(map_id: str, user: dict = Depends(get_current_user)):
     m = await _map_for(user, map_id)
     now = datetime.now(timezone.utc).isoformat()
-    m.update({"id": os.urandom(8).hex(), "name": f"{m['name']} (cópia)", "created_at": now, "updated_at": now})
+    m.update({"id": os.urandom(8).hex(), "name": f"{m['name']} (cópia)", "created_at": now, "updated_at": now, "sync": False})
     await db.maps.insert_one(dict(m))
     m.pop("_id", None)
     return m
@@ -6712,7 +6740,9 @@ async def update_dashboard(dash_id: str, payload: DashboardUpdate, user: dict = 
     upd = {"name": payload.name.strip() or "Dashboard", "group": payload.group.strip() or "Geral",
            "widgets": widgets, "updated_at": datetime.now(timezone.utc).isoformat()}
     await db.dashboards.update_one({"id": dash_id}, {"$set": upd})
-    return await _dash_for(user, dash_id)
+    out = await _dash_for(user, dash_id)
+    _bg(_sync_copies("dash", out))
+    return out
 
 
 @api.delete("/dashboards/{dash_id}")
@@ -6725,7 +6755,7 @@ async def delete_dashboard(dash_id: str, user: dict = Depends(get_current_user))
 async def duplicate_dashboard(dash_id: str, user: dict = Depends(get_current_user)):
     d = await _dash_for(user, dash_id)
     now = datetime.now(timezone.utc).isoformat()
-    d.update({"id": os.urandom(8).hex(), "name": f"{d['name']} (cópia)", "created_at": now, "updated_at": now})
+    d.update({"id": os.urandom(8).hex(), "name": f"{d['name']} (cópia)", "created_at": now, "updated_at": now, "sync": False})
     await db.dashboards.insert_one(dict(d))
     d.pop("_id", None)
     return d

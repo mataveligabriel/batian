@@ -134,7 +134,8 @@ async def copy_assets(db, src_uid: str, dst_uid: str, device_ids: List[str], map
         links = [ln for ln in m.get("links", []) if ln.get("from") in keep and ln.get("to") in keep]
         doc = {**m, "id": _new_id(), "owner_id": dst_uid, "nodes": nodes, "links": links,
                "name": await _unique_name(db.maps, dst_uid, m["name"], suffix),
-               "copied_from": m["id"], "created_at": _now(), "updated_at": _now()}
+               "copied_from": m["id"], "sync": True, "copy_creds": bool(include_credentials), "src_name": m["name"],
+               "created_at": _now(), "updated_at": _now()}
         await db.maps.insert_one(dict(doc))
         res["maps"] += 1
 
@@ -155,7 +156,8 @@ async def copy_assets(db, src_uid: str, dst_uid: str, device_ids: List[str], map
             widgets.append(w)
         doc = {**d, "id": _new_id(), "owner_id": dst_uid, "widgets": widgets,
                "name": await _unique_name(db.dashboards, dst_uid, d["name"], suffix),
-               "copied_from": d["id"], "created_at": _now(), "updated_at": _now()}
+               "copied_from": d["id"], "sync": True, "copy_creds": bool(include_credentials), "src_name": d["name"],
+               "created_at": _now(), "updated_at": _now()}
         await db.dashboards.insert_one(dict(doc))
         res["dashboards"] += 1
     return res
@@ -171,3 +173,89 @@ async def viewer_device_ids(db, view_maps: List[str], view_dashboards: List[str]
         async for d in db.dashboards.find({"id": {"$in": list(view_dashboards)}}, {"_id": 0, "widgets": 1}):
             ids |= set(dash_device_ids(d))
     return ids
+
+
+# =====================================================================================
+# Cópia sincronizada: o mapa/dashboard enviado acompanha o original. Quando o dono muda o original,
+# as cópias dos outros usuários recebem a mesma mudança (equipamento novo no original é copiado para eles também).
+# =====================================================================================
+_KEEP = ("id", "owner_id", "name", "created_at", "copied_from", "sync", "copy_creds", "src_name", "_id")
+
+
+async def _dev_map_for(db, src_uid: str, dst_uid: str, dev_ids: List[str], creds: bool) -> Dict[str, str]:
+    """Equipamento do original -> equipamento correspondente do destino (cópia já feita, mesmo host:porta ou cópia nova)."""
+    ids = list(dict.fromkeys(i for i in dev_ids if i))
+    out: Dict[str, str] = {}
+    if not ids:
+        return out
+    async for d in db.devices.find({"owner_id": dst_uid, "copied_from": {"$in": ids}}, {"_id": 0, "id": 1, "copied_from": 1}):
+        out.setdefault(d["copied_from"], d["id"])
+    missing = [i for i in ids if i not in out]
+    if missing:
+        await copy_assets(db, src_uid, dst_uid, missing, [], [], include_credentials=creds)   # reaproveita igual ou copia
+        src = {d["id"]: d async for d in db.devices.find({"id": {"$in": missing}, "owner_id": src_uid},
+                                                         {"_id": 0, "id": 1, "host": 1, "port": 1, "protocol": 1})}
+        by_key = {}
+        async for d in db.devices.find({"owner_id": dst_uid}, {"_id": 0, "id": 1, "host": 1, "port": 1, "protocol": 1, "copied_from": 1}):
+            if d.get("copied_from") in src and d["copied_from"] not in out:
+                out[d["copied_from"]] = d["id"]
+            by_key.setdefault(_dev_key(d), d["id"])
+        for i, d in src.items():
+            if i not in out and _dev_key(d) in by_key:
+                out[i] = by_key[_dev_key(d)]
+    return out
+
+
+async def _rename(coll, c: dict, orig_name: str) -> str:
+    if c.get("src_name") == orig_name:
+        return c["name"]                       # o original não mudou de nome: mantém o nome da cópia
+    taken = {d["name"] async for d in coll.find({"owner_id": c["owner_id"], "id": {"$ne": c["id"]}}, {"_id": 0, "name": 1})}
+    if orig_name not in taken:
+        return orig_name
+    i = 2
+    while f"{orig_name} ({i})" in taken:
+        i += 1
+    return f"{orig_name} ({i})"
+
+
+async def sync_map_copies(db, m: dict) -> int:
+    n = 0
+    async for c in db.maps.find({"copied_from": m["id"], "sync": {"$ne": False}, "owner_id": {"$ne": m["owner_id"]}}, {"_id": 0}):
+        dm = await _dev_map_for(db, m["owner_id"], c["owner_id"], map_device_ids(m), c.get("copy_creds", True))
+        nodes, keep = [], set()
+        for nd in m.get("nodes", []):
+            if nd.get("device_id"):
+                if nd["device_id"] not in dm:
+                    continue
+                nd = {**nd, "device_id": dm[nd["device_id"]]}
+            nodes.append(nd)
+            keep.add(nd["id"])
+        links = [ln for ln in m.get("links", []) if ln.get("from") in keep and ln.get("to") in keep]
+        upd = {k: v for k, v in m.items() if k not in _KEEP}
+        upd.update(nodes=nodes, links=links, name=await _rename(db.maps, c, m["name"]), src_name=m["name"], synced_at=_now())
+        await db.maps.update_one({"id": c["id"]}, {"$set": upd})
+        n += 1
+    return n
+
+
+async def sync_dash_copies(db, d: dict) -> int:
+    n = 0
+    async for c in db.dashboards.find({"copied_from": d["id"], "sync": {"$ne": False}, "owner_id": {"$ne": d["owner_id"]}}, {"_id": 0}):
+        dm = await _dev_map_for(db, d["owner_id"], c["owner_id"], dash_device_ids(d), c.get("copy_creds", True))
+        widgets = []
+        for w in d.get("widgets", []):
+            w = dict(w)
+            if w.get("device_id"):
+                if w["device_id"] not in dm:
+                    continue
+                w["device_id"] = dm[w["device_id"]]
+            if w.get("sources"):
+                w["sources"] = [{**x, "device_id": dm[x["device_id"]]} for x in w["sources"] if x.get("device_id") in dm]
+                if not w["sources"]:
+                    continue
+            widgets.append(w)
+        upd = {k: v for k, v in d.items() if k not in _KEEP}
+        upd.update(widgets=widgets, name=await _rename(db.dashboards, c, d["name"]), src_name=d["name"], synced_at=_now())
+        await db.dashboards.update_one({"id": c["id"]}, {"$set": upd})
+        n += 1
+    return n

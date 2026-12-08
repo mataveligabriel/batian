@@ -8,7 +8,7 @@ import { Switch } from "@/components/ui/switch";
 import { Textarea } from "@/components/ui/textarea";
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter } from "@/components/ui/dialog";
 import { toast } from "sonner";
-import {
+import { Unlink,
   Gauge, Plus, Pencil, Save, X, Trash2, Copy, ChevronUp, ChevronDown, Activity, Radio, Search, Loader2,
   FolderOpen, Settings2, RefreshCw, Send, Eye, Columns2, Square, Sigma, Maximize2, Minimize, Maximize, PanelLeftClose, PanelLeftOpen,
 } from "lucide-react";
@@ -389,6 +389,8 @@ export default function Dashboards() {
                     <div className={`ml-auto flex gap-2 ${readOnly ? "hidden" : ""}`}>
                       <Button size="sm" variant="outline" onClick={() => setSendOpen(true)} className={`${tb} hidden md:inline-flex`} data-testid="dash-send" title="Enviar este dashboard (com os equipamentos) para outro usuário"><Send className="w-3.5 h-3.5 mr-1.5" /> Enviar</Button>
                       <Button size="sm" variant="outline" onClick={() => { setDraft(JSON.parse(JSON.stringify(current))); setEditing(true); }} className={tb} data-testid="dash-edit"><Pencil className="w-3.5 h-3.5 md:mr-1.5" /><span className="hidden md:inline">Editar</span></Button>
+                      {current.copied_from && current.sync !== false && <Button size="sm" variant="outline" className={tb} title="Este é uma cópia enviada por outro usuário e acompanha as mudanças do original. Desvincular faz dele um item só seu."
+                    onClick={async () => { if (!window.confirm("Desvincular do original? Depois disso, mudanças feitas pelo dono não chegam mais aqui.")) return; await api.post(`/dashboards/${current.id}/unlink`); setCurrent(c => ({ ...c, sync: false })); toast.success("Desvinculado: agora é só seu"); }}><Unlink className="w-3.5 h-3.5 md:mr-1.5" /><span className="hidden md:inline">Sincronizado · desvincular</span></Button>}
                       <Button size="sm" variant="outline" onClick={duplicate} className={tb} title="Duplicar"><Copy className="w-3.5 h-3.5 md:mr-1.5" /><span className="hidden md:inline">Duplicar</span></Button>
                       <Button size="sm" variant="ghost" onClick={remove} className="h-8 text-xs text-red-400 hover:bg-red-950/40"><Trash2 className="w-3.5 h-3.5" /></Button>
                     </div>

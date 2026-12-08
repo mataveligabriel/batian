@@ -12,7 +12,7 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Switch } from "@/components/ui/switch";
 import { toast } from "sonner";
-import {
+import { Unlink,
   Network, Plus, Pencil, Save, X, Trash2, Copy, Cable, Cloud, Type, Server, Loader2, MousePointer2,
   TerminalSquare, BellRing, Settings2, RefreshCw, Search, Maximize, RotateCcw, Send, Eye, Stethoscope, Wand2, Satellite, MapPin, Spline, Tv,
   FileDown, FileUp,
@@ -458,6 +458,8 @@ export default function Maps() {
                   <Button size="sm" variant="outline" onClick={() => setAutoOpen("current")} className={`${tb} hidden md:inline-flex`} data-testid="map-autodiscover"
                           title="Descobrir os enlaces dos equipamentos deste mapa (e de outros que você escolher) e acrescentar o que faltar"><Wand2 className="w-3.5 h-3.5 mr-1.5" /> Descobrir enlaces</Button>
                   <Button size="sm" variant="outline" onClick={startEdit} className={tb} data-testid="map-edit" title="Editar"><Pencil className="w-3.5 h-3.5 md:mr-1.5" /><span className="hidden md:inline">Editar</span></Button>
+                  {current.copied_from && current.sync !== false && <Button size="sm" variant="outline" className={tb} title="Este é uma cópia enviada por outro usuário e acompanha as mudanças do original. Desvincular faz dele um item só seu."
+                    onClick={async () => { if (!window.confirm("Desvincular do original? Depois disso, mudanças feitas pelo dono não chegam mais aqui.")) return; await api.post(`/maps/${current.id}/unlink`); setCurrent(c => ({ ...c, sync: false })); toast.success("Desvinculado: agora é só seu"); }}><Unlink className="w-3.5 h-3.5 md:mr-1.5" /><span className="hidden md:inline">Sincronizado · desvincular</span></Button>}
                   <Button size="sm" variant="outline" onClick={duplicate} className={`${tb} hidden md:inline-flex`}><Copy className="w-3.5 h-3.5 mr-1.5" /> Duplicar</Button>
                   <Button size="sm" variant="outline" onClick={() => downloadMap(`/maps/${current.id}/export`, current.name)} className={`${tb} hidden md:inline-flex`} data-testid="map-export"
                           title="Baixar este mapa para importar em outro BastiON"><FileDown className="w-3.5 h-3.5 mr-1.5" /> Exportar</Button>
