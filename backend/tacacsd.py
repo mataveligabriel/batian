@@ -58,6 +58,9 @@ class Daemon(T.Handler):
             if not key:
                 continue                      # sem chave não atende (TACACS+ sem cifra não é aceito)
             cl.append({**{k: v for k, v in c.items() if k != "secret"}, "key": key.encode()})
+        if any(c.get("device_tags") or c.get("device_ids") for c in cl):
+            devs = await self.db.devices.find({}, {"_id": 0, "id": 1, "host": 1, "device_type": 1, "tags": 1}).to_list(50000)
+            cl = T.expand_clients(cl, devs)
         self.clients = cl
 
     def client(self, ip: str) -> Optional[dict]:

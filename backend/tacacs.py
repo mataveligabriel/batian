@@ -655,12 +655,45 @@ def clean_client(c: dict) -> dict:
             nets.append(str(ipaddress.ip_network(x, strict=False)))
         except ValueError:
             raise ValueError(f"{name}: rede/IP inválido {x}")
-    if not nets:
-        raise ValueError(f"{name}: informe pelo menos um IP ou rede dos equipamentos")
+    tags = list(dict.fromkeys(str(t).strip()[:40] for t in (c.get("device_tags") or []) if str(t).strip()))[:30]
+    ids = list(dict.fromkeys(str(t).strip()[:40] for t in (c.get("device_ids") or []) if str(t).strip()))[:2000]
+    if not nets and not tags and not ids:
+        raise ValueError(f"{name}: escolha equipamentos do BastiON ou informe pelo menos um IP ou rede")
     vendor = c.get("vendor") if c.get("vendor") in VENDORS else "generic"
     cid = re.sub(r"[^a-z0-9]", "", str(c.get("id") or "").lower())[:16] or os.urandom(6).hex()
     return {"id": cid, "name": name, "networks": nets[:200], "vendor": vendor, "enabled": c.get("enabled", True) is not False,
-            "description": str(c.get("description") or "")[:200]}
+            "description": str(c.get("description") or "")[:200], "device_tags": tags, "device_ids": ids,
+            "auto_vendor": c.get("auto_vendor", True) is not False}
+
+
+def device_vendor(device_type: str, fallback: str) -> str:
+    return DEVICE_TYPE_VENDOR.get((device_type or "").lower(), fallback)
+
+
+def expand_clients(clients: List[dict], devices: List[dict]) -> List[dict]:
+    """Grupo com equipamentos do BastiON (por grupo de hosts/tag ou escolhidos um a um) vira entradas /32 com a chave do grupo.
+    Com auto_vendor, cada equipamento usa o fabricante do cadastro dele (perfil certo mesmo num grupo misturado).
+    Equipamento novo na tag entra sozinho na próxima leitura."""
+    out = []
+    for c in clients:
+        if c.get("networks"):
+            out.append(c)
+        tags, ids = set(c.get("device_tags") or []), set(c.get("device_ids") or [])
+        if not tags and not ids:
+            continue
+        by_vendor: Dict[str, List[str]] = {}
+        for d in devices:
+            if d.get("id") not in ids and not (tags & set(d.get("tags") or [])):
+                continue
+            try:
+                ip = ipaddress.ip_address(str(d.get("host") or "").strip())
+            except ValueError:
+                continue                     # cadastrado por nome: o TACACS vê o IP de origem, então precisa de IP
+            v = device_vendor(d.get("device_type"), c.get("vendor") or "generic") if c.get("auto_vendor", True) else c.get("vendor") or "generic"
+            by_vendor.setdefault(v, []).append(f"{ip}/{ip.max_prefixlen}")
+        for v, nets in by_vendor.items():
+            out.append({**c, "vendor": v, "networks": nets, "from_devices": True})
+    return out
 
 
 def clean_settings(body: dict, cur: Optional[dict] = None) -> dict:

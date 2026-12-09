@@ -11189,6 +11189,25 @@ async def tac_settings_put(body: dict, _: dict = Depends(require_admin)):
     return _tac_public(cfg)
 
 
+@api.get("/tacacs/devices")
+async def tac_devices(_: dict = Depends(require_admin)):
+    """Equipamentos do BastiON (de todos os usuários) para montar os grupos do TACACS, com o fabricante já traduzido."""
+    out, seen = [], set()
+    async for d in db.devices.find({}, {"_id": 0, "id": 1, "name": 1, "host": 1, "device_type": 1, "tags": 1}).sort("name", 1):
+        key = (d.get("host") or "").strip().lower()
+        if key in seen:
+            continue                       # mesmo IP cadastrado por mais de um usuário: aparece uma vez
+        seen.add(key)
+        try:
+            ipaddress.ip_address(key)
+            is_ip = True
+        except ValueError:
+            is_ip = False
+        out.append({**d, "vendor": tacmod.device_vendor(d.get("device_type"), "generic"), "is_ip": is_ip})
+    tags = sorted({t for d in out for t in d.get("tags") or []}, key=str.lower)
+    return {"devices": out, "tags": tags}
+
+
 class TacSecretIn(BaseModel):
     secret: str = ""
 

@@ -343,8 +343,52 @@ function BastionUsers({ cfg, d, load, setOnce }) {
   );
 }
 
+// equipamentos do BastiON dentro de um grupo do TACACS: por grupo de hosts (tag) ou um a um; o fabricante vem do cadastro
+function DevicePick({ c, devs, vendors, onChange }) {
+  const [q, setQ] = useState("");
+  const tags = c.device_tags || [], ids = c.device_ids || [];
+  const inGroup = devs.devices.filter(d => ids.includes(d.id) || (d.tags || []).some(t => tags.includes(t)));
+  const byV = inGroup.filter(d => d.is_ip).reduce((a, d) => { const v = c.auto_vendor === false ? c.vendor : (d.vendor === "generic" ? c.vendor : d.vendor); a[v] = (a[v] || 0) + 1; return a; }, {});
+  const noIp = inGroup.filter(d => !d.is_ip).length;
+  const found = q.trim().length >= 2 ? devs.devices.filter(d => !ids.includes(d.id) && `${d.name} ${d.host}`.toLowerCase().includes(q.toLowerCase())).slice(0, 8) : [];
+  const setAuto = (next) => {          // tudo do mesmo fabricante: já escolhe o fabricante do grupo
+    const sel = devs.devices.filter(d => (next.device_ids || ids).includes(d.id) || (d.tags || []).some(t => (next.device_tags || tags).includes(t)));
+    const vs = [...new Set(sel.map(d => d.vendor).filter(v => v !== "generic"))];
+    onChange({ ...next, ...(vs.length === 1 ? { vendor: vs[0] } : {}) });
+  };
+  return (
+    <div className="space-y-2" data-testid="tac-client-devices">
+      <div><span className={lbl}>Equipamentos do BastiON por grupo de hosts (equipamento novo na tag entra sozinho)</span>
+        <div className="flex flex-wrap gap-1">{devs.tags.map(t => {
+          const on = tags.includes(t), n = devs.devices.filter(d => (d.tags || []).includes(t)).length;
+          return <button key={t} type="button" onClick={() => setAuto({ device_tags: on ? tags.filter(x => x !== t) : [...tags, t] })}
+            className={`text-xs px-2 py-1 rounded border ${on ? "border-brand/60 text-brand-soft bg-brand/10" : "border-line text-slate-400"}`}>{t} <span className="text-slate-500">{n}</span></button>;
+        })}{!devs.tags.length && <span className="text-xs text-slate-500">Nenhuma tag nos equipamentos.</span>}</div></div>
+      <div><span className={lbl}>Ou escolha equipamentos um a um</span>
+        <div className="relative max-w-md">
+          <Input value={q} onChange={e => setQ(e.target.value)} placeholder="nome ou IP do equipamento" className="bg-sunken border-line h-8 text-sm" />
+          {found.length > 0 && <div className="absolute z-20 mt-1 w-full rounded-md border border-line bg-panel shadow-lg">{found.map(d => (
+            <button key={d.id} type="button" onClick={() => { setAuto({ device_ids: [...ids, d.id] }); setQ(""); }} className="w-full text-left px-2 py-1.5 text-sm hover:bg-white/5 flex gap-2">
+              <span className="text-slate-100 truncate">{d.name}</span><span className="font-mono text-xs text-slate-400">{d.host}</span><span className="ml-auto text-[11px] text-slate-500">{vendors[d.vendor] || d.device_type}</span></button>))}</div>}
+        </div>
+        {ids.length > 0 && <div className="flex flex-wrap gap-1 mt-1.5">{ids.map(id => { const d = devs.devices.find(x => x.id === id);
+          return <span key={id} className="text-[11px] px-1.5 py-0.5 rounded border border-line text-slate-300 flex items-center gap-1">{d ? `${d.name} · ${d.host}` : "equipamento removido"}
+            <button type="button" onClick={() => onChange({ device_ids: ids.filter(x => x !== id) })} className="text-slate-500 hover:text-red-300" aria-label="Tirar">✕</button></span>; })}</div>}
+      </div>
+      {(tags.length > 0 || ids.length > 0) && <div className="text-[11px] text-slate-400">
+        {inGroup.length - noIp} equipamento(s): {Object.entries(byV).map(([v, n]) => `${n} ${vendors[v] || v}`).join(", ") || "nenhum"}
+        {noIp > 0 && <span className="text-amber-300"> · {noIp} cadastrado(s) por nome, não por IP: ficam de fora (o TACACS reconhece o equipamento pelo IP)</span>}
+        <label className="flex items-center gap-1.5 mt-1 text-slate-300"><Switch checked={c.auto_vendor !== false} onCheckedChange={v => onChange({ auto_vendor: v })} />usar o fabricante do cadastro de cada equipamento (perfil certo num grupo misturado)</label>
+      </div>}
+    </div>
+  );
+}
+
 function Clients({ cfg, setCfg, saveCfg, busy }) {
   const [shown, setShown] = useState({});
+  const [devs, setDevs] = useState({ devices: [], tags: [] });
+  useEffect(() => { api.get("/tacacs/devices").then(r => setDevs(r.data)).catch(() => {}); }, []);
+  const updMany = (i, patch) => setCfg({ ...cfg, clients: cfg.clients.map((c, j) => (j === i ? { ...c, ...patch } : c)) });
   const upd = (i, k, v) => setCfg({ ...cfg, clients: cfg.clients.map((c, j) => (j === i ? { ...c, [k]: v } : c)) });
   const reveal = async (c) => {
     try { const r = await api.get(`/tacacs/clients/${c.id}/secret`); setShown({ ...shown, [c.id]: r.data.secret }); } catch (e) { toast.error(formatApiError(e)); }
@@ -354,7 +398,7 @@ function Clients({ cfg, setCfg, saveCfg, busy }) {
   };
   return (
     <div className="space-y-3 max-w-5xl" data-testid="tac-clients">
-      <Card className="bg-surface border-line p-3 text-xs text-slate-400">Cada grupo tem a sua chave (shared secret) e o fabricante, que define o perfil enviado (priv-lvl, usuário-modelo do Junos, roles do NX-OS…). Conexão de IP fora destes grupos é fechada na hora. Use o IP de origem que o equipamento usa para falar com o BastiON (loopback ou gerência).</Card>
+      <Card className="bg-surface border-line p-3 text-xs text-slate-400">Cada grupo tem a sua chave (shared secret) e o fabricante, que define o perfil enviado (priv-lvl, usuário-modelo do Junos, roles do NX-OS…). Escolha os equipamentos já cadastrados no BastiON (por grupo de hosts ou um a um, o fabricante vem do cadastro) e/ou informe IPs e redes avulsos. Conexão de IP fora destes grupos é fechada na hora. O equipamento precisa falar com o BastiON pelo IP cadastrado (ou cadastre o IP de origem, loopback ou gerência, como avulso).</Card>
       {cfg.clients.map((c, i) => (
         <Card key={c.id || i} className="bg-surface border-line p-4 space-y-3" data-testid={`tac-client-${i}`}>
           <div className="flex flex-wrap items-center gap-2">
@@ -363,8 +407,9 @@ function Clients({ cfg, setCfg, saveCfg, busy }) {
             <select value={c.vendor} onChange={e => upd(i, "vendor", e.target.value)} className={sel} data-testid={`tac-client-vendor-${i}`}>{Object.entries(cfg.vendors).map(([k, l]) => <option key={k} value={k}>{l}</option>)}</select>
             <Button size="sm" variant="ghost" onClick={() => setCfg({ ...cfg, clients: cfg.clients.filter((_, j) => j !== i) })} className="ml-auto text-slate-500 hover:text-red-300"><Trash2 className="w-4 h-4" /></Button>
           </div>
+          <DevicePick c={c} devs={devs} vendors={cfg.vendors} onChange={(patch) => updMany(i, patch)} />
           <div className="grid gap-3 md:grid-cols-[1fr_1fr]">
-            <div><label className={lbl}>IPs ou redes dos equipamentos (um por linha)</label>
+            <div><label className={lbl}>IPs ou redes avulsos (opcional, um por linha){(c.device_tags?.length > 0 || c.device_ids?.length > 0) && c.auto_vendor !== false ? " · usam o fabricante escolhido acima" : ""}</label>
               <textarea value={(c.networks || []).join("\n")} onChange={e => upd(i, "networks", e.target.value.split("\n"))} rows={3} placeholder={"x.x.x.x/x\nx.x.x.x"} className="w-full rounded-md bg-sunken border border-line p-2 font-mono text-sm text-slate-200" data-testid={`tac-client-nets-${i}`} /></div>
             <div><label className={lbl}>Chave (shared secret)</label>
               {c.id && c.has_secret ? (
@@ -381,7 +426,7 @@ function Clients({ cfg, setCfg, saveCfg, busy }) {
         </Card>
       ))}
       <div className="flex gap-2">
-        <Button variant="outline" onClick={() => setCfg({ ...cfg, clients: [...cfg.clients, { name: "", networks: [], vendor: "huawei", enabled: true }] })} className="border-line bg-transparent" data-testid="tac-client-add"><Plus className="w-4 h-4 mr-1" />Grupo de equipamentos</Button>
+        <Button variant="outline" onClick={() => setCfg({ ...cfg, clients: [...cfg.clients, { name: "", networks: [], vendor: "huawei", enabled: true, device_tags: [], device_ids: [], auto_vendor: true }] })} className="border-line bg-transparent" data-testid="tac-client-add"><Plus className="w-4 h-4 mr-1" />Grupo de equipamentos</Button>
         <Button onClick={() => saveCfg({ clients: cfg.clients.map(c => ({ ...c, networks: lines((c.networks || []).join("\n")) })) })} disabled={busy} className="bg-brand hover:bg-brand-strong text-onbrand" data-testid="tac-clients-save">{busy ? <Loader2 className="w-4 h-4 mr-1 animate-spin" /> : <Save className="w-4 h-4 mr-1" />}Salvar</Button>
       </div>
     </div>
