@@ -1142,6 +1142,7 @@ class TelegramAssistant(AgentCore):
             if "callback_query" in upd:
                 await self._on_callback(upd["callback_query"])
             elif "message" in upd:
+                await remember_contact(self.db, upd["message"])
                 await self._on_message(upd["message"])
         except Exception as e:
             logger.exception(f"falha ao tratar update: {e}")
@@ -1590,3 +1591,15 @@ class WebAssistant(AgentCore):
             all_ok, feedback = False, f"[Sistema] Falha ao executar a proposta #{p['id']}: {e}"
         await self._set_prop_status(user["id"], p["id"], "done" if all_ok else "failed")
         await self._run(user, s, feedback)      # o modelo confere a saída e responde (busy segue até o fim)
+
+
+async def remember_contact(db, msg: dict):
+    """Guarda quem conversou com o bot no privado (@usuário -> chat): o bot só consegue mandar mensagem para quem já
+    deu /start, e o Telegram não informa o chat de um @usuário. Usado no envio de acesso do TACACS."""
+    ch, fr = msg.get("chat") or {}, msg.get("from") or {}
+    if ch.get("type") != "private" or not fr.get("id"):
+        return
+    from datetime import datetime, timezone
+    await db.telegram_contacts.update_one({"chat_id": ch["id"]}, {"$set": {
+        "chat_id": ch["id"], "username_lc": (fr.get("username") or "").lower(), "name": " ".join(x for x in (fr.get("first_name"), fr.get("last_name")) if x),
+        "at": datetime.now(timezone.utc).isoformat()}}, upsert=True)

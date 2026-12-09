@@ -121,6 +121,7 @@ import vpnconf
 import botnet
 import webpush
 import sharing
+import mailer
 import netanalysis
 import mplscli
 import netreport
@@ -11390,6 +11391,8 @@ class TacAccountIn(BaseModel):
     email: str = ""
     group_id: Optional[str] = None
     linked_user_id: Optional[str] = None  # opcional: atrela a um usuário do BastiON (2FA e senha do BastiON valem)
+    telegram: str = ""                    # @usuário (ou ID numérico) do Telegram da pessoa, para receber o acesso
+    send_to: List[str] = []               # ao gerar/definir senha: mandar usuário e senha por "email" e/ou "telegram"
 
 
 @api.post("/tacacs/accounts")
@@ -11427,9 +11430,15 @@ async def _tac_account_save(aid: Optional[str], body: TacAccountIn) -> dict:
     email = body.email.strip().lower()[:120]
     if email and not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", email):
         raise HTTPException(status_code=400, detail="E-mail inválido")
+    tg = body.telegram.strip()[:64]
+    if tg and not re.fullmatch(r"@?[A-Za-z0-9_]{4,32}|-?\d{4,20}", tg):
+        raise HTTPException(status_code=400, detail="Telegram: use o @usuário (ex.: @joaosilva) ou o ID numérico")
+    if tg and not tg.lstrip("-").isdigit() and not tg.startswith("@"):
+        tg = "@" + tg
     doc = {"username": name, "username_lc": name.lower(), "role": body.role, "description": body.description.strip()[:200],
            "enabled": body.enabled, "clients": [c for c in body.clients if isinstance(c, str)][:100], "kind": kind,
-           "full_name": body.full_name.strip()[:80], "email": email, "group_id": gid, "linked_user_id": link if kind == "person" else None}
+           "full_name": body.full_name.strip()[:80], "email": email, "group_id": gid, "linked_user_id": link if kind == "person" else None,
+           "telegram": tg if kind == "person" else ""}
     if new_pw:
         doc["password_hash"] = hash_password(new_pw)
         doc["password_set_at"] = datetime.now(timezone.utc).isoformat()
@@ -11439,7 +11448,134 @@ async def _tac_account_save(aid: Optional[str], body: TacAccountIn) -> dict:
         aid = os.urandom(6).hex()
         await db.tacacs_accounts.insert_one({"id": aid, "created_at": datetime.now(timezone.utc).isoformat(), **doc})
     out = await db.tacacs_accounts.find_one({"id": aid}, {"_id": 0, "password_hash": 0})
-    return {**out, **({"password": new_pw} if new_pw and (body.generate or not body.password) else {})}
+    delivery = []
+    if new_pw and body.send_to:
+        delivery = await _tac_deliver(out, new_pw, [c for c in body.send_to if c in ("email", "telegram")])
+    return {**out, **({"password": new_pw} if new_pw and (body.generate or not body.password) else {}), "delivery": delivery}
+
+
+# --- envio do acesso para a pessoa (e-mail ou Telegram). A senha não é guardada: vai só na hora em que foi criada.
+async def _mail_cfg() -> dict:
+    return mailer.clean({}, await db.config.find_one({"key": "smtp"}, {"_id": 0}) or {})
+
+
+async def _tg_bot() -> Tuple[str, str]:
+    token = await _telegram_token()
+    if not token:
+        return "", ""
+    try:
+        async with httpx.AsyncClient(timeout=15) as c:
+            me = (await c.get(f"https://api.telegram.org/bot{token}/getMe")).json()
+        return token, (me.get("result") or {}).get("username") or ""
+    except Exception:
+        return token, ""
+
+
+async def _tg_chat_for(handle: str, token: str) -> Optional[int]:
+    h = (handle or "").strip()
+    if not h:
+        return None
+    if h.lstrip("-").isdigit():
+        return int(h)
+    lc = h.lstrip("@").lower()
+    c = await db.telegram_contacts.find_one({"username_lc": lc}, {"_id": 0, "chat_id": 1})
+    if c:
+        return c["chat_id"]
+    if assistant.status != "ativo":        # o bot não está lendo mensagens: procura nas mensagens recebidas (sem consumir)
+        try:
+            async with httpx.AsyncClient(timeout=20) as cl:
+                r = (await cl.get(f"https://api.telegram.org/bot{token}/getUpdates", params={"timeout": 0, "allowed_updates": json.dumps(["message"])})).json()
+            for u in r.get("result") or []:
+                if "message" in u:
+                    await ai_assistant.remember_contact(db, u["message"])
+        except Exception:
+            pass
+        c = await db.telegram_contacts.find_one({"username_lc": lc}, {"_id": 0, "chat_id": 1})
+        if c:
+            return c["chat_id"]
+    return None
+
+
+def _tac_access_text(acc: dict, pw: str, org: str) -> str:
+    who = acc.get("full_name") or acc["username"]
+    return (f"Olá, {who}!\n\nSeu acesso aos equipamentos da rede ({org}) foi criado.\n\n"
+            f"Usuário: {acc['username']}\nSenha: {pw}\n\n"
+            "Use esse usuário e senha ao entrar nos equipamentos (SSH/Telnet). Guarde a senha num lugar seguro e apague esta mensagem.\n"
+            "Se não foi você quem pediu este acesso, avise o NOC.")
+
+
+async def _tac_deliver(acc: dict, pw: str, channels: List[str]) -> List[dict]:
+    out = []
+    mc = await _mail_cfg()
+    org = mc.get("from_name") or "BastiON"
+    text = _tac_access_text(acc, pw, org)
+    for ch in channels:
+        if ch == "email":
+            to = acc.get("email") or ""
+            if not to:
+                out.append({"channel": "email", "ok": False, "msg": "sem e-mail no cadastro"})
+                continue
+            try:
+                await asyncio.to_thread(mailer.send, mc, vault.decrypt(mc.get("password_enc", "")), to, f"Seu acesso aos equipamentos ({org})", text)
+                out.append({"channel": "email", "ok": True, "msg": f"enviado para {to}"})
+            except mailer.MailError as e:
+                out.append({"channel": "email", "ok": False, "msg": str(e)})
+        elif ch == "telegram":
+            if not acc.get("telegram"):
+                out.append({"channel": "telegram", "ok": False, "msg": "sem Telegram no cadastro"})
+                continue
+            token, bot = await _tg_bot()
+            if not token:
+                out.append({"channel": "telegram", "ok": False, "msg": "bot do Telegram não configurado (Automação → Telegram)"})
+                continue
+            chat = await _tg_chat_for(acc["telegram"], token)
+            if chat is None:
+                out.append({"channel": "telegram", "ok": False, "need_start": True, "bot": bot,
+                            "msg": f"{acc['telegram']} ainda não falou com o bot: peça para abrir @{bot or 'o bot do BastiON'} no Telegram, mandar /start e então gere a senha de novo com envio"})
+                continue
+            try:
+                async with httpx.AsyncClient(timeout=20) as cl:
+                    r = (await cl.post(f"https://api.telegram.org/bot{token}/sendMessage",
+                                       json={"chat_id": chat, "text": text, "protect_content": True})).json()
+                out.append({"channel": "telegram", "ok": bool(r.get("ok")), "msg": f"enviado para {acc['telegram']}" if r.get("ok") else (r.get("description") or "Telegram recusou")})
+            except Exception as e:
+                out.append({"channel": "telegram", "ok": False, "msg": f"falha: {type(e).__name__}"})
+    await db.tacacs_accounts.update_one({"id": acc["id"]}, {"$set": {"last_delivery": {"at": datetime.now(timezone.utc).isoformat(),
+                                                                                          "results": [{k: r[k] for k in ("channel", "ok", "msg")} for r in out]}}})
+    return out
+
+
+@api.get("/tacacs/mail")
+async def tac_mail_get(_: dict = Depends(require_admin)):
+    c = await _mail_cfg()
+    _, bot = await _tg_bot()
+    return {**{k: v for k, v in c.items() if k != "password_enc"}, "has_password": bool(c.get("password_enc")), "telegram_bot": bot}
+
+
+@api.put("/tacacs/mail")
+async def tac_mail_put(body: dict, _: dict = Depends(require_admin)):
+    cur = await db.config.find_one({"key": "smtp"}, {"_id": 0}) or {}
+    try:
+        c = mailer.clean(body or {}, cur)
+    except mailer.MailError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    if body.get("password"):
+        c["password_enc"] = vault.encrypt(str(body["password"]))
+    elif body.get("clear_password"):
+        c["password_enc"] = ""
+    await db.config.update_one({"key": "smtp"}, {"$set": {"key": "smtp", **c}}, upsert=True)
+    return await tac_mail_get(_)
+
+
+@api.post("/tacacs/mail/test")
+async def tac_mail_test(body: dict, _: dict = Depends(require_admin)):
+    c = await _mail_cfg()
+    try:
+        await asyncio.to_thread(mailer.send, c, vault.decrypt(c.get("password_enc", "")), str(body.get("to") or "").strip(),
+                                "Teste de e-mail do BastiON", "Se você recebeu esta mensagem, o envio de e-mail do BastiON está funcionando.")
+    except mailer.MailError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    return {"ok": True}
 
 
 @api.delete("/tacacs/accounts/{aid}")

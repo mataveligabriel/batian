@@ -114,7 +114,10 @@ function Overview({ cfg, reload }) {
 }
 
 // Usuários TACACS avulsos: não precisam ter login no BastiON. Organizados em grupos (perfil + equipamentos).
-const EMPTY_P = { kind: "person", username: "", full_name: "", email: "", group_id: "", linked_user_id: "", role: "operator", clients: [], enabled: true, password: "", description: "" };
+const EMPTY_P = { kind: "person", username: "", full_name: "", email: "", telegram: "", send_to: [], group_id: "", linked_user_id: "", role: "operator", clients: [], enabled: true, password: "", description: "" };
+const CH = { email: "E-mail", telegram: "Telegram" };
+// resultado do envio do acesso (um aviso por canal)
+const showDelivery = (r) => (r.delivery || []).forEach(x => (x.ok ? toast.success(`${CH[x.channel]}: ${x.msg}`) : toast.error(`${CH[x.channel]}: ${x.msg}`, { duration: 12000 })));
 
 function Groups({ cfg, d, load }) {
   const [g, setG] = useState(null);
@@ -169,9 +172,10 @@ function People({ cfg, d, load, setOnce }) {
   const save = async (x, generate = false) => {
     try {
       const body = { ...EMPTY_P, ...x, generate, group_id: x.group_id || null, linked_user_id: x.linked_user_id || null, password: x.password || "" };
-      delete body.id; delete body.has_password; delete body.last_login; delete body.last_device; delete body.created_at; delete body.username_lc; delete body.password_set_at;
+      delete body.id; delete body.has_password; delete body.last_login; delete body.last_device; delete body.created_at; delete body.username_lc; delete body.password_set_at; delete body.last_delivery;
       const r = (x.id ? await api.put(`/tacacs/accounts/${x.id}`, body) : await api.post("/tacacs/accounts", body)).data;
       if (r.password) setOnce({ pw: r.password, who: r.username });
+      showDelivery(r);
       setP(null); load(); toast.success(x.id ? "Usuário salvo" : `Usuário ${r.username} criado`);
     } catch (e) { toast.error(formatApiError(e)); }
   };
@@ -198,7 +202,8 @@ function People({ cfg, d, load, setOnce }) {
           <div className="grid gap-2 sm:grid-cols-3">
             <div><label className={lbl}>Usuário no equipamento</label><Input value={p.username} onChange={e => setP({ ...p, username: e.target.value })} className="bg-sunken border-line h-9 font-mono" placeholder="ex.: joao.silva" data-testid="tac-person-user" /></div>
             <div><label className={lbl}>Nome da pessoa</label><Input value={p.full_name} onChange={e => setP({ ...p, full_name: e.target.value })} className="bg-sunken border-line h-9" data-testid="tac-person-name" /></div>
-            <div><label className={lbl}>E-mail (opcional)</label><Input value={p.email} onChange={e => setP({ ...p, email: e.target.value })} className="bg-sunken border-line h-9" /></div>
+            <div><label className={lbl}>E-mail (opcional)</label><Input value={p.email} onChange={e => setP({ ...p, email: e.target.value })} className="bg-sunken border-line h-9" placeholder="para receber o acesso" data-testid="tac-person-email" /></div>
+            <div><label className={lbl}>Telegram (opcional)</label><Input value={p.telegram || ""} onChange={e => setP({ ...p, telegram: e.target.value })} className="bg-sunken border-line h-9" placeholder="@usuario" data-testid="tac-person-tg" /></div>
             <div><label className={lbl}>Grupo</label><select value={p.group_id || ""} onChange={e => setP({ ...p, group_id: e.target.value })} className={`${sel} w-full`} data-testid="tac-person-group">
               {d.groups.map(g => <option key={g.id} value={g.id}>{g.name} · {ROLE[g.role]}</option>)}<option value="">Sem grupo (perfil próprio)</option></select></div>
             {!p.group_id && <div><label className={lbl}>Perfil</label><select value={p.role} onChange={e => setP({ ...p, role: e.target.value })} className={`${sel} w-full`}>{Object.entries(ROLE).map(([k, l]) => <option key={k} value={k}>{l}</option>)}</select></div>}
@@ -209,6 +214,13 @@ function People({ cfg, d, load, setOnce }) {
           </div>
           {!p.group_id && <div><span className="text-[11px] text-slate-500 mr-2">Grupos de equipamentos (vazio = todos):</span><Chips options={cfg.clients} value={p.clients || []} onChange={v => setP({ ...p, clients: v })} /></div>}
           {p.linked_user_id && <div className="text-[11px] text-slate-500">Atrelado: aparece com o nome do usuário do BastiON nos eventos{cfg.otp === "if_enabled" ? ", e se ele tiver 2FA, digita a senha seguida dos 6 números do app" : ""}{src !== "tacacs" ? "; também aceita a senha do BastiON dele" : ""}.</div>}
+          {(!p.id || p.password) && <div className="flex flex-wrap items-center gap-3 text-sm text-slate-300" data-testid="tac-person-send">
+            <span className="text-xs text-slate-400">Mandar usuário e senha para a pessoa por:</span>
+            {[["email", "E-mail", p.email], ["telegram", "Telegram", p.telegram]].map(([k, l, v]) => (
+              <label key={k} className={`flex items-center gap-1.5 ${v ? "" : "opacity-50"}`} title={v ? "" : `Preencha o ${l} acima`}>
+                <input type="checkbox" disabled={!v} checked={(p.send_to || []).includes(k) && !!v} onChange={e => setP({ ...p, send_to: e.target.checked ? [...(p.send_to || []), k] : (p.send_to || []).filter(x => x !== k) })} />{l}{v ? ` (${v})` : ""}</label>))}
+            {(p.send_to || []).includes("telegram") && p.telegram && <span className="text-[11px] text-slate-500">a pessoa precisa ter mandado /start para o bot uma vez</span>}
+          </div>}
           <div className="flex gap-2"><Button onClick={() => save(p)} disabled={!p.username} className="bg-brand hover:bg-brand-strong text-onbrand" data-testid="tac-person-save"><Save className="w-4 h-4 mr-1" />{p.id ? "Salvar" : "Criar usuário"}</Button><Button variant="ghost" onClick={() => setP(null)} className="text-slate-500">Cancelar</Button></div>
         </div>
       )}
@@ -223,10 +235,16 @@ function People({ cfg, d, load, setOnce }) {
                 <span className={`w-2 h-2 rounded-full ${x.enabled !== false ? "bg-emerald-400" : "bg-slate-600"}`} title={x.enabled !== false ? "pode entrar" : "bloqueado"} />
                 <span className="font-mono text-slate-100 w-40 truncate">{x.username}</span>
                 <span className="text-slate-300 w-44 truncate">{x.full_name || "—"}</span>
-                <span className="text-xs text-slate-500 flex-1 truncate">{lu ? <span className="text-brand-soft">atrelado a {lu.name}</span> : (x.email || "só TACACS")}{!x.has_password && <span className="text-amber-300"> · sem senha</span>}</span>
+                <span className="text-xs text-slate-500 flex-1 truncate">{lu ? <span className="text-brand-soft">atrelado a {lu.name}</span> : ([x.email, x.telegram].filter(Boolean).join(" · ") || "só TACACS")}
+                  {x.last_delivery?.results?.length > 0 && <span className={x.last_delivery.results.every(r => r.ok) ? "text-emerald-400" : "text-amber-300"} title={x.last_delivery.results.map(r => `${CH[r.channel]}: ${r.msg}`).join("\n")}> · acesso {x.last_delivery.results.every(r => r.ok) ? "enviado" : "não enviado"}</span>}{!x.has_password && <span className="text-amber-300"> · sem senha</span>}</span>
                 <span className="text-xs text-slate-500 whitespace-nowrap">{fmt(x.last_login)}</span>
                 <Button size="sm" variant="ghost" onClick={() => setP({ ...EMPTY_P, ...x, group_id: x.group_id || "", linked_user_id: x.linked_user_id || "", password: "" })} className="h-7 text-slate-400">Editar</Button>
-                <Button size="sm" variant="ghost" title="Gerar senha nova e mostrar uma vez" onClick={() => save({ ...x, password: "" }, true)} className="h-7 text-slate-400"><KeyRound className="w-3.5 h-3.5" /></Button>
+                <Button size="sm" variant="ghost" title="Gerar senha nova (e mandar para a pessoa, se tiver e-mail/Telegram)" onClick={() => {
+                  const ch = [x.email && "email", x.telegram && "telegram"].filter(Boolean);
+                  const where = ch.map(c => `${CH[c]} (${c === "email" ? x.email : x.telegram})`).join(" e ");
+                  if (!window.confirm(`Gerar senha nova para ${x.username}? A senha atual para de funcionar.${where ? `\n\nA nova senha vai por ${where}.` : ""}`)) return;
+                  save({ ...x, password: "", send_to: ch }, true);
+                }} className="h-7 text-slate-400"><KeyRound className="w-3.5 h-3.5" /></Button>
                 <Button size="sm" variant="ghost" onClick={() => del(x)} className="h-7 text-slate-500 hover:text-red-300"><Trash2 className="w-3.5 h-3.5" /></Button>
               </div>);
           })}</div>
@@ -552,7 +570,50 @@ function Settings({ cfg, setCfg, saveCfg, busy }) {
             </tr>))}</tbody></table>
       </Card>
       <Button onClick={() => saveCfg({})} disabled={busy} className="bg-brand hover:bg-brand-strong text-onbrand" data-testid="tac-settings-save">{busy ? <Loader2 className="w-4 h-4 mr-1 animate-spin" /> : <Save className="w-4 h-4 mr-1" />}Salvar</Button>
+      <MailSettings />
     </div>
+  );
+}
+
+// e-mail (SMTP) usado para mandar o usuário e a senha TACACS para a pessoa
+function MailSettings() {
+  const [m, setM] = useState(null);
+  const [pw, setPw] = useState("");
+  const [to, setTo] = useState("");
+  const [busy, setBusy] = useState("");
+  useEffect(() => { api.get("/tacacs/mail").then(r => setM(r.data)).catch(() => {}); }, []);
+  if (!m) return null;
+  const save = async () => {
+    setBusy("save");
+    try { setM((await api.put("/tacacs/mail", { ...m, password: pw || undefined })).data); setPw(""); toast.success("E-mail salvo"); }
+    catch (e) { toast.error(formatApiError(e)); } finally { setBusy(""); }
+  };
+  const test = async () => {
+    setBusy("test");
+    try { await api.post("/tacacs/mail/test", { to }); toast.success(`E-mail de teste enviado para ${to}`); }
+    catch (e) { toast.error(formatApiError(e)); } finally { setBusy(""); }
+  };
+  return (
+    <Card className="bg-surface border-line p-4 space-y-3" data-testid="tac-mail">
+      <div><div className="text-sm font-semibold text-slate-200">Envio do acesso para a pessoa</div>
+        <div className="text-xs text-slate-500">Ao criar o usuário TACACS ou gerar senha nova, o BastiON pode mandar o usuário e a senha por e-mail ou pelo Telegram. A senha não fica guardada: vai só naquela hora.</div></div>
+      <div className="text-xs text-slate-400">Telegram: {m.telegram_bot ? <>usa o bot <b className="text-slate-200">@{m.telegram_bot}</b>. A pessoa precisa abrir o bot e mandar <b>/start</b> uma vez antes (o Telegram não deixa o bot puxar conversa).</> : "configure o bot em Automação → Telegram."}</div>
+      <div className="grid gap-2 sm:grid-cols-4">
+        <div className="sm:col-span-2"><label className={lbl}>Servidor SMTP</label><Input value={m.host} onChange={e => setM({ ...m, host: e.target.value })} placeholder="smtp.seudominio.com.br" className="bg-sunken border-line h-9" /></div>
+        <div><label className={lbl}>Porta</label><Input type="number" value={m.port} onChange={e => setM({ ...m, port: Number(e.target.value) })} className="bg-sunken border-line h-9" /></div>
+        <div><label className={lbl}>Segurança</label><select value={m.security} onChange={e => setM({ ...m, security: e.target.value, port: e.target.value === "ssl" ? 465 : e.target.value === "starttls" ? 587 : m.port })} className={`${sel} w-full`}>
+          <option value="starttls">STARTTLS (587)</option><option value="ssl">SSL/TLS (465)</option><option value="none">Sem criptografia</option></select></div>
+        <div className="sm:col-span-2"><label className={lbl}>Usuário do SMTP</label><Input value={m.username} onChange={e => setM({ ...m, username: e.target.value })} className="bg-sunken border-line h-9" autoComplete="off" /></div>
+        <div className="sm:col-span-2"><label className={lbl}>Senha do SMTP</label><Input type="password" value={pw} onChange={e => setPw(e.target.value)} placeholder={m.has_password ? "•••• (guardada cifrada)" : ""} className="bg-sunken border-line h-9" autoComplete="new-password" /></div>
+        <div className="sm:col-span-2"><label className={lbl}>Remetente (e-mail)</label><Input value={m.from_addr} onChange={e => setM({ ...m, from_addr: e.target.value })} placeholder="noc@seudominio.com.br" className="bg-sunken border-line h-9" /></div>
+        <div className="sm:col-span-2"><label className={lbl}>Nome do remetente</label><Input value={m.from_name} onChange={e => setM({ ...m, from_name: e.target.value })} className="bg-sunken border-line h-9" /></div>
+      </div>
+      <div className="flex flex-wrap items-center gap-2">
+        <Button onClick={save} disabled={!!busy} className="bg-brand hover:bg-brand-strong text-onbrand">{busy === "save" ? <Loader2 className="w-4 h-4 mr-1 animate-spin" /> : <Save className="w-4 h-4 mr-1" />}Salvar e-mail</Button>
+        <Input value={to} onChange={e => setTo(e.target.value)} placeholder="mandar teste para…" className="bg-sunken border-line h-9 w-64" />
+        <Button variant="outline" onClick={test} disabled={!!busy || !to} className="border-line bg-transparent">{busy === "test" ? <Loader2 className="w-4 h-4 mr-1 animate-spin" /> : <Play className="w-4 h-4 mr-1" />}Testar</Button>
+      </div>
+    </Card>
   );
 }
 
