@@ -113,14 +113,153 @@ function Overview({ cfg, reload }) {
   );
 }
 
+// Usuários TACACS avulsos: não precisam ter login no BastiON. Organizados em grupos (perfil + equipamentos).
+const EMPTY_P = { kind: "person", username: "", full_name: "", email: "", group_id: "", linked_user_id: "", role: "operator", clients: [], enabled: true, password: "", description: "" };
+
+function Groups({ cfg, d, load }) {
+  const [g, setG] = useState(null);
+  const save = async () => {
+    try {
+      const body = { name: g.name, role: g.role, description: g.description || "", enabled: g.enabled !== false, clients: g.clients || [] };
+      if (g.id) await api.put(`/tacacs/groups/${g.id}`, body); else await api.post("/tacacs/groups", body);
+      setG(null); load(); toast.success("Grupo salvo");
+    } catch (e) { toast.error(formatApiError(e)); }
+  };
+  const del = async (x) => {
+    if (!window.confirm(`Excluir o grupo ${x.name}? Quem está nele continua com o mesmo perfil e equipamentos, sem grupo.`)) return;
+    try { await api.delete(`/tacacs/groups/${x.id}`); load(); } catch (e) { toast.error(formatApiError(e)); }
+  };
+  const count = (id) => d.people.filter(p => p.group_id === id).length;
+  const cname = (ids) => (ids || []).length ? ids.map(i => cfg.clients.find(c => c.id === i)?.name || i).join(", ") : "todos os equipamentos";
+  return (
+    <Card className="bg-surface border-line p-4 space-y-3" data-testid="tac-groups">
+      <div className="flex items-center justify-between gap-3">
+        <div><div className="text-sm font-semibold text-slate-200">Grupos</div>
+          <div className="text-xs text-slate-500">O grupo define o perfil (o que pode fazer) e em quais grupos de equipamentos a pessoa entra. Ex.: NOC, Campo, Terceiros.</div></div>
+        <Button size="sm" variant="outline" onClick={() => setG({ name: "", role: "operator", description: "", enabled: true, clients: [] })} className="border-line bg-transparent" data-testid="tac-group-add"><Plus className="w-4 h-4 mr-1" />Grupo</Button>
+      </div>
+      {g && (
+        <div className="grid gap-2 sm:grid-cols-[12rem_10rem_1fr_auto] items-end rounded border border-line p-3">
+          <div><label className={lbl}>Nome do grupo</label><Input value={g.name} onChange={e => setG({ ...g, name: e.target.value })} className="bg-sunken border-line h-9" placeholder="ex.: Campo" data-testid="tac-group-name" /></div>
+          <div><label className={lbl}>Perfil</label><select value={g.role} onChange={e => setG({ ...g, role: e.target.value })} className={`${sel} w-full`}>{Object.entries(ROLE).map(([k, l]) => <option key={k} value={k}>{l}</option>)}</select></div>
+          <div><label className={lbl}>Descrição</label><Input value={g.description || ""} onChange={e => setG({ ...g, description: e.target.value })} className="bg-sunken border-line h-9" /></div>
+          <div className="flex items-center gap-2"><label className="flex items-center gap-1.5 text-xs text-slate-400"><Switch checked={g.enabled !== false} onCheckedChange={v => setG({ ...g, enabled: v })} />ativo</label>
+            <Button onClick={save} className="h-9 bg-brand hover:bg-brand-strong text-onbrand" data-testid="tac-group-save"><Save className="w-4 h-4" /></Button><Button variant="ghost" onClick={() => setG(null)} className="h-9 text-slate-500">✕</Button></div>
+          <div className="sm:col-span-4"><span className="text-[11px] text-slate-500 mr-2">Grupos de equipamentos (vazio = todos):</span><Chips options={cfg.clients} value={g.clients || []} onChange={v => setG({ ...g, clients: v })} /></div>
+        </div>
+      )}
+      {d.groups.length === 0 && !g && <div className="text-sm text-slate-500">Nenhum grupo ainda. Crie um (ex.: "Campo" com perfil Operador) e coloque as pessoas nele.</div>}
+      <div className="divide-y divide-line">{d.groups.map(x => (
+        <div key={x.id} className="flex flex-wrap items-center gap-3 py-2 text-sm" data-testid={`tac-group-${x.name}`}>
+          <span className={`w-2 h-2 rounded-full ${x.enabled !== false ? "bg-emerald-400" : "bg-slate-600"}`} title={x.enabled !== false ? "ativo" : "desligado: ninguém do grupo entra"} />
+          <span className="text-slate-100 font-medium w-40 truncate">{x.name}</span>
+          <span className="text-xs text-slate-400 w-28">{ROLE[x.role]}</span>
+          <span className="text-xs text-slate-500 flex-1 truncate">{cname(x.clients)}{x.description ? ` · ${x.description}` : ""}</span>
+          <span className="text-xs text-slate-400">{count(x.id)} pessoa(s)</span>
+          <Button size="sm" variant="ghost" onClick={() => setG(x)} className="h-7 text-slate-400">Editar</Button>
+          <Button size="sm" variant="ghost" onClick={() => del(x)} className="h-7 text-slate-500 hover:text-red-300"><Trash2 className="w-3.5 h-3.5" /></Button>
+        </div>))}</div>
+    </Card>
+  );
+}
+
+function People({ cfg, d, load, setOnce }) {
+  const [p, setP] = useState(null);
+  const [q, setQ] = useState("");
+  const save = async (x, generate = false) => {
+    try {
+      const body = { ...EMPTY_P, ...x, generate, group_id: x.group_id || null, linked_user_id: x.linked_user_id || null, password: x.password || "" };
+      delete body.id; delete body.has_password; delete body.last_login; delete body.last_device; delete body.created_at; delete body.username_lc; delete body.password_set_at;
+      const r = (x.id ? await api.put(`/tacacs/accounts/${x.id}`, body) : await api.post("/tacacs/accounts", body)).data;
+      if (r.password) setOnce({ pw: r.password, who: r.username });
+      setP(null); load(); toast.success(x.id ? "Usuário salvo" : `Usuário ${r.username} criado`);
+    } catch (e) { toast.error(formatApiError(e)); }
+  };
+  const del = async (x) => {
+    if (!window.confirm(`Excluir o usuário TACACS ${x.username}? Ele deixa de entrar nos equipamentos na hora.`)) return;
+    try { await api.delete(`/tacacs/accounts/${x.id}`); load(); } catch (e) { toast.error(formatApiError(e)); }
+  };
+  const gname = (id) => d.groups.find(g => g.id === id)?.name;
+  const uname = (id) => d.bastion_users.find(u => u.id === id);
+  const shown = d.people.filter(x => !q || `${x.username} ${x.full_name} ${x.email} ${gname(x.group_id) || ""}`.toLowerCase().includes(q.toLowerCase()));
+  const sections = [...d.groups.map(g => [g.id, g.name]), ["", "Sem grupo"]]
+    .map(([id, name]) => [id, name, shown.filter(x => (x.group_id || "") === id)]).filter(([, , list]) => list.length);
+  const src = cfg.password_source;
+  return (
+    <Card className="bg-surface border-line p-4 space-y-3" data-testid="tac-people">
+      <div className="flex flex-wrap items-center gap-3">
+        <div className="flex-1 min-w-[16rem]"><div className="text-sm font-semibold text-slate-200">Usuários TACACS</div>
+          <div className="text-xs text-slate-500">Quem entra nos equipamentos. Não precisa ter acesso ao BastiON; se tiver, dá para atrelar (opcional).</div></div>
+        <Input value={q} onChange={e => setQ(e.target.value)} placeholder="Procurar" className="bg-sunken border-line h-8 w-48" />
+        <Button size="sm" onClick={() => setP({ ...EMPTY_P, group_id: d.groups[0]?.id || "" })} className="bg-brand hover:bg-brand-strong text-onbrand" data-testid="tac-person-add"><Plus className="w-4 h-4 mr-1" />Usuário</Button>
+      </div>
+      {p && (
+        <div className="rounded border border-line p-3 space-y-2" data-testid="tac-person-form">
+          <div className="grid gap-2 sm:grid-cols-3">
+            <div><label className={lbl}>Usuário no equipamento</label><Input value={p.username} onChange={e => setP({ ...p, username: e.target.value })} className="bg-sunken border-line h-9 font-mono" placeholder="ex.: joao.silva" data-testid="tac-person-user" /></div>
+            <div><label className={lbl}>Nome da pessoa</label><Input value={p.full_name} onChange={e => setP({ ...p, full_name: e.target.value })} className="bg-sunken border-line h-9" data-testid="tac-person-name" /></div>
+            <div><label className={lbl}>E-mail (opcional)</label><Input value={p.email} onChange={e => setP({ ...p, email: e.target.value })} className="bg-sunken border-line h-9" /></div>
+            <div><label className={lbl}>Grupo</label><select value={p.group_id || ""} onChange={e => setP({ ...p, group_id: e.target.value })} className={`${sel} w-full`} data-testid="tac-person-group">
+              {d.groups.map(g => <option key={g.id} value={g.id}>{g.name} · {ROLE[g.role]}</option>)}<option value="">Sem grupo (perfil próprio)</option></select></div>
+            {!p.group_id && <div><label className={lbl}>Perfil</label><select value={p.role} onChange={e => setP({ ...p, role: e.target.value })} className={`${sel} w-full`}>{Object.entries(ROLE).map(([k, l]) => <option key={k} value={k}>{l}</option>)}</select></div>}
+            <div><label className={lbl}>Atrelar a usuário do BastiON (opcional)</label><select value={p.linked_user_id || ""} onChange={e => setP({ ...p, linked_user_id: e.target.value })} className={`${sel} w-full`} data-testid="tac-person-link">
+              <option value="">Não atrelar (só TACACS)</option>{d.bastion_users.map(u => <option key={u.id} value={u.id}>{u.name} · {u.email}</option>)}</select></div>
+            <div><label className={lbl}>{p.id ? "Senha nova (vazio = manter)" : "Senha (vazio = gerar uma forte)"}</label><Input type="password" value={p.password || ""} onChange={e => setP({ ...p, password: e.target.value })} className="bg-sunken border-line h-9" autoComplete="new-password" data-testid="tac-person-pw" /></div>
+            <div className="flex items-end"><label className="flex items-center gap-2 text-sm text-slate-300"><Switch checked={p.enabled !== false} onCheckedChange={v => setP({ ...p, enabled: v })} />Pode entrar</label></div>
+          </div>
+          {!p.group_id && <div><span className="text-[11px] text-slate-500 mr-2">Grupos de equipamentos (vazio = todos):</span><Chips options={cfg.clients} value={p.clients || []} onChange={v => setP({ ...p, clients: v })} /></div>}
+          {p.linked_user_id && <div className="text-[11px] text-slate-500">Atrelado: aparece com o nome do usuário do BastiON nos eventos{cfg.otp === "if_enabled" ? ", e se ele tiver 2FA, digita a senha seguida dos 6 números do app" : ""}{src !== "tacacs" ? "; também aceita a senha do BastiON dele" : ""}.</div>}
+          <div className="flex gap-2"><Button onClick={() => save(p)} disabled={!p.username} className="bg-brand hover:bg-brand-strong text-onbrand" data-testid="tac-person-save"><Save className="w-4 h-4 mr-1" />{p.id ? "Salvar" : "Criar usuário"}</Button><Button variant="ghost" onClick={() => setP(null)} className="text-slate-500">Cancelar</Button></div>
+        </div>
+      )}
+      {d.people.length === 0 && !p && <div className="text-sm text-slate-500">Nenhum usuário TACACS ainda. Clique em <b>Usuário</b> para criar alguém que entra nos equipamentos sem precisar de acesso ao BastiON.</div>}
+      {sections.map(([gid, name, list]) => (
+        <div key={gid || "none"}>
+          <div className="text-xs font-semibold text-slate-400 mt-2 mb-1">{name} <span className="font-normal text-slate-500">· {list.length}</span></div>
+          <div className="divide-y divide-line rounded border border-line">{list.map(x => {
+            const lu = uname(x.linked_user_id);
+            return (
+              <div key={x.id} className="flex flex-wrap items-center gap-3 px-3 py-2 text-sm" data-testid={`tac-person-${x.username}`}>
+                <span className={`w-2 h-2 rounded-full ${x.enabled !== false ? "bg-emerald-400" : "bg-slate-600"}`} title={x.enabled !== false ? "pode entrar" : "bloqueado"} />
+                <span className="font-mono text-slate-100 w-40 truncate">{x.username}</span>
+                <span className="text-slate-300 w-44 truncate">{x.full_name || "—"}</span>
+                <span className="text-xs text-slate-500 flex-1 truncate">{lu ? <span className="text-brand-soft">atrelado a {lu.name}</span> : (x.email || "só TACACS")}{!x.has_password && <span className="text-amber-300"> · sem senha</span>}</span>
+                <span className="text-xs text-slate-500 whitespace-nowrap">{fmt(x.last_login)}</span>
+                <Button size="sm" variant="ghost" onClick={() => setP({ ...EMPTY_P, ...x, group_id: x.group_id || "", linked_user_id: x.linked_user_id || "", password: "" })} className="h-7 text-slate-400">Editar</Button>
+                <Button size="sm" variant="ghost" title="Gerar senha nova e mostrar uma vez" onClick={() => save({ ...x, password: "" }, true)} className="h-7 text-slate-400"><KeyRound className="w-3.5 h-3.5" /></Button>
+                <Button size="sm" variant="ghost" onClick={() => del(x)} className="h-7 text-slate-500 hover:text-red-300"><Trash2 className="w-3.5 h-3.5" /></Button>
+              </div>);
+          })}</div>
+        </div>
+      ))}
+    </Card>
+  );
+}
+
 function Users({ cfg }) {
   const [d, setD] = useState(null);
-  const [edit, setEdit] = useState({});
   const [once, setOnce] = useState(null);
-  const [acc, setAcc] = useState(null);
-  const load = useCallback(() => api.get("/tacacs/users").then(r => { setD(r.data); setEdit({}); }).catch(e => toast.error(formatApiError(e))), []);
+  const load = useCallback(() => api.get("/tacacs/users").then(r => setD(r.data)).catch(e => toast.error(formatApiError(e))), []);
   useEffect(() => { load(); }, [load]);
   if (!d) return null;
+  const src = cfg.password_source;
+  return (
+    <div className="space-y-4 max-w-6xl" data-testid="tac-users">
+      <ShowOnce pw={once?.pw} who={once?.who} onClose={() => setOnce(null)} />
+      <Card className="bg-surface border-line p-3 text-xs text-slate-400">
+        Cada usuário TACACS tem a própria senha{src !== "tacacs" ? " (quem está atrelado a um usuário do BastiON também pode usar a senha do BastiON)" : ""}. O perfil e os equipamentos vêm do grupo. Grupos de equipamentos vazios = todos.
+      </Card>
+      <Groups cfg={cfg} d={d} load={load} />
+      <People cfg={cfg} d={d} load={load} setOnce={setOnce} />
+      <BastionUsers cfg={cfg} d={d} load={load} setOnce={setOnce} />
+    </div>
+  );
+}
+
+function BastionUsers({ cfg, d, load, setOnce }) {
+  const [edit, setEdit] = useState({});
+  const [acc, setAcc] = useState(null);
+  useEffect(() => { setEdit({}); }, [d]);
   const row = (u) => edit[u.id] || { enabled: u.tacacs.enabled, username: u.tacacs.username, password: "", clients: u.tacacs.clients };
   const set = (u, k, v) => setEdit({ ...edit, [u.id]: { ...row(u), [k]: v } });
   const save = async (u, generate = false) => {
@@ -143,14 +282,11 @@ function Users({ cfg }) {
   const delAcc = async (a) => { try { await api.delete(`/tacacs/accounts/${a.id}`); load(); } catch (e) { toast.error(formatApiError(e)); } };
   const src = cfg.password_source;
   return (
-    <div className="space-y-4 max-w-6xl" data-testid="tac-users">
-      <ShowOnce pw={once?.pw} who={once?.who} onClose={() => setOnce(null)} />
-      <Card className="bg-surface border-line p-3 text-xs text-slate-400">
-        Senha usada no equipamento: <b className="text-slate-200">{src === "bastion" ? "a mesma do BastiON" : src === "both" ? "a do TACACS ou a do BastiON" : "uma senha TACACS própria"}</b>
-        {cfg.otp === "if_enabled" && " · quem tem 2FA digita a senha seguida dos 6 números do app"} (muda em Ajustes). A pessoa também pode definir a própria senha TACACS em "Meu acesso".
-        Grupos de equipamentos vazios = todos.
-      </Card>
-      <Card className="bg-surface border-line">
+    <div className="space-y-4">
+      <details className="rounded-xl border border-line bg-surface" data-testid="tac-bastion-users">
+        <summary className="cursor-pointer px-4 py-3 text-sm text-slate-300">Login com a conta do BastiON (modo antigo) · {d.users.filter(u => u.tacacs.enabled).length} ligado(s)
+          <span className="block text-xs text-slate-500">Só se quiser que alguém entre nos equipamentos usando a própria conta do BastiON. Para pessoas sem acesso ao BastiON, use "Usuários TACACS" acima.</span></summary>
+      <Card className="bg-surface border-0 border-t border-line rounded-none">
         <div className="overflow-x-auto"><table className="w-full text-sm">
           <thead className="text-xs text-slate-500"><tr><th className="text-left px-4 py-2">TACACS</th><th className="text-left px-2">Pessoa</th><th className="text-left px-2">Usuário no equipamento</th><th className="text-left px-2">Senha</th><th className="text-left px-2">Grupos</th><th className="text-left px-2">Último login</th><th /></tr></thead>
           <tbody className="divide-y divide-line">{d.users.map(u => {
@@ -174,6 +310,7 @@ function Users({ cfg }) {
           })}</tbody>
         </table></div>
       </Card>
+      </details>
       <Card className="bg-surface border-line p-4 space-y-3" data-testid="tac-accounts">
         <div className="flex items-center justify-between">
           <div><div className="text-sm font-semibold text-slate-200">Contas de serviço</div>

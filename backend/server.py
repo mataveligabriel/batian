@@ -11000,8 +11000,18 @@ async def _tac_lookup(name: str) -> Optional[dict]:
                 "tac": u.get("tacacs") or {}, "doc": u}
     a = await db.tacacs_accounts.find_one({"username_lc": lc, "enabled": {"$ne": False}}, {"_id": 0})
     if a:
+        g = await db.tacacs_groups.find_one({"id": a["group_id"]}, {"_id": 0}) if a.get("group_id") else None
+        if g and g.get("enabled") is False:
+            return None                                   # grupo desligado: ninguém dele entra
+        tac = {**a, "clients": (g.get("clients") or []) if g else (a.get("clients") or [])}
+        role = (g or {}).get("role") or a.get("role", "operator")
+        linked = await db.users.find_one({"id": a["linked_user_id"]}, {"_id": 0}) if a.get("linked_user_id") else None
+        if a.get("kind") == "person":
+            who = a.get("full_name") or a["username"]
+            return {"kind": "person", "id": f"acc:{a['id']}", "email": (linked or {}).get("email") or a.get("email") or f"{who} (TACACS)",
+                    "name": who, "role": role, "tac": tac, "doc": a, "linked": linked, "group": (g or {}).get("name", "")}
         return {"kind": "service", "id": f"svc:{a['id']}", "email": f"{a['username']} (conta de serviço)", "name": a["username"],
-                "role": a.get("role", "operator"), "tac": a, "doc": a}
+                "role": role, "tac": tac, "doc": a, "linked": None, "group": (g or {}).get("name", "")}
     return None
 
 
@@ -11047,13 +11057,20 @@ async def _tac_authen(client: dict, ctx: dict, name: str, password: str) -> dict
         reason = "perfil visualização não entra em modo privilegiado"
     else:
         pw, code = password or "", ""
-        need_otp = cfg["otp"] == "if_enabled" and a["kind"] == "user" and a["doc"].get("totp_enabled")
+        otp_doc = a["doc"] if a["kind"] == "user" else (a.get("linked") or {})
+        need_otp = cfg["otp"] == "if_enabled" and bool(otp_doc.get("totp_enabled"))
         if need_otp:
             pw, code = tacmod.split_otp(pw)
         src = cfg["password_source"]
         good = False
         if a["kind"] == "service":
             good = bool(a["tac"].get("password_hash")) and verify_password(pw, a["tac"]["password_hash"])
+        elif a["kind"] == "person":
+            if a["tac"].get("password_hash"):
+                good = verify_password(pw, a["tac"]["password_hash"])
+            lk = a.get("linked") or {}
+            if not good and src in ("bastion", "both") and lk.get("password_hash"):
+                good = verify_password(pw, lk["password_hash"])
         else:
             if src in ("tacacs", "both") and a["tac"].get("password_hash"):
                 good = verify_password(pw, a["tac"]["password_hash"])
@@ -11065,18 +11082,18 @@ async def _tac_authen(client: dict, ctx: dict, name: str, password: str) -> dict
             if not code:
                 reason = "faltou o código do 2FA no fim da senha"
             else:
-                step = security.verify_totp(vault.decrypt(a["doc"].get("totp_secret", "")), code, int(a["doc"].get("totp_last_step", -1)))
+                step = security.verify_totp(vault.decrypt(otp_doc.get("totp_secret", "")), code, int(otp_doc.get("totp_last_step", -1)))
                 if step is None:
                     reason = "código 2FA inválido"
                 else:
-                    await db.users.update_one({"id": a["id"]}, {"$set": {"totp_last_step": step}})
+                    await db.users.update_one({"id": otp_doc["id"]}, {"$set": {"totp_last_step": step}})
     if reason:
         await security.record_fail(db, lkey, ip)
         await security.log_event(db, (a or {}).get("email") or name, ip, ua, False, f"tacacs: {reason}", (a or {}).get("id"))
         await _tac_event("authen", "fail", client, ctx, a, reason=reason, method=ctx.get("authen_type"))
         return deny
     await security.clear_fails(db, lkey)
-    await security.log_event(db, a["email"], ip, ua, True, "tacacs", a["id"] if a["kind"] == "user" else None)
+    await security.log_event(db, a["email"], ip, ua, True, "tacacs", a["id"] if a["kind"] == "user" else (a.get("linked") or {}).get("id"))
     now = datetime.now(timezone.utc).isoformat()
     if a["kind"] == "user":
         await db.users.update_one({"id": a["id"]}, {"$set": {"tacacs.last_login": now, "tacacs.last_device": ctx.get("nas_ip", "")}})
@@ -11239,8 +11256,64 @@ async def _tac_name_taken(lc: str, user_id: str = "", acc_id: str = "") -> bool:
 @api.get("/tacacs/users")
 async def tac_users(_: dict = Depends(require_admin)):
     users = await db.users.find({}, {"_id": 0, "id": 1, "name": 1, "email": 1, "role": 1, "tacacs": 1, "totp_enabled": 1, "login_mode": 1}).sort("email", 1).to_list(5000)
-    accs = await db.tacacs_accounts.find({}, {"_id": 0, "password_hash": 0}).sort("username", 1).to_list(1000)
-    return {"users": [_tac_user_row(u) for u in users], "accounts": accs}
+    accs = await db.tacacs_accounts.find({}, {"_id": 0, "password_hash": 0}).sort("username", 1).to_list(5000)
+    for a in accs:
+        a.setdefault("kind", "service")
+        a["has_password"] = bool(await db.tacacs_accounts.count_documents({"id": a["id"], "password_hash": {"$nin": [None, ""]}}))
+    groups = await db.tacacs_groups.find({}, {"_id": 0}).sort("name", 1).to_list(500)
+    brief = [{"id": u["id"], "name": u.get("name") or u["email"], "email": u["email"]} for u in users]
+    return {"users": [_tac_user_row(u) for u in users], "accounts": [a for a in accs if a["kind"] == "service"],
+            "people": [a for a in accs if a["kind"] == "person"], "groups": groups, "bastion_users": brief}
+
+
+class TacGroupIn(BaseModel):
+    name: str
+    role: str = "operator"
+    description: str = ""
+    enabled: bool = True
+    clients: List[str] = []
+
+
+@api.post("/tacacs/groups")
+async def tac_group_add(body: TacGroupIn, _: dict = Depends(require_admin)):
+    return await _tac_group_save(None, body)
+
+
+@api.put("/tacacs/groups/{gid}")
+async def tac_group_put(gid: str, body: TacGroupIn, _: dict = Depends(require_admin)):
+    return await _tac_group_save(gid, body)
+
+
+async def _tac_group_save(gid: Optional[str], body: TacGroupIn) -> dict:
+    name = body.name.strip()[:60]
+    if not name:
+        raise HTTPException(status_code=400, detail="Dê um nome ao grupo")
+    if body.role not in tacmod.ROLES:
+        raise HTTPException(status_code=400, detail="Perfil inválido")
+    dup = await db.tacacs_groups.find_one({"name_lc": name.lower()}, {"_id": 0, "id": 1})
+    if dup and dup["id"] != gid:
+        raise HTTPException(status_code=409, detail=f"Já existe o grupo {name}")
+    doc = {"name": name, "name_lc": name.lower(), "role": body.role, "description": body.description.strip()[:200],
+           "enabled": body.enabled, "clients": [c for c in body.clients if isinstance(c, str)][:100]}
+    if gid:
+        r = await db.tacacs_groups.update_one({"id": gid}, {"$set": doc})
+        if not r.matched_count:
+            raise HTTPException(status_code=404, detail="Grupo não encontrado")
+    else:
+        gid = os.urandom(6).hex()
+        await db.tacacs_groups.insert_one({"id": gid, "created_at": datetime.now(timezone.utc).isoformat(), **doc})
+    return await db.tacacs_groups.find_one({"id": gid}, {"_id": 0})
+
+
+@api.delete("/tacacs/groups/{gid}")
+async def tac_group_del(gid: str, _: dict = Depends(require_admin)):
+    g = await db.tacacs_groups.find_one({"id": gid}, {"_id": 0})
+    if not g:
+        raise HTTPException(status_code=404, detail="Grupo não encontrado")
+    # quem estava no grupo fica sem grupo, com o perfil e os equipamentos que o grupo dava (não perde o acesso de surpresa)
+    await db.tacacs_accounts.update_many({"group_id": gid}, {"$set": {"group_id": None, "role": g["role"], "clients": g.get("clients") or []}})
+    await db.tacacs_groups.delete_one({"id": gid})
+    return {"ok": True}
 
 
 class TacUserIn(BaseModel):
@@ -11293,6 +11366,11 @@ class TacAccountIn(BaseModel):
     password: str = ""
     generate: bool = False
     clients: List[str] = []
+    kind: str = "service"               # service = automação | person = pessoa avulsa (não precisa ter login no BastiON)
+    full_name: str = ""
+    email: str = ""
+    group_id: Optional[str] = None
+    linked_user_id: Optional[str] = None  # opcional: atrela a um usuário do BastiON (2FA e senha do BastiON valem)
 
 
 @api.post("/tacacs/accounts")
@@ -11320,8 +11398,19 @@ async def _tac_account_save(aid: Optional[str], body: TacAccountIn) -> dict:
     new_pw = tacmod.gen_secret(16) if body.generate or (not aid and not body.password) else body.password
     if new_pw and not body.generate and (aid or body.password):
         _tac_pw_ok(new_pw)
+    kind = "person" if body.kind == "person" else "service"
+    gid = (body.group_id or "").strip() or None
+    if gid and not await db.tacacs_groups.find_one({"id": gid}, {"_id": 0, "id": 1}):
+        raise HTTPException(status_code=400, detail="Grupo não encontrado")
+    link = (body.linked_user_id or "").strip() or None
+    if link and not await db.users.find_one({"id": link}, {"_id": 0, "id": 1}):
+        raise HTTPException(status_code=400, detail="Usuário do BastiON não encontrado")
+    email = body.email.strip().lower()[:120]
+    if email and not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", email):
+        raise HTTPException(status_code=400, detail="E-mail inválido")
     doc = {"username": name, "username_lc": name.lower(), "role": body.role, "description": body.description.strip()[:200],
-           "enabled": body.enabled, "clients": [c for c in body.clients if isinstance(c, str)][:100]}
+           "enabled": body.enabled, "clients": [c for c in body.clients if isinstance(c, str)][:100], "kind": kind,
+           "full_name": body.full_name.strip()[:80], "email": email, "group_id": gid, "linked_user_id": link if kind == "person" else None}
     if new_pw:
         doc["password_hash"] = hash_password(new_pw)
         doc["password_set_at"] = datetime.now(timezone.utc).isoformat()
