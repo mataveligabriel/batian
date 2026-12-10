@@ -69,6 +69,11 @@ def clean_widget(w: dict) -> dict:
             raise PanelError("Escolha o dashboard e o gráfico de tráfego")
     if t in ("bng", "olts", "pons"):
         opts["only_alarms"] = bool(o.get("only_alarms"))
+    if t == "pons":
+        try:
+            opts["max_hours"] = max(1, min(720, int(o.get("max_hours") or 72)))     # só quedas mais novas que isso
+        except (TypeError, ValueError):
+            opts["max_hours"] = 72
     if t in ("bng", "olts", "pons", "incidents"):
         # filtro de equipamentos do bloco (tags do BastiON + tirados/colocados); vazio = todos os da operação do painel
         opts["tags"] = [str(x).strip()[:40] for x in (o.get("tags") or []) if str(x).strip()][:30]
@@ -139,13 +144,14 @@ def pon_cause(p: dict) -> dict:
     """Pelo que as ONUs fora estão dizendo agora (LOS/LOFi = sinal/fibra, dying gasp = energia)."""
     mo = (p.get("mass_open") or {}).get("cause") or {}
     los, dg, off = int(p.get("los") or 0), int(p.get("dying_gasp") or 0), int(p.get("offline") or 0)
+    known = los + dg                       # só conta quem disse o motivo (ONU "offline" sem motivo não pesa)
     if mo.get("kind") in ("fibra", "energia", "misto"):
         kind = mo["kind"]
-    elif off and los / off >= 0.6:
+    elif known and los / known >= 0.7:
         kind = "fibra"
-    elif off and dg / off >= 0.6:
+    elif known and dg / known >= 0.7:
         kind = "energia"
-    elif off:
+    elif known:
         kind = "misto"
     else:
         kind = ""

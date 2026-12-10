@@ -121,19 +121,19 @@ function Pons({ w, d }) {
   const list = mine(d, "pons", w).filter(p => !w.opts.only_alarms || p.mass);
   const mass = list.filter(p => p.mass).length;
   return (
-    <Block w={w} icon={Zap} title="PONs com queda" right={mass ? `${mass} em queda em massa` : "nenhuma queda em massa"} testid="ops-pons">
-      {!list.length ? <Empty ok>Todas as PONs normais.</Empty> :
+    <Block w={w} icon={Zap} title="PONs com queda" right={`${mass ? `${mass} em queda em massa` : "nenhuma queda em massa"} · últimas ${w.opts.max_hours || 72} h`} testid="ops-pons">
+      {!list.length ? <Empty ok>Nenhuma PON com queda nas últimas {w.opts.max_hours || 72} h.</Empty> :
         <div className="overflow-auto max-h-[26rem]"><table className="w-full text-sm">
-          <thead className="text-[11px] uppercase text-slate-500 text-left sticky top-0 bg-surface"><tr><th className="font-normal py-1.5">OLT</th><th className="font-normal">PON</th><th className="font-normal">Fora</th><th className="font-normal">Motivo</th><th className="font-normal text-right">Desde</th></tr></thead>
+          <thead className="text-[11px] uppercase text-slate-500 text-left sticky top-0 bg-surface"><tr><th className="font-normal py-1.5">OLT</th><th className="font-normal">PON</th><th className="font-normal" title={`ONUs que caíram nas últimas ${w.opts.max_hours || 72} h`}>Fora ({w.opts.max_hours || 72}h)</th><th className="font-normal">Motivo</th><th className="font-normal text-right">Desde</th></tr></thead>
           <tbody>{list.map((p, i) => (
             <tr key={i} className="border-t border-line/60">
               <td className={`py-1.5 pl-2 border-l-2 ${p.mass ? "border-red-500" : "border-amber-400"} text-slate-100`}>{p.olt}</td>
               <td className="font-mono text-slate-300">{p.pon}</td>
               <td className="tabular-nums text-slate-200">{p.offline}/{p.total}</td>
-              <td>{p.label && <span className={`text-[11px] rounded-full border px-2 py-0.5 ${CAUSE[p.kind] || ""}`}>{p.label}</span>}
+              <td>{p.label ? <span className={`text-[11px] rounded-full border px-2 py-0.5 ${CAUSE[p.kind] || ""}`}>{p.label}</span> : <span className="text-[11px] text-slate-500">motivo não informado</span>}
                 {p.rogue && <span className="ml-1 text-[11px] text-violet-300">ONU rogue?</span>}{p.degraded && <span className="ml-1 text-[11px] text-amber-300">sinal caiu</span>}
                 {p.label && <span className="ml-1.5 text-[11px] text-slate-500">{p.los} LOS · {p.dying_gasp} energia</span>}</td>
-              <td className="text-right text-slate-400 whitespace-nowrap">{p.mass ? dur(p.since) : "—"}</td>
+              <td className="text-right text-slate-400 whitespace-nowrap" title={p.last_drop ? `última queda ${new Date(p.last_drop).toLocaleString("pt-BR")}` : ""}>{p.since ? dur(p.since) : "—"}</td>
             </tr>))}</tbody></table></div>}
     </Block>
   );

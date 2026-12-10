@@ -20582,13 +20582,30 @@ async def _ops_build(p: dict, u: dict) -> dict:
             olts.append({"id": oid, "name": names.get(oid, "?"), "total": tot, "online": onl, "offline": tot - onl,
                          "alarms": sum(1 for x in ps if x.get("mass_open") or x.get("degraded") or x.get("rogue")),
                          "read_at": (st.get(oid) or {}).get("at"), "error": (st.get(oid) or {}).get("error", "")})
+        # só o que caiu na janela (padrão 72 h): ONU fora há dias (cliente cancelado, ONU desligada) não é incidente
+        hours = max([w["opts"].get("max_hours") or 72 for w in ws if w["type"] == "pons"] or [72])
+        cut = (now - timedelta(hours=hours)).isoformat()
+        recent: Dict[tuple, dict] = {}
+        async for o in db.gpon_onus.find({"olt_id": {"$in": ids}, "off": True, "down_since": {"$gte": cut}},
+                                          {"_id": 0, "olt_id": 1, "slot": 1, "pon": 1, "phase": 1, "down_since": 1}):
+            r = recent.setdefault((o["olt_id"], o["slot"], o["pon"]), {"n": 0, "los": 0, "dg": 0, "first": o["down_since"], "last": o["down_since"]})
+            r["n"] += 1
+            k = accessdiag.cause_kind(o.get("phase") or "")
+            r["los"] += k == "fibra"
+            r["dg"] += k == "energia"
+            r["first"], r["last"] = min(r["first"], o["down_since"]), max(r["last"], o["down_since"])
         for x in allp:
-            if x.get("mass_open") or x.get("rogue") or x.get("degraded") or (x.get("offline") or 0) >= 4:
-                c = opsmod.pon_cause(x)
-                pons.append({"olt": x.get("olt_name"), "olt_id": x["olt_id"], "pon": x.get("pon_name") or f"{x['slot']}/{x['pon']}",
-                             "total": x.get("total"), "online": x.get("online"), "offline": x.get("offline"),
-                             "mass": bool(x.get("mass_open")), "since": (x.get("mass_open") or {}).get("at"), "rogue": bool(x.get("rogue")),
-                             "degraded": bool(x.get("degraded")), "rx_median": x.get("rx_median"), **c})
+            r = recent.get((x["olt_id"], x["slot"], x["pon"])) or {}
+            mo = x.get("mass_open") or {}
+            mass = bool(mo) and str(mo.get("at") or "") >= cut
+            if not (mass or (r.get("n") or 0) >= 4 or (x.get("rogue") and r.get("n"))):
+                continue
+            c = opsmod.pon_cause({"offline": r.get("n") or 0, "los": r.get("los") or 0, "dying_gasp": r.get("dg") or 0,
+                                  "mass_open": mo if mass else None})
+            pons.append({"olt": x.get("olt_name"), "olt_id": x["olt_id"], "pon": x.get("pon_name") or f"{x['slot']}/{x['pon']}",
+                         "total": x.get("total"), "online": x.get("online"), "offline": r.get("n") or 0, "offline_all": x.get("offline"),
+                         "mass": mass, "since": mo.get("at") if mass else r.get("first"), "last_drop": r.get("last"),
+                         "rogue": bool(x.get("rogue")), "degraded": bool(x.get("degraded")), "rx_median": x.get("rx_median"), **c})
         pons.sort(key=lambda x: (not x["mass"], -(x["offline"] or 0)))
         olts.sort(key=lambda x: x["name"].lower())
     out["olts"], out["pons"] = olts, pons[:200]

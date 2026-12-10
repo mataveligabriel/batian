@@ -152,6 +152,8 @@ function WidgetEditor({ w, meta, onChange, onUp, onDown, onDel, panelTag, devTag
         <div><label className={lbl}>Período</label><select value={o.minutes || 1440} onChange={e => set("minutes", Number(e.target.value))} className={`${sel} w-full`}>
           {[[60, "1 hora"], [360, "6 horas"], [1440, "24 horas"], [10080, "7 dias"]].map(([v, l]) => <option key={v} value={v}>{l}</option>)}</select></div></div>}
       {["bng", "olts", "pons"].includes(w.type) && <label className="flex items-center gap-2 text-sm text-slate-300"><Switch checked={!!o.only_alarms} onCheckedChange={v => set("only_alarms", v)} />Mostrar só o que está com problema</label>}
+      {w.type === "pons" && <div className="flex items-center gap-2 text-sm text-slate-300"><span>Mostrar só quedas das últimas</span>
+        <Input type="number" min={1} max={720} value={o.max_hours || 72} onChange={e => set("max_hours", Number(e.target.value) || 72)} className="bg-sunken border-line h-8 w-20" /><span>horas (ONU fora há mais tempo não aparece)</span></div>}
       {["bng", "olts", "pons", "incidents"].includes(w.type) && <div className="rounded-lg border border-line/70 p-2 space-y-1">
         <div className="flex flex-wrap items-center gap-2">
           <span className="text-xs text-slate-300">{w.type === "bng" ? "Quais BNGs" : w.type === "incidents" ? "Incidentes só destes equipamentos" : "Quais OLTs"} (nada escolhido = todos{panelTag ? ` da operação ${panelTag}` : ""})</span>
