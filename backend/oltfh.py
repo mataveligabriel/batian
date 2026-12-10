@@ -288,12 +288,43 @@ def parse_auth(text: str, slot: int, pon: int) -> List[dict]:
     return [out[k] for k in sorted(out)]
 
 
+def parse_onu_state(text: str) -> Dict[int, str]:
+    """show onu_state slot S pon P: 'SLOT 1 PON 1 ONU 3 status : power down.' -> {3: "DyingGasp"}.
+    Vira o motivo da ONU fora (energia x sinal), como o ZTE informa: DyingGasp, LOS, LOFi."""
+    out: Dict[int, str] = {}
+    for m in re.finditer(r"(?im)\bONU\s+(\d{1,3})\s+status\s*:\s*([^\r\n]+)", text or ""):
+        st = m.group(2).strip().rstrip(".").strip().lower()
+        if "power" in st or "dying" in st or "dg" == st:
+            ph = "DyingGasp"
+        elif "lofi" in st:
+            ph = "LOFi"
+        elif "los" in st or "lof" in st or "fiber" in st or "signal" in st:
+            ph = "LOS"
+        elif st in ("online", "up", "working", "active", "normal") or "online" in st:
+            ph = "working"
+        else:
+            ph = st[:20] or "?"
+        out[int(m.group(1))] = ph
+    return out
+
+
 def parse_optic(text: str) -> Optional[float]:
     m = re.search(r"(?i)(?:recv|rx|receive)\w*\s*(?:optical\s*)?power[^\d\-]{0,20}(-?\d+(?:\.\d+)?)", text or "")
     if m:
         v = float(m.group(1))
         return v if -50 < v < 10 else None
     return None
+
+
+def parse_optic_full(text: str) -> dict:
+    """show optic_module slot S pon P onu O (AN5516): RECV POWER (ONU recebe), SEND POWER (ONU transmite),
+    OLT RECV POWER (OLT recebe dessa ONU), temperatura, tensão e corrente."""
+    def val(label):
+        m = re.search(r"(?im)^\s*" + label + r"\s*:\s*(-?\d+(?:\.\d+)?)", text or "")
+        return float(m.group(1)) if m else None
+    out = {"onu_rx": val(r"RECV\s+POWER"), "onu_tx": val(r"SEND\s+POWER"), "olt_rx": val(r"OLT\s+RECV\s+POWER"),
+           "temp": val("TEMPERATURE"), "voltage": val("VOLTAGE"), "bias": val(r"BIAS\s+CURRENT")}
+    return {k: v for k, v in out.items() if v is not None and (k not in ("onu_rx", "onu_tx", "olt_rx") or -50 < v < 10)}
 
 
 def free_onu_id(used: List[int]) -> Optional[int]:

@@ -13,7 +13,7 @@ const SEV = {
 const dur = (s) => (s == null ? "—" : s >= 86400 ? `${Math.floor(s / 86400)}d ${Math.floor((s % 86400) / 3600)}h` : s >= 3600 ? `${Math.floor(s / 3600)}h ${Math.floor((s % 3600) / 60)}min` : `${Math.max(0, Math.floor(s / 60))}min`);
 const bytes = (b) => (b == null ? "—" : b >= 1e12 ? `${(b / 1e12).toFixed(2)} TB` : b >= 1e9 ? `${(b / 1e9).toFixed(1)} GB` : `${(b / 1e6).toFixed(0)} MB`);
 const bps = (v) => (v == null ? "—" : v >= 1e9 ? `${(v / 1e9).toFixed(2)} Gbps` : v >= 1e6 ? `${(v / 1e6).toFixed(1)} Mbps` : `${Math.round(v / 1e3)} kbps`);
-const onuName = (o) => (o.platform === "fiberhome" ? `slot ${o.slot} pon ${o.pon} onu ${o.onu}` : o.platform === "huawei" ? `${o.frame ?? 0}/${o.slot}/${o.pon} ONT ${o.onu}` : `gpon-onu_1/${o.slot}/${o.pon}:${o.onu}`);
+const onuName = (o) => (o.platform === "tplink" ? `gpon 1/${o.slot}/${o.pon} ONU ${o.onu}` : o.platform === "fiberhome" ? `slot ${o.slot} pon ${o.pon} onu ${o.onu}` : o.platform === "huawei" ? `${o.frame ?? 0}/${o.slot}/${o.pon} ONT ${o.onu}` : `gpon-onu_1/${o.slot}/${o.pon}:${o.onu}`);
 
 function Card({ title, icon: I, right, children, className = "", testid }) {
   return (

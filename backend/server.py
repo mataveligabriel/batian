@@ -87,6 +87,7 @@ import olthw
 import cameras as cammod
 import camworker
 import oltfh
+import olttp
 import oltmig
 import bgpdoc
 import ifauto
@@ -3180,6 +3181,52 @@ async def oltgen_fh_onu_info(body: FhInfoIn, user: dict = Depends(get_current_us
     return {"device": dev["name"], "dir": d, "items": out, "raw": raw[-3000:] if not any(x["found"] for x in out) else ""}
 
 
+async def _tp_shell(dev: dict):
+    """Sessão numa OLT TP-Link (DeltaStream): entra no modo privilegiado (enable) se ainda estiver no '>'."""
+    cli = await asyncio.wait_for(_connect_device(dev), 45)
+    try:
+        sh = await cli.shell()
+        out = await sh.run("enable", timeout=20)
+        if _ENABLE_PW.search((out or "").strip()[-40:]):
+            await sh.run(_enable_password(dev), timeout=20)
+        return cli, sh
+    except Exception:
+        await cli.close()
+        raise
+
+
+async def _gpon_read_tp(dev: dict, j: dict, power: bool):
+    """TP-Link: `show ont info gpon` lista as portas; por porta, o estado de cada ONU e, no ciclo de sinal, o RX."""
+    cli, sh = await _tp_shell(dev)
+    rows, rx = [], {}
+    try:
+        out = await sh.run("show ont info gpon", timeout=30)
+        j["_last"] = {"command": "show ont info gpon", "output": (out or "")[-1500:]}
+        ports = olttp.parse_ports(out) or [(1, p) for p in range(1, 17)]
+        for sl, pt in ports:
+            cmd = f"show ont info gpon {olttp.port(sl, pt)}"
+            o = await sh.run(cmd, timeout=90)
+            if re.search(r"(?i)error:\s*invalid", o or ""):
+                continue                              # porta que não existe neste modelo
+            info = olttp.parse_info(o)
+            for r in info:
+                rows.append({"slot": sl, "pon": pt, "onu": r["onu"], "admin": r["admin"], "phase": "working" if not r["off"] else "offline",
+                             "off": r["off"], "sn": r["sn"], "type": ""})
+            if power and any(not r["off"] for r in info):
+                for k, v in olttp.parse_optical(await sh.run(f"show ont optical-info {olttp.port(sl, pt)}", timeout=90)).items():
+                    if v["rx"] is not None:
+                        rx[k] = v["rx"]
+        try:
+            await sh.close()
+        except Exception:
+            pass
+    finally:
+        await cli.close()
+    if not rows:
+        raise RuntimeError("Não reconheci nenhuma ONU no 'show ont info gpon' — veja a resposta da OLT no diagnóstico")
+    return rows, sorted({(r["slot"], r["pon"]) for r in rows}), rx, "tplink"
+
+
 async def _gpon_read_fh(dev: dict, j: dict, power: bool):
     """FiberHome: estado de cada ONU pelo show authorization de cada PON (o sinal só na consulta da ONU)."""
     async with _FhSess(dev, j) as s:
@@ -3188,8 +3235,17 @@ async def _gpon_read_fh(dev: dict, j: dict, power: bool):
         _gpon_rt["fhdir"][dev["id"]] = s.dir
         rows = []
         for sl, pn in pons:
-            for a in oltfh.parse_auth(await s.run(f"show authorization slot {sl} pon {pn}", timeout=90), sl, pn):
-                rows.append({"slot": sl, "pon": pn, "onu": a["onu"], "admin": "", "phase": a["state"] or "?", "off": a["off"],
+            auth = oltfh.parse_auth(await s.run(f"show authorization slot {sl} pon {pn}", timeout=90), sl, pn)
+            why = {}
+            if any(x["off"] for x in auth):
+                # motivo de quem está fora (power down = energia, los = fibra): sem isso a queda da PON não diz a causa
+                try:
+                    why = oltfh.parse_onu_state(await s.run(f"show onu_state slot {sl} pon {pn}", timeout=90))
+                except Exception:
+                    why = {}
+            for a in auth:
+                ph = why.get(a["onu"]) if a["off"] else None
+                rows.append({"slot": sl, "pon": pn, "onu": a["onu"], "admin": "", "phase": ph or a["state"] or "?", "off": a["off"],
                              "sn": a["sn"], "type": a["type"]})
     if not rows and pons:
         raise RuntimeError("Não reconheci nenhuma ONU no 'show authorization' — veja a resposta da OLT no diagnóstico")
@@ -15988,10 +16044,13 @@ async def _gpon_cycle(olt_id: str, cfg: dict, power: bool):
         j: dict = {}
         frame_of: Dict[tuple, int] = {}
         fh = (dev.get("device_type") or "") == "fiberhome"
+        tp = (dev.get("device_type") or "") == "tplink"
         if hw:
             rows, pons, rx, plat = await _gpon_read_hw(dev, j, power, frame_of)
         elif fh:
             rows, pons, rx, plat = await _gpon_read_fh(dev, j, power)
+        elif tp:
+            rows, pons, rx, plat = await _gpon_read_tp(dev, j, power)
         else:
             cli = await asyncio.wait_for(_connect_device(dev), 45)
             try:
@@ -16037,7 +16096,7 @@ async def _gpon_cycle(olt_id: str, cfg: dict, power: bool):
                    "sn": info.get("sn") or old.get("sn"), "type": info.get("type") or old.get("type"),
                    "name": info.get("name") or old.get("name"), "description": info.get("description") or old.get("description"),
                    "pppoe": info.get("pppoe") or old.get("pppoe") or [], "platform": plat}
-            if hw or fh:
+            if hw or fh or tp:
                 if hw:
                     doc["frame"] = r.get("frame", 0)
                 for fk in ("sn", "type", "name", "description"):
@@ -16073,7 +16132,7 @@ async def _gpon_cycle(olt_id: str, cfg: dict, power: bool):
             oldp = await db.gpon_pons.find_one({"key": pkey}, {"_id": 0}) or {}
             pname = f"{frame_of.get((sl, pt), 0)}/{sl}/{pt}" if hw else f"{sl}/{pt}" if fh else f"1/{sl}/{pt}"
             upd = {"key": pkey, "olt_id": olt_id, "olt_name": dev["name"], "slot": sl, "pon": pt, "at": nowi, **sm, "pon_name": pname,
-                   "if_name": f"gpon {pname}" if hw else f"slot {sl} pon {pt}" if fh else oltgen.pon_if(plat, sl, pt)}
+                   "if_name": f"gpon {pname}" if hw else f"slot {sl} pon {pt}" if fh else f"gpon {pname}" if tp else oltgen.pon_if(plat, sl, pt)}
             if sm["rx_median"] is None and not power:
                 upd["rx_median"], upd["rx_min"], upd["rx_bad"], upd["rx_n"] = oldp.get("rx_median"), oldp.get("rx_min"), oldp.get("rx_bad", 0), oldp.get("rx_n", 0)
             base = oldp.get("rx_base")
@@ -16085,7 +16144,7 @@ async def _gpon_cycle(olt_id: str, cfg: dict, power: bool):
             ev_open = oldp.get("mass_open")
             cls = None
             if mass and not ev_open:
-                cls = await _gpon_classify(dev, hw, fh, plat, sl, pt, onus, sm)
+                cls = await _gpon_classify(dev, hw, fh or tp, plat, sl, pt, onus, sm)
                 upd["mass_open"] = {"at": nowi, "newly": newly.get((sl, pt), 0), "offline": sm["offline"], "cause": cls}
             elif ev_open and gponmod.recovered(sm["offline"], sm["total"], ev_open.get("newly", 0), cfg):
                 upd["mass_open"] = None
@@ -16262,17 +16321,39 @@ async def gpon_onu_live(body: GponLiveIn, user: dict = Depends(get_current_user)
     if body.olt_id not in await _gpon_olt_ids(user):
         raise HTTPException(404, "OLT não encontrada")
     dev = await db.devices.find_one({"id": body.olt_id}, {"_id": 0})
+    if (dev.get("device_type") or "") == "tplink":
+        p = olttp.port(body.slot, body.pon)
+        cmds = [f"show ont info gpon {p}", f"show ont optical-info {p} {body.onu}"]
+        cli, sh = await _tp_shell(dev)
+        try:
+            det = await sh.run(cmds[0], timeout=60)
+            att = await sh.run(cmds[1], timeout=60)
+        finally:
+            await cli.close()
+        a = next((x for x in olttp.parse_info(det) if x["onu"] == body.onu), {})
+        op = olttp.parse_optical(att).get((body.slot, body.pon, body.onu)) or {}
+        await _olt_log(user, dev, commands=cmds, commands_count=len(cmds))
+        return {"interface": f"gpon {p} ONU {body.onu}",
+                "detail": {"phase": "working" if a and not a.get("off") else (a.get("online") or "?"), "sn": a.get("sn", ""), "type": "",
+                           "name": "", "rx": op.get("rx"), "tx": op.get("tx"), "active": a.get("active"), "match": a.get("match")},
+                "attenuation": att.strip()[-3000:], "detail_raw": det.strip()[-4000:]}
     if (dev.get("device_type") or "") == "fiberhome":
-        cmds = [f"show optic_module slot {body.slot} pon {body.pon} onu {body.onu}", f"show authorization slot {body.slot} pon {body.pon}"]
+        cmds = [f"show optic_module slot {body.slot} pon {body.pon} onu {body.onu}", f"show authorization slot {body.slot} pon {body.pon}",
+                f"show onu_state slot {body.slot} pon {body.pon}"]
         async with _FhSess(dev) as fs:
             await fs.cd_onu(_gpon_rt["fhdir"].get(dev["id"], ""))
             att = await fs.run(cmds[0], timeout=60)
             det = await fs.run(cmds[1], timeout=60)
+            st = await fs.run(cmds[2], timeout=60)
         a = next((x for x in oltfh.parse_auth(det, body.slot, body.pon) if x["onu"] == body.onu), {})
+        why = oltfh.parse_onu_state(st).get(body.onu, "")
+        if a.get("off") and why:
+            a["state"] = why                      # power down -> DyingGasp (energia), los -> LOS (fibra)
+        det = det + "\n" + st
         await _olt_log(user, dev, commands=cmds, commands_count=len(cmds))
         return {"interface": f"slot {body.slot} pon {body.pon} onu {body.onu}",
                 "detail": {"phase": a.get("state") or "?", "sn": a.get("sn") or "", "type": a.get("type") or "", "name": "",
-                           "rx": oltfh.parse_optic(att)},
+                           "rx": oltfh.parse_optic(att), "optic": oltfh.parse_optic_full(att)},
                 "attenuation": att.strip()[-3000:], "detail_raw": det.strip()[-4000:]}
     if (dev.get("device_type") or "") == "huawei":
         o = await db.gpon_onus.find_one({"olt_id": body.olt_id, "slot": body.slot, "pon": body.pon, "onu": body.onu}, {"_id": 0, "frame": 1}) or {}
@@ -16665,10 +16746,15 @@ async def _access_onu(user: dict, olt_id: str, slot: int, pon: int, onu: int):
         history = [{"up": None, "down": last, "cause": extra.get("cause") or ""}] if last else []
         onu_out = {"off": (extra.get("run") or det.get("phase") or "").lower() not in ("online", ""), "cause": extra.get("cause") or det.get("cause") or "",
                    "distance_m": extra.get("distance_m"), "online_s": None}
+    elif vt == "tplink":
+        power = {k: v for k, v in (("onu_rx", det.get("rx")), ("onu_tx", det.get("tx"))) if isinstance(v, (int, float))}
+        onu_out = {"off": (det.get("phase") or "") != "working", "cause": ""}
     elif vt == "fiberhome":
         rx = det.get("rx")
         power = {"onu_rx": rx} if isinstance(rx, (int, float)) else {}
-        onu_out = {"off": (det.get("phase") or "").lower() not in ("up", "online", "working", "active"), "cause": ""}
+        power.update({k: v for k, v in (det.get("optic") or {}).items() if k in ("onu_rx", "onu_tx", "olt_rx")})   # TX da ONU e RX na OLT
+        ph = det.get("phase") or ""
+        onu_out = {"off": ph.lower() not in ("up", "online", "working", "active"), "cause": ph if accessdiag.cause_kind(ph) in ("energia", "fibra") else ""}
     else:
         raw = live.get("detail_raw") or ""
         extra = accessdiag.parse_zte_detail_extra(raw)

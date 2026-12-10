@@ -13,7 +13,7 @@ import { Search, Loader2, UserSearch, Cable, Router, AlertTriangle, CheckCircle2
 
 // Ficha do cliente (Rede de Acesso): acha a ONU pelo login PPPoE / serial / nome, consulta a OLT e o BNG agora
 // e diz em português o que está acontecendo (fibra, energia, sinal, PPPoE) e o que fazer.
-const onuName = (o) => (o.platform === "fiberhome" ? `slot ${o.slot} pon ${o.pon} onu ${o.onu}` : o.platform === "huawei" ? `${o.frame ?? 0}/${o.slot}/${o.pon} ONT ${o.onu}` : `gpon-onu_1/${o.slot}/${o.pon}:${o.onu}`);
+const onuName = (o) => (o.platform === "tplink" ? `gpon 1/${o.slot}/${o.pon} ONU ${o.onu}` : o.platform === "fiberhome" ? `slot ${o.slot} pon ${o.pon} onu ${o.onu}` : o.platform === "huawei" ? `${o.frame ?? 0}/${o.slot}/${o.pon} ONT ${o.onu}` : `gpon-onu_1/${o.slot}/${o.pon}:${o.onu}`);
 const SEV = {
   bad: { cls: "border-red-500/50 bg-red-500/10 text-red-200", icon: XCircle, dot: "bg-red-400" },
   warn: { cls: "border-amber-500/50 bg-amber-500/10 text-amber-100", icon: AlertTriangle, dot: "bg-amber-400" },

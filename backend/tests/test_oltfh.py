@@ -53,3 +53,28 @@ def test_scripts():
                     "autosave": {"enabled": True, "time": "03:00"}})["script"]
     assert "set uplink port 19:1 enable" in g and "set service CLIENTES vid_begin 100 vid_end 131 uplink 19:1 tagged service_type 1" in g
     assert "set manage vlan name GERENCIA ip 192.0.2.10/30 192.0.2.9" in g and "set auto_save enable period 1440 active_time hour 3 min 0" in g
+
+
+def test_onu_state_cause():
+    t = ("Admin\\onu# show onu_state slot 1 pon 1\n"
+         "SLOT  1 PON  1 ONU   1 status : power down.\n"
+         "SLOT  1 PON  1 ONU   4 status : los.\n"
+         "SLOT  1 PON  1 ONU   7 status : online.\n")
+    assert f.parse_onu_state(t) == {1: "DyingGasp", 4: "LOS", 7: "working"}
+
+
+def test_auth_an5516_table():
+    t = ("-----  ONU Auth Table, SLOT = 1, PON = 1, ITEM = 2 -----\n"
+         "Slot Pon Onu OnuType        ST Lic OST PhyId        PhyPwd     LogicId                  LogicPwd\n"
+         "---- --- --- -------------- -- --- --- ------------ ---------- ------------------------ ------------\n"
+         "   1   1   1  5506-01-A1     A  1   dn  MONU004cae49\n"
+         "   1   1   7  HG6145E        A  1   up  ZTEGd81f6f9b\n")
+    r = f.parse_auth(t, 1, 1)
+    assert [(x["onu"], x["off"], x["type"]) for x in r] == [(1, True, "5506-01-A1"), (7, False, "HG6145E")]
+
+
+def test_optic_full_an5516():
+    t = ("NAME             VALUE      UNIT\nTEMPERATURE  : 47.96      ('C)\nSEND POWER   : 2.22       (Dbm)\n"
+         "RECV POWER   : -25.68     (Dbm)\nOLT RECV POWER : -30.96   (Dbm)\n")
+    o = f.parse_optic_full(t)
+    assert (o["onu_rx"], o["onu_tx"], o["olt_rx"]) == (-25.68, 2.22, -30.96) and f.parse_optic(t) == -25.68

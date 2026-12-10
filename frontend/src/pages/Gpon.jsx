@@ -17,7 +17,7 @@ const fmtRx = (v) => (v == null ? "—" : `${Number(v).toFixed(1)} dBm`);
 const PHASE_CLS = (o) => (o.off ? ((o.phase || "").toLowerCase().includes("dying") ? "text-amber-300" : "text-red-300") : "text-emerald-300");
 const sel = "h-9 rounded-md bg-sunken border border-line px-2 text-sm text-slate-200";
 // ZTE: gpon-onu_1/S/P:ID · Huawei: F/S/P ONT ID
-const onuName = (o, short) => (o.platform === "fiberhome" ? `slot ${o.slot} pon ${o.pon} onu ${o.onu}` : o.platform === "huawei" ? `${o.frame ?? 0}/${o.slot}/${o.pon} ONT ${o.onu}` : short ? `1/${o.slot}/${o.pon}:${o.onu}` : `gpon-onu_1/${o.slot}/${o.pon}:${o.onu}`);
+const onuName = (o, short) => (o.platform === "tplink" ? `gpon 1/${o.slot}/${o.pon} ONU ${o.onu}` : o.platform === "fiberhome" ? `slot ${o.slot} pon ${o.pon} onu ${o.onu}` : o.platform === "huawei" ? `${o.frame ?? 0}/${o.slot}/${o.pon} ONT ${o.onu}` : short ? `1/${o.slot}/${o.pon}:${o.onu}` : `gpon-onu_1/${o.slot}/${o.pon}:${o.onu}`);
 
 function Occ({ pct }) {
   return <div className="h-1.5 w-20 rounded bg-white/5 overflow-hidden" title={`${pct}% ocupada`}><div className={`h-full ${pct >= 90 ? "bg-red-500" : pct >= 75 ? "bg-amber-400" : "bg-brand"}`} style={{ width: `${Math.min(100, pct || 0)}%` }} /></div>;
@@ -129,10 +129,10 @@ function Configure({ settings, devices, onSaved }) {
   };
   const lbl = "text-xs text-slate-400 mb-1 block";
   const zte = devices.filter(d => d.device_type === "zte" || (d.device_type === "huawei" && /olt|ma5[68]\d\d|ea5[68]\d\d|smartax|gpon/i.test([d.name, d.model, d.description, ...(d.tags || [])].filter(Boolean).join(" "))));
-  const others = devices.filter(d => !zte.includes(d) && (d.device_type === "huawei" || d.device_type === "fiberhome"));
+  const others = devices.filter(d => !zte.includes(d) && (d.device_type === "huawei" || d.device_type === "fiberhome" || d.device_type === "tplink"));
   return (
     <Card className="bg-surface border-line p-4" data-testid="gpon-config">
-      <label className={lbl}>OLTs acompanhadas (ZTE, Huawei e FiberHome — por grupo)</label>
+      <label className={lbl}>OLTs acompanhadas (ZTE, Huawei, FiberHome e TP-Link — por grupo)</label>
       <TagSelect devices={zte.length ? [...zte, ...others] : devices} selected={c.olts} onChange={ids => set("olts", ids)} testid="gpon-olts" maxHeight="max-h-48" />
       <p className="text-[11px] text-slate-500 mt-1">Nome, serial, descrição e usuário PPPoE vêm do último backup de configuração da OLT (deixe o backup ligado). A senha do PPPoE não é guardada.</p>
       <div className="grid sm:grid-cols-4 gap-3 mt-3">

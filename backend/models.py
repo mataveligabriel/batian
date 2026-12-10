@@ -85,7 +85,7 @@ class Agent(AgentCreate):
 
 
 # ---------- Devices ----------
-DEVICE_TYPES = ["linux", "mikrotik", "cisco", "huawei", "juniper", "ubiquiti", "datacom", "zte", "fiberhome", "a10", "other"]
+DEVICE_TYPES = ["linux", "mikrotik", "cisco", "huawei", "juniper", "ubiquiti", "datacom", "zte", "fiberhome", "tplink", "a10", "other"]
 
 
 class DeviceCreate(BaseModel):

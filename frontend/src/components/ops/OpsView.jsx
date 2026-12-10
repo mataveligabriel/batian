@@ -8,7 +8,7 @@ const SEV = { critical: ["Crítica", "bg-red-500", "text-red-300 border-red-500/
   medium: ["Média", "bg-orange-400", "text-orange-300 border-orange-400/40 bg-orange-400/10"], low: ["Atenção", "bg-amber-400", "text-amber-200 border-amber-400/40 bg-amber-400/10"],
   info: ["Informação", "bg-sky-400", "text-sky-300 border-sky-400/40 bg-sky-400/10"] };
 const SEV_ORDER = ["critical", "high", "medium", "low", "info"];
-const TYPE = { huawei: "Huawei", zte: "OLT ZTE", fiberhome: "OLT FiberHome", juniper: "Juniper", cisco: "Cisco", mikrotik: "MikroTik", datacom: "Datacom", a10: "CGNAT A10", linux: "Servidor", ubiquiti: "Ubiquiti" };
+const TYPE = { huawei: "Huawei", zte: "OLT ZTE", fiberhome: "OLT FiberHome", tplink: "OLT TP-Link", juniper: "Juniper", cisco: "Cisco", mikrotik: "MikroTik", datacom: "Datacom", a10: "CGNAT A10", linux: "Servidor", ubiquiti: "Ubiquiti" };
 const n = (v) => (v == null ? "—" : Number(v).toLocaleString("pt-BR"));
 const pct = (a, b) => (b ? `${((a / b) * 100).toFixed(1).replace(".", ",")}%` : "—");
 const dur = (iso) => {
