@@ -162,7 +162,7 @@ _MOD_RULES = [
     ("*", r"/api/ipam(/.*)?", ("ipam",)),
     ("*", r"/api/(probes|probes-settings)(/.*)?", ("probes",)),
     ("*", r"/api/(cameras|camera-events|camera-settings|camera-model)(/.*)?", ("cameras",)),
-    ("*", r"/api/ops-panels(/.*)?", ("opspanel",)),
+    ("*", r"/api/ops-panels(-devices)?(/.*)?", ("opspanel",)),
     ("GET", r"/api/scripts", ("batch", "terminal")),
     ("*", r"/api/(batch|scripts|runbooks)(/.*)?", ("batch",)),
     ("GET", r"/api/agents", ("agents", "devices", "web", "batch", "rdp", "winbox", "virt")),

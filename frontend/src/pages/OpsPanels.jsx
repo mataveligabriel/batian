@@ -50,22 +50,66 @@ function AvailMaps({ value, onChange }) {
   );
 }
 
-function DevicePick({ value, onChange }) {
-  const [devs, setDevs] = useState([]);
+// equipamentos do bloco: por tag do BastiON + marcar/desmarcar em massa (tirar alguns ou colocar outros fora da tag)
+let _devCache = null;
+const TYPE_L = { huawei: "Huawei", zte: "ZTE", fiberhome: "FiberHome", juniper: "Juniper", cisco: "Cisco", mikrotik: "MikroTik", datacom: "Datacom", a10: "A10", linux: "Linux", ubiquiti: "Ubiquiti", other: "Outro" };
+function DevicesSelector({ o, set, panelTag }) {
+  const [all, setAll] = useState(_devCache);
   const [q, setQ] = useState("");
-  useEffect(() => { api.get("/devices").then(r => setDevs(r.data || [])).catch(() => {}); }, []);
-  const found = q.length >= 2 ? devs.filter(d => !value.includes(d.id) && `${d.name} ${d.host}`.toLowerCase().includes(q.toLowerCase())).slice(0, 8) : [];
+  const [type, setType] = useState("");
+  const [open, setOpen] = useState(false);
+  const [outside, setOutside] = useState(false);
+  useEffect(() => { if (!_devCache) api.get("/ops-panels-devices").then(r => { _devCache = r.data; setAll(r.data); }).catch(() => setAll({ devices: [], tags: [] })); }, []);
+  if (!all) return <div className="text-xs text-slate-500">carregando equipamentos…</div>;
+  const tags = o.tags?.length ? o.tags : (o.source === "tag" && panelTag ? [panelTag] : []);
+  const exc = new Set(o.exclude_ids || []), inc = new Set(o.include_ids || []);
+  const base = new Set(all.devices.filter(d => tags.length && d.tags.some(t => tags.includes(t))).map(d => d.id));
+  const isOn = (id) => (base.has(id) && !exc.has(id)) || inc.has(id);
+  const chosen = all.devices.filter(d => isOn(d.id)).length;
+  const pool = all.devices.filter(d => outside || base.has(d.id) || inc.has(d.id));
+  const vis = pool.filter(d => (!type || d.type === type) && (!q || `${d.name} ${d.host}`.toLowerCase().includes(q.toLowerCase())));
+  const apply = (ids, on) => {
+    const e = new Set(exc), i = new Set(inc);
+    ids.forEach(id => { if (base.has(id)) { on ? e.delete(id) : e.add(id); } else { on ? i.add(id) : i.delete(id); } });
+    set({ exclude_ids: [...e], include_ids: [...i] });
+  };
+  const types = [...new Set(pool.map(d => d.type))].sort();
   return (
-    <div><label className={lbl}>Equipamentos</label>
-      <div className="relative max-w-sm"><Input value={q} onChange={e => setQ(e.target.value)} placeholder="nome ou IP" className="bg-sunken border-line h-8" />
-        {found.length > 0 && <div className="absolute z-20 mt-1 w-full rounded-md border border-line bg-panel shadow-lg">{found.map(d => <button key={d.id} type="button" onClick={() => { onChange([...value, d.id]); setQ(""); }} className="w-full text-left px-2 py-1.5 text-sm hover:bg-white/5">{d.name} <span className="text-xs text-slate-500 font-mono">{d.host}</span></button>)}</div>}</div>
-      <div className="flex flex-wrap gap-1 mt-1.5">{value.map(id => <span key={id} className="text-[11px] px-1.5 py-0.5 rounded border border-line text-slate-300">{devs.find(d => d.id === id)?.name || id}
-        <button type="button" onClick={() => onChange(value.filter(x => x !== id))} className="ml-1 text-slate-500 hover:text-red-300">✕</button></span>)}</div>
+    <div className="space-y-2" data-testid="ops-dev-selector">
+      <div><label className={lbl}>Tags do BastiON (equipamentos com qualquer uma delas)</label>
+        <div className="flex flex-wrap gap-1">{all.tags.map(t => { const on = tags.includes(t.name);
+          return <button key={t.name} type="button" onClick={() => set({ source: "tags", tags: on ? tags.filter(x => x !== t.name) : [...tags, t.name] })}
+            className={`text-xs px-2 py-1 rounded border ${on ? "border-brand/60 text-brand-soft bg-brand/10" : "border-line text-slate-400"}`}>{t.name} <span className="text-slate-500">{t.count}</span></button>; })}</div></div>
+      <div className="flex flex-wrap items-center gap-2 text-sm">
+        <span className="text-slate-200"><b>{chosen}</b> equipamento(s) no bloco</span>
+        {(exc.size > 0 || inc.size > 0) && <span className="text-xs text-slate-400">({exc.size} tirado(s) · {inc.size} colocado(s) à mão)</span>}
+        <Button type="button" size="sm" variant="outline" onClick={() => setOpen(v => !v)} className="h-7">{open ? "Fechar lista" : "Ajustar seleção"}</Button>
+        {(exc.size > 0 || inc.size > 0) && <Button type="button" size="sm" variant="ghost" onClick={() => set({ exclude_ids: [], include_ids: [] })} className="h-7 text-slate-400">desfazer ajustes</Button>}
+      </div>
+      {open && <div className="rounded-lg border border-line">
+        <div className="flex flex-wrap items-center gap-2 p-2 border-b border-line">
+          <Input value={q} onChange={e => setQ(e.target.value)} placeholder="filtrar por nome ou IP" className="bg-sunken border-line h-8 w-56" />
+          <select value={type} onChange={e => setType(e.target.value)} className={`${sel} h-8`}><option value="">todos os tipos</option>{types.map(t => <option key={t} value={t}>{TYPE_L[t] || t || "sem tipo"}</option>)}</select>
+          <Button type="button" size="sm" variant="outline" className="h-8" onClick={() => apply(vis.map(d => d.id), true)}>Marcar {vis.length} visíveis</Button>
+          <Button type="button" size="sm" variant="outline" className="h-8" onClick={() => apply(vis.map(d => d.id), false)}>Tirar {vis.length} visíveis</Button>
+          <label className="flex items-center gap-1.5 text-xs text-slate-400 ml-auto"><Switch checked={outside} onCheckedChange={setOutside} />mostrar também os fora das tags</label>
+        </div>
+        <div className="max-h-72 overflow-auto">
+          {vis.slice(0, 800).map(d => (
+            <label key={d.id} className="flex items-center gap-2 px-2 py-1 text-sm hover:bg-white/5 cursor-pointer">
+              <input type="checkbox" checked={isOn(d.id)} onChange={e => apply([d.id], e.target.checked)} />
+              <span className="text-slate-100 truncate">{d.name}</span><span className="text-xs text-slate-500 font-mono">{d.host}</span>
+              <span className="ml-auto text-[11px] text-slate-500">{TYPE_L[d.type] || d.type}{d.tags.length ? ` · ${d.tags.join(", ")}` : ""}</span>
+            </label>))}
+          {vis.length > 800 && <div className="text-xs text-slate-500 p-2">mostrando 800 de {vis.length}: use o filtro (os botões de marcar/tirar valem para todos os {vis.length})</div>}
+          {!vis.length && <div className="text-xs text-slate-500 p-3">{tags.length ? "Nenhum equipamento com esse filtro." : "Escolha uma tag acima ou ligue \"mostrar também os fora das tags\" para escolher um a um."}</div>}
+        </div>
+      </div>}
     </div>
   );
 }
 
-function WidgetEditor({ w, meta, onChange, onUp, onDown, onDel }) {
+function WidgetEditor({ w, meta, onChange, onUp, onDown, onDel, panelTag }) {
   const o = w.opts || {};
   const set = (k, v) => onChange({ ...w, opts: { ...o, [k]: v } });
   return (
@@ -97,11 +141,12 @@ function WidgetEditor({ w, meta, onChange, onUp, onDown, onDel }) {
         {o.avail !== false && <AvailMaps value={o.avail_maps} onChange={v => set("avail_maps", v)} />}
       </>}
       {w.type === "devices" && <>
-        <div className="flex flex-wrap gap-2">{[["tag", "Da operação do painel (tag)"], ["avail", "Do mapa de disponibilidade"], ["ids", "Escolher um a um"]].map(([k, l]) =>
-          <button key={k} type="button" onClick={() => set("source", k)} className={`h-8 px-3 rounded-md text-sm border ${(o.source || "tag") === k ? "border-brand bg-brand/15 text-slate-100" : "border-line text-slate-400"}`}>{l}</button>)}
+        <div className="flex flex-wrap gap-2">{[["tags", "Por tag do BastiON"], ["avail", "Do mapa de disponibilidade"]].map(([k, l]) => {
+          const cur = o.source === "avail" ? "avail" : "tags";
+          return <button key={k} type="button" onClick={() => set("source", k)} className={`h-8 px-3 rounded-md text-sm border ${cur === k ? "border-brand bg-brand/15 text-slate-100" : "border-line text-slate-400"}`}>{l}</button>; })}
           <label className="flex items-center gap-2 text-sm text-slate-300 ml-2"><Switch checked={o.group_by_type !== false} onCheckedChange={v => set("group_by_type", v)} />separar por tipo</label></div>
-        {o.source === "avail" && <AvailMaps value={o.avail_maps} onChange={v => set("avail_maps", v)} />}
-        {o.source === "ids" && <DevicePick value={o.device_ids || []} onChange={v => set("device_ids", v)} />}
+        {o.source === "avail" ? <AvailMaps value={o.avail_maps} onChange={v => set("avail_maps", v)} />
+          : <DevicesSelector o={o} panelTag={panelTag} set={(patch) => onChange({ ...w, opts: { ...o, ...(o.source === "ids" ? { source: "tags", include_ids: [...new Set([...(o.include_ids || []), ...(o.device_ids || [])])] } : {}), ...patch } })} />}
       </>}
       {w.type === "traffic" && <div className="grid gap-2 sm:grid-cols-[1fr_10rem]"><TrafficPick value={o} onChange={v => onChange({ ...w, opts: { ...o, ...v } })} />
         <div><label className={lbl}>Período</label><select value={o.minutes || 1440} onChange={e => set("minutes", Number(e.target.value))} className={`${sel} w-full`}>
@@ -206,7 +251,7 @@ export default function OpsPanels() {
             <div><label className={lbl}>Atualizar (s)</label><Input type="number" value={draft.refresh_sec} onChange={e => setDraft({ ...draft, refresh_sec: Number(e.target.value) })} className="bg-sunken border-line h-9" /></div>
           </div>
         </div>
-        {draft.widgets.map((w, i) => <WidgetEditor key={w.id} w={w} meta={meta} onChange={nw => setDraft({ ...draft, widgets: draft.widgets.map((x, j) => (j === i ? nw : x)) })}
+        {draft.widgets.map((w, i) => <WidgetEditor key={w.id} w={w} meta={meta} panelTag={draft.tag} onChange={nw => setDraft({ ...draft, widgets: draft.widgets.map((x, j) => (j === i ? nw : x)) })}
           onUp={() => mv(i, -1)} onDown={() => mv(i, 1)} onDel={() => setDraft({ ...draft, widgets: draft.widgets.filter((_, j) => j !== i) })} />)}
         <div className="flex flex-wrap items-center gap-2">
           <span className="text-sm text-slate-400">Colocar bloco:</span>

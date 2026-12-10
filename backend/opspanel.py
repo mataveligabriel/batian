@@ -55,8 +55,11 @@ def clean_widget(w: dict) -> dict:
         opts["avail"] = o.get("avail", True) is not False                              # junta o que está fora no mapa de disponibilidade
         opts["limit"] = max(5, min(200, int(o.get("limit") or 50)))
     elif t == "devices":
-        opts["source"] = o.get("source") if o.get("source") in ("tag", "avail", "ids") else "tag"
-        opts["device_ids"] = _ids(o.get("device_ids"), 200)
+        opts["source"] = o.get("source") if o.get("source") in ("tags", "tag", "avail", "ids") else "tags"
+        opts["tags"] = [str(x).strip()[:40] for x in (o.get("tags") or []) if str(x).strip()][:30]
+        opts["device_ids"] = _ids(o.get("device_ids"), 2000)
+        opts["exclude_ids"] = _ids(o.get("exclude_ids"), 5000)       # tirados da seleção (em massa)
+        opts["include_ids"] = _ids(o.get("include_ids"), 2000)       # colocados a mais, fora das tags/mapas
         opts["group_by_type"] = o.get("group_by_type", True) is not False
     elif t == "traffic":
         opts["dashboard_id"] = str(o.get("dashboard_id") or "")[:64]

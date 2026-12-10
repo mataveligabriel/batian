@@ -20314,6 +20314,39 @@ def _ops_live_traffic(w: dict) -> Optional[dict]:
     return {"in_bps": tin, "out_bps": tout} if seen else None
 
 
+async def _ops_device_ids(u: dict, o: dict, panel_tag: str, avail_ids=None) -> set:
+    """Equipamentos de um bloco: pelas tags do BastiON (ou do mapa de disponibilidade, ou escolhidos), mais os
+    colocados a mais, menos os tirados em massa."""
+    src = o.get("source") or "tags"
+    if src == "avail" and avail_ids:
+        ids = set(avail_ids(o.get("avail_maps")))
+    elif src == "ids":
+        ids = set(o.get("device_ids") or [])
+    else:
+        tags = o.get("tags") or ([panel_tag] if panel_tag else [])
+        q = {} if u.get("role") == "admin" else {"owner_id": u["id"]}
+        if not tags:                      # sem tag escolhida: só os colocados à mão (nunca "todos" sem querer)
+            return set(o.get("include_ids") or []) - set(o.get("exclude_ids") or [])
+        q["tags"] = {"$in": tags}
+        ids = {d["id"] for d in await db.devices.find(q, {"_id": 0, "id": 1, "tags": 1}).to_list(50000) if _op_ok(u, d)}
+    return (ids | set(o.get("include_ids") or [])) - set(o.get("exclude_ids") or [])
+
+
+@api.get("/ops-panels-devices")
+async def ops_devices(user: dict = Depends(get_current_user)):
+    """Equipamentos que dá para pôr num bloco (para escolher por tag e marcar/desmarcar em massa)."""
+    _no_viewer(user)
+    q = {} if user.get("role") == "admin" else {"owner_id": user["id"]}
+    devs = [{"id": d["id"], "name": d["name"], "host": d.get("host", ""), "type": d.get("device_type") or "", "tags": d.get("tags") or []}
+            for d in await db.devices.find(q, {"_id": 0, "id": 1, "name": 1, "host": 1, "device_type": 1, "tags": 1, "owner_id": 1}).to_list(50000)
+            if _op_ok(user, d)]
+    counts: Dict[str, int] = {}
+    for d in devs:
+        for t in d["tags"]:
+            counts[t] = counts.get(t, 0) + 1
+    return {"devices": sorted(devs, key=lambda d: d["name"].lower()), "tags": [{"name": k, "count": v} for k, v in sorted(counts.items(), key=lambda x: x[0].lower())]}
+
+
 async def _ops_build(p: dict, u: dict) -> dict:
     """Todos os dados do painel numa leitura (a tela e o link público atualizam juntos)."""
     tag = p.get("tag") or ""
@@ -20398,6 +20431,8 @@ async def _ops_build(p: dict, u: dict) -> dict:
             dn = {d["id"]: d async for d in db.devices.find({"id": {"$in": list(ids)}}, {"_id": 0, "id": 1, "name": 1, "host": 1})}
             for did in ids:
                 s = astat.get(did) or {}
+                if did not in dn:
+                    continue                      # equipamento apagado que ficou no mapa: não é problema de rede
                 if s.get("state") == "down":
                     down.append({"id": f"avail:{did}", "source": "avail", "source_label": "Disponibilidade", "severity": "high",
                                  "title": f"{(dn.get(did) or {}).get('name', did)} sem resposta ao ping", "device_id": did,
@@ -20405,19 +20440,14 @@ async def _ops_build(p: dict, u: dict) -> dict:
             out.setdefault("avail_down", {})[w["id"]] = down
 
     # equipamentos (blocos)
+    block_devs: Dict[str, dict] = {}
     for w in ws:
         if w["type"] != "devices":
             continue
         o = w["opts"]
-        if o.get("source") == "avail":
-            ids = avail_ids(o.get("avail_maps"))
-        elif o.get("source") == "ids":
-            ids = set(o.get("device_ids") or [])
-        else:
-            ids = tag_dev_ids
-        rows = [d for d in devs if d["id"] in ids] if o.get("source") != "avail" else \
-            await db.devices.find({"id": {"$in": list(ids)}}, {"_id": 0, "id": 1, "name": 1, "host": 1, "device_type": 1, "status": 1,
-                                                                "latency_ms": 1, "description": 1}).to_list(2000)
+        ids = await _ops_device_ids(u, o, tag, avail_ids)
+        rows = await db.devices.find({"id": {"$in": list(ids)}}, {"_id": 0, "id": 1, "name": 1, "host": 1, "device_type": 1, "status": 1,
+                                                                   "latency_ms": 1, "description": 1}).to_list(5000)
         tiles = []
         for d in rows:
             s = astat.get(d["id"]) or {}
@@ -20426,6 +20456,7 @@ async def _ops_build(p: dict, u: dict) -> dict:
                           "state": "online" if state in ("up", "online") else "offline" if state in ("down", "offline") else state,
                           "ms": s.get("ms") if s.get("ms") is not None else d.get("latency_ms"), "loss": s.get("loss")})
         out.setdefault("devices", {})[w["id"]] = sorted(tiles, key=lambda t: (t["state"] == "online", t["name"].lower()))
+        block_devs.update({t["id"]: t for t in tiles})
 
     # tráfego: valor atual para indicadores; série vem por bloco
     for w in ws:
@@ -20438,9 +20469,14 @@ async def _ops_build(p: dict, u: dict) -> dict:
     # indicadores
     if kpi_items:
         all_avail = avail_ids([]) if maps else set()
+        if all_avail:
+            all_avail = {d["id"] async for d in db.devices.find({"id": {"$in": list(all_avail)}}, {"_id": 0, "id": 1})}
         k = {}
         if "devices" in kpi_items:
-            k["devices"] = {"online": sum(1 for d in devs if d.get("status") == "online"), "total": len(devs)}
+            if block_devs:            # o indicador acompanha os equipamentos escolhidos nos blocos
+                k["devices"] = {"online": sum(1 for t in block_devs.values() if t["state"] == "online"), "total": len(block_devs)}
+            else:
+                k["devices"] = {"online": sum(1 for d in devs if d.get("status") == "online"), "total": len(devs)}
         if "incidents" in kpi_items:
             inc = out.get("incidents") or []
             k["incidents"] = {"total": len(inc), "by_sev": {s: sum(1 for r in inc if r.get("severity") == s) for s in inc_rank}}
