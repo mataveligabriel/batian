@@ -20181,8 +20181,8 @@ async def ops_list(user: dict = Depends(get_current_user)):
 async def ops_create(body: dict, user: dict = Depends(get_current_user)):
     _no_viewer(user)
     try:
-        p = opsmod.clean_panel({"widgets": [{"type": "kpis", "w": 12}, {"type": "devices", "w": 8}, {"type": "incidents", "w": 4},
-                                            {"type": "pons", "w": 6}, {"type": "olts", "w": 6}, {"type": "bng", "w": 12}], **(body or {})})
+        p = opsmod.clean_panel({"widgets": [{"type": "kpis", "w": 12}, {"type": "incidents", "w": 6},
+                                            {"type": "pons", "w": 6}, {"type": "olts", "w": 6}, {"type": "bng", "w": 6}], **(body or {})})
     except opsmod.PanelError as e:
         raise HTTPException(400, str(e))
     now = datetime.now(timezone.utc).isoformat()
@@ -20466,6 +20466,24 @@ async def _ops_build(p: dict, u: dict) -> dict:
             out.setdefault("traffic_now", {})[w["id"]] = {"live": _ops_live_traffic(dw) if dw else None,
                                                            "title": (dw or {}).get("title") or (dw or {}).get("if_name") or "", "missing": not dw}
 
+    # filtro de equipamentos por bloco (OLTs, PONs, BNG, incidentes): só o que foi escolhido no bloco
+    first_by: Dict[str, str] = {}
+    for w in ws:
+        o = w["opts"]
+        if w["type"] not in ("olts", "pons", "bng", "incidents") or not (o.get("tags") or o.get("include_ids")):
+            continue
+        ids = await _ops_device_ids(u, {**o, "source": "tags"}, "", None)
+        key = {"olts": "olts", "pons": "pons", "bng": "bngs", "incidents": "incidents"}[w["type"]]
+        field = "olt_id" if w["type"] == "pons" else "device_id" if w["type"] == "incidents" else "id"
+        out.setdefault(f"{key}_by", {})[w["id"]] = [x for x in out.get(key) or [] if x.get(field) in ids]
+        if w["type"] == "incidents":
+            out.setdefault("avail_down", {})[w["id"]] = [x for x in (out.get("avail_down") or {}).get(w["id"], []) if x.get("device_id") in ids]
+        first_by.setdefault(key, w["id"])
+    pick = lambda key: (out.get(f"{key}_by") or {}).get(first_by.get(key), out.get(key) or []) if key in first_by else (out.get(key) or [])   # noqa: E731
+    olts, pons, bngs = pick("olts"), pick("pons"), pick("bngs")
+    if "incidents" in first_by:
+        out["kpi_incidents"] = pick("incidents")
+
     # indicadores
     if kpi_items:
         all_avail = avail_ids([]) if maps else set()
@@ -20478,7 +20496,7 @@ async def _ops_build(p: dict, u: dict) -> dict:
             else:
                 k["devices"] = {"online": sum(1 for d in devs if d.get("status") == "online"), "total": len(devs)}
         if "incidents" in kpi_items:
-            inc = out.get("incidents") or []
+            inc = out.get("kpi_incidents") or out.get("incidents") or []
             k["incidents"] = {"total": len(inc), "by_sev": {s: sum(1 for r in inc if r.get("severity") == s) for s in inc_rank}}
         if "onus" in kpi_items:
             k["onus"] = {"online": sum(o["online"] for o in olts), "total": sum(o["total"] for o in olts), "olts": len(olts)}

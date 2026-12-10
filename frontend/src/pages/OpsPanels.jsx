@@ -109,7 +109,7 @@ function DevicesSelector({ o, set, panelTag }) {
   );
 }
 
-function WidgetEditor({ w, meta, onChange, onUp, onDown, onDel, panelTag }) {
+function WidgetEditor({ w, meta, onChange, onUp, onDown, onDel, panelTag, devTags = [] }) {
   const o = w.opts || {};
   const set = (k, v) => onChange({ ...w, opts: { ...o, [k]: v } });
   return (
@@ -152,6 +152,13 @@ function WidgetEditor({ w, meta, onChange, onUp, onDown, onDel, panelTag }) {
         <div><label className={lbl}>Período</label><select value={o.minutes || 1440} onChange={e => set("minutes", Number(e.target.value))} className={`${sel} w-full`}>
           {[[60, "1 hora"], [360, "6 horas"], [1440, "24 horas"], [10080, "7 dias"]].map(([v, l]) => <option key={v} value={v}>{l}</option>)}</select></div></div>}
       {["bng", "olts", "pons"].includes(w.type) && <label className="flex items-center gap-2 text-sm text-slate-300"><Switch checked={!!o.only_alarms} onCheckedChange={v => set("only_alarms", v)} />Mostrar só o que está com problema</label>}
+      {["bng", "olts", "pons", "incidents"].includes(w.type) && <div className="rounded-lg border border-line/70 p-2 space-y-1">
+        <div className="flex flex-wrap items-center gap-2">
+          <span className="text-xs text-slate-300">{w.type === "bng" ? "Quais BNGs" : w.type === "incidents" ? "Incidentes só destes equipamentos" : "Quais OLTs"} (nada escolhido = todos{panelTag ? ` da operação ${panelTag}` : ""})</span>
+          {devTags.length > 0 && <Button type="button" size="sm" variant="ghost" className="h-7 text-brand-soft" onClick={() => onChange({ ...w, opts: { ...o, tags: devTags } })}>usar as tags do bloco Equipamentos</Button>}
+        </div>
+        <DevicesSelector o={{ ...o, source: "tags" }} panelTag="" set={(patch) => { const { source, ...rest } = patch; onChange({ ...w, opts: { ...o, ...rest } }); }} />
+      </div>}
     </div>
   );
 }
@@ -251,7 +258,7 @@ export default function OpsPanels() {
             <div><label className={lbl}>Atualizar (s)</label><Input type="number" value={draft.refresh_sec} onChange={e => setDraft({ ...draft, refresh_sec: Number(e.target.value) })} className="bg-sunken border-line h-9" /></div>
           </div>
         </div>
-        {draft.widgets.map((w, i) => <WidgetEditor key={w.id} w={w} meta={meta} panelTag={draft.tag} onChange={nw => setDraft({ ...draft, widgets: draft.widgets.map((x, j) => (j === i ? nw : x)) })}
+        {draft.widgets.map((w, i) => <WidgetEditor key={w.id} w={w} meta={meta} panelTag={draft.tag} devTags={[...new Set(draft.widgets.filter(x => x.type === "devices").flatMap(x => x.opts?.tags || []))]} onChange={nw => setDraft({ ...draft, widgets: draft.widgets.map((x, j) => (j === i ? nw : x)) })}
           onUp={() => mv(i, -1)} onDown={() => mv(i, 1)} onDel={() => setDraft({ ...draft, widgets: draft.widgets.filter((_, j) => j !== i) })} />)}
         <div className="flex flex-wrap items-center gap-2">
           <span className="text-sm text-slate-400">Colocar bloco:</span>

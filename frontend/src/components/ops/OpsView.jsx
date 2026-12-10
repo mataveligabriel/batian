@@ -74,12 +74,15 @@ function Kpis({ w, d }) {
   );
 }
 
+const mine = (d, key, w) => ((d[`${key}_by`] || {})[w.id] ?? d[key] ?? []);
+
 function Bng({ w, d }) {
-  const list = (d.bngs || []).filter(b => !w.opts.only_alarms || b.error);
-  const total = (d.bngs || []).reduce((a, b) => a + (b.total || 0), 0);
+  const all = mine(d, "bngs", w);
+  const list = all.filter(b => !w.opts.only_alarms || b.error);
+  const total = all.reduce((a, b) => a + (b.total || 0), 0);
   return (
     <Block w={w} icon={Users} title="Clientes no BNG" right={`${n(total)} no total`} testid="ops-bng">
-      {!d.bngs?.length ? <Empty>Nenhum BNG cadastrado em Rede de Acesso → BNGs e CGNATs.</Empty> :
+      {!all.length ? <Empty>Nenhum BNG cadastrado em Rede de Acesso → BNGs e CGNATs.</Empty> :
         <div className="grid gap-3" style={{ gridTemplateColumns: "repeat(auto-fit, minmax(12rem, 1fr))" }}>
           {list.map(b => (
             <div key={b.id} className="rounded-xl border border-line p-3 min-w-0">
@@ -95,9 +98,10 @@ function Bng({ w, d }) {
 }
 
 function Olts({ w, d }) {
-  const list = (d.olts || []).filter(o => !w.opts.only_alarms || o.alarms || o.offline);
+  const all = mine(d, "olts", w);
+  const list = all.filter(o => !w.opts.only_alarms || o.alarms || o.offline);
   return (
-    <Block w={w} icon={Radio} title="ONUs por OLT" right={`${n((d.olts || []).reduce((a, o) => a + o.online, 0))} online`} testid="ops-olts">
+    <Block w={w} icon={Radio} title="ONUs por OLT" right={`${n(all.reduce((a, o) => a + o.online, 0))} online`} testid="ops-olts">
       {!list.length ? <Empty>Nenhuma OLT monitorada nesta operação.</Empty> :
         <div className="space-y-2.5">{list.map(o => {
           const p = o.total ? (o.online / o.total) * 100 : 0;
@@ -114,7 +118,7 @@ function Olts({ w, d }) {
 
 const CAUSE = { fibra: "text-red-300 border-red-500/50 bg-red-500/10", energia: "text-amber-200 border-amber-500/50 bg-amber-500/10", misto: "text-orange-300 border-orange-500/40 bg-orange-500/10" };
 function Pons({ w, d }) {
-  const list = (d.pons || []).filter(p => !w.opts.only_alarms || p.mass);
+  const list = mine(d, "pons", w).filter(p => !w.opts.only_alarms || p.mass);
   const mass = list.filter(p => p.mass).length;
   return (
     <Block w={w} icon={Zap} title="PONs com queda" right={mass ? `${mass} em queda em massa` : "nenhuma queda em massa"} testid="ops-pons">
@@ -140,7 +144,7 @@ function Incidents({ w, d }) {
   const [sev, setSev] = useState("");
   const minR = SEV_ORDER.length - 1 - SEV_ORDER.indexOf(o.min_severity || "info");
   const rows = useMemo(() => {
-    const base = (d.incidents || []).filter(r => !o.sources?.length || o.sources.includes(r.source));
+    const base = mine(d, "incidents", w).filter(r => !o.sources?.length || o.sources.includes(r.source));
     return [...base, ...((d.avail_down || {})[w.id] || [])]
       .filter(r => SEV_ORDER.length - 1 - SEV_ORDER.indexOf(r.severity) >= minR)
       .sort((a, b) => SEV_ORDER.indexOf(a.severity) - SEV_ORDER.indexOf(b.severity) || String(a.created_at).localeCompare(String(b.created_at)));

@@ -49,26 +49,31 @@ def clean_widget(w: dict) -> dict:
             opts["traffic"] = {"dashboard_id": str((o.get("traffic") or {}).get("dashboard_id") or "")[:64],
                                "widget_id": str((o.get("traffic") or {}).get("widget_id") or "")[:64],
                                "label": str((o.get("traffic") or {}).get("label") or "Tráfego")[:40]}
-    elif t in ("incidents",):
+    if t in ("incidents",):
         opts["sources"] = [str(s)[:20] for s in (o.get("sources") or [])][:20]        # vazio = todas
         opts["min_severity"] = o.get("min_severity") if o.get("min_severity") in ("info", "low", "medium", "high", "critical") else "info"
         opts["avail"] = o.get("avail", True) is not False                              # junta o que está fora no mapa de disponibilidade
         opts["limit"] = max(5, min(200, int(o.get("limit") or 50)))
-    elif t == "devices":
+    if t == "devices":
         opts["source"] = o.get("source") if o.get("source") in ("tags", "tag", "avail", "ids") else "tags"
         opts["tags"] = [str(x).strip()[:40] for x in (o.get("tags") or []) if str(x).strip()][:30]
         opts["device_ids"] = _ids(o.get("device_ids"), 2000)
         opts["exclude_ids"] = _ids(o.get("exclude_ids"), 5000)       # tirados da seleção (em massa)
         opts["include_ids"] = _ids(o.get("include_ids"), 2000)       # colocados a mais, fora das tags/mapas
         opts["group_by_type"] = o.get("group_by_type", True) is not False
-    elif t == "traffic":
+    if t == "traffic":
         opts["dashboard_id"] = str(o.get("dashboard_id") or "")[:64]
         opts["widget_id"] = str(o.get("widget_id") or "")[:64]
         opts["minutes"] = int(o.get("minutes") or 1440) if int(o.get("minutes") or 1440) in (60, 360, 1440, 10080) else 1440
         if not opts["dashboard_id"] or not opts["widget_id"]:
             raise PanelError("Escolha o dashboard e o gráfico de tráfego")
-    elif t in ("bng", "olts", "pons"):
+    if t in ("bng", "olts", "pons"):
         opts["only_alarms"] = bool(o.get("only_alarms"))
+    if t in ("bng", "olts", "pons", "incidents"):
+        # filtro de equipamentos do bloco (tags do BastiON + tirados/colocados); vazio = todos os da operação do painel
+        opts["tags"] = [str(x).strip()[:40] for x in (o.get("tags") or []) if str(x).strip()][:30]
+        opts["exclude_ids"] = _ids(o.get("exclude_ids"), 5000)
+        opts["include_ids"] = _ids(o.get("include_ids"), 2000)
     if t in ("incidents", "devices", "kpis"):
         opts["avail_maps"] = _ids(o.get("avail_maps"), 50)                             # mapas de disponibilidade (vazio = todos)
     return {"id": str(w.get("id") or uuid.uuid4().hex[:10])[:20], "type": t, "title": str(w.get("title") or "").strip()[:60],
