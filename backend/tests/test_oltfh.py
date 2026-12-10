@@ -78,3 +78,11 @@ def test_optic_full_an5516():
          "RECV POWER   : -25.68     (Dbm)\nOLT RECV POWER : -30.96   (Dbm)\n")
     o = f.parse_optic_full(t)
     assert (o["onu_rx"], o["onu_tx"], o["olt_rx"]) == (-25.68, 2.22, -30.96) and f.parse_optic(t) == -25.68
+
+
+def test_last_on_and_off_time():
+    t = ("SLOT PON ONU LAST_OFF_TIME LAST_ON_TIME\n"
+         "1    1   1   Last Off Time = 2024-08-12 02:47:36,Last On Time = 2024-08-11 14:35:56.\n"
+         "1    1   2   Last Off Time = 2025-08-18 06:52:18,Last On Time = 2025-08-18 05:11:44.\n")
+    r = f.parse_last_off(t)
+    assert r[(1, 1, 1)]["off"].year == 2024 and r[(1, 1, 2)]["on"].hour == 5 and len(r) == 2

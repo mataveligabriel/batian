@@ -327,5 +327,20 @@ def parse_optic_full(text: str) -> dict:
     return {k: v for k, v in out.items() if v is not None and (k not in ("onu_rx", "onu_tx", "olt_rx") or -50 < v < 10)}
 
 
+def parse_last_off(text: str) -> Dict[tuple, dict]:
+    """show onu_last_on_and_off_time slot S pon P [onu O] (AN5516):
+    '1 1 1 Last Off Time = 2024-08-12 02:47:36,Last On Time = 2024-08-11 14:35:56.' -> {(1,1,1): {off, on}}."""
+    from datetime import datetime as _dt
+    out = {}
+    for m in re.finditer(r"(?im)^\s*(\d{1,2})\s+(\d{1,2})\s+(\d{1,3})\s+Last\s+Off\s+Time\s*=\s*([\d-]+\s+[\d:]+)\s*,\s*Last\s+On\s+Time\s*=\s*([\d-]+\s+[\d:]+)", text or ""):
+        def dt(v):
+            try:
+                return _dt.strptime(v.strip(), "%Y-%m-%d %H:%M:%S")
+            except ValueError:
+                return None
+        out[(int(m.group(1)), int(m.group(2)), int(m.group(3)))] = {"off": dt(m.group(4)), "on": dt(m.group(5))}
+    return out
+
+
 def free_onu_id(used: List[int]) -> Optional[int]:
     return next((i for i in range(1, 129) if i not in set(used)), None)

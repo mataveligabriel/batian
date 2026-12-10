@@ -2487,9 +2487,7 @@ async def oltgen_offline_scan(body: OltCleanScanIn, user: dict = Depends(get_cur
     _no_viewer(user)
     dev = await _get_device_for(user, body.device_id)
     vt = dev.get("device_type") or ""
-    if vt == "fiberhome":
-        raise HTTPException(status_code=400, detail="A limpeza de ONUs off ainda não está disponível para FiberHome (falta confirmar como a OLT mostra a hora da queda)")
-    if vt not in ("zte", "huawei"):
+    if vt not in ("zte", "huawei", "fiberhome"):
         raise HTTPException(status_code=400, detail="Esse equipamento não está cadastrado como OLT ZTE ou Huawei")
     if any(j["device_id"] == dev["id"] and j["state"] == "running" for j in OLT_CLEAN_JOBS.values()):
         raise HTTPException(status_code=409, detail="Já tem uma varredura ou limpeza rodando nessa OLT")
@@ -2497,6 +2495,8 @@ async def oltgen_offline_scan(body: OltCleanScanIn, user: dict = Depends(get_cur
     days = max(1, min(3650, body.days))
     if vt == "huawei":
         asyncio.create_task(_hw_offline_scan(j, dev, days, [p for p in body.pons if re.fullmatch(r"\d{1,2}/\d{1,2}/\d{1,3}", p)]))
+    elif vt == "fiberhome":
+        asyncio.create_task(_fh_offline_scan(j, dev, days, [p for p in body.pons if re.fullmatch(r"\d{1,2}/\d{1,2}", p)]))
     else:
         asyncio.create_task(_olt_offline_scan(j, dev, days, [p for p in body.pons if re.fullmatch(r"\d{1,2}/\d{1,2}", p)]))
     return _job_out(j)
@@ -2596,6 +2596,7 @@ async def oltgen_offline_remove(body: OltCleanRemoveIn, user: dict = Depends(get
         raise HTTPException(status_code=409, detail="Essa varredura tem mais de 1 hora — rode a busca de novo antes de remover")
     by_key = {(o["slot"], o["pon"], o["onu"]): o for o in scan.get("onus") or []}
     hw = scan.get("platform") == "huawei"
+    fhp = scan.get("platform") == "fiberhome"
     picked = []
     for it in body.items:
         try:
@@ -2619,7 +2620,7 @@ async def oltgen_offline_remove(body: OltCleanRemoveIn, user: dict = Depends(get
 
     async def run():
         async with lock:
-            await (_hw_offline_remove if hw else _olt_offline_remove)(j, dev, user, scan, picked)
+            await (_hw_offline_remove if hw else _fh_offline_remove if fhp else _olt_offline_remove)(j, dev, user, scan, picked)
     asyncio.create_task(run())
     return _job_out(j)
 
@@ -2942,6 +2943,113 @@ async def _hw_offline_scan(j: dict, dev: dict, days: int, only_pons: List[str]):
                  sample=(j.get("_last") or {}) if res and all(r["days"] is None for r in res) else None)
     except Exception as e:
         j.update(state="error", error=f"{e}"[:300] or type(e).__name__, diag=j.get("_last"))
+
+
+async def _fh_offline_scan(j: dict, dev: dict, days: int, only_pons: List[str]):
+    """FiberHome AN5516: ONUs com OST=dn no show authorization e a hora da última queda pelo
+    `show onu_last_on_and_off_time` (por PON; se a OLT não aceitar sem a ONU, uma a uma). Só leitura."""
+    try:
+        res, total = [], 0
+        async with _FhSess(dev, j) as s:
+            pons = await s.pons()
+            if only_pons:
+                want = {tuple(int(x) for x in p.split("/")) for p in only_pons}
+                pons = [p for p in pons if p in want]
+            await s.cd_onu(_gpon_rt["fhdir"].get(dev["id"], ""))
+            j.update(total=len(pons), done=0, platform="fiberhome")
+            per_onu = False
+            for i, (sl, pn) in enumerate(pons, 1):
+                j.update(step=f"ONUs da PON {sl}/{pn}", done=i)
+                auth = oltfh.parse_auth(await s.run(f"show authorization slot {sl} pon {pn}", timeout=90), sl, pn)
+                total += len(auth)
+                offs = [a for a in auth if a["off"]]
+                if not offs:
+                    continue
+                why = oltfh.parse_onu_state(await s.run(f"show onu_state slot {sl} pon {pn}", timeout=90))
+                times = {} if per_onu else oltfh.parse_last_off(await s.run(f"show onu_last_on_and_off_time slot {sl} pon {pn}", timeout=120))
+                if not times and not per_onu:
+                    per_onu = True                       # firmware que só aceita com a ONU: daqui em diante, uma a uma
+                for k_, a in enumerate(offs[:OLT_CLEAN_MAX], 1):
+                    if (sl, pn, a["onu"]) not in times:
+                        j.update(step=f"PON {sl}/{pn}: última queda da ONU {a['onu']} ({k_}/{len(offs)})")
+                        times.update(oltfh.parse_last_off(await s.run(f"show onu_last_on_and_off_time slot {sl} pon {pn} onu {a['onu']}", timeout=60)))
+                    t = times.get((sl, pn, a["onu"])) or {}
+                    res.append({**a, "t": t, "cause": why.get(a["onu"], "")})
+        now = now_brt()
+        out = []
+        for a in res:
+            last = a["t"].get("off")
+            off_days = round((now - last).total_seconds() / 86400, 1) if last else None
+            out.append({"slot": a["slot"], "pon": a["pon"], "onu": a["onu"], "off": True, "sn": a["sn"], "type": a.get("type") or "",
+                        "name": "", "description": "", "phase": a.get("cause") or "dn", "cause": a.get("cause") or "",
+                        "last_down": last.strftime("%Y-%m-%d %H:%M:%S") if last else None, "days": off_days,
+                        "eligible": off_days is not None and off_days >= days})
+        out.sort(key=lambda r: (-(r["days"] if r["days"] is not None else -1), r["slot"], r["pon"], r["onu"]))
+        j.update(state="done", step="", onus=out, days=days, eligible=sum(1 for r in out if r["eligible"]), onus_total=total,
+                 pons=len(pons), platform="fiberhome", ended_at=datetime.now(timezone.utc).isoformat(),
+                 sample=(j.get("_last") or {}) if out and all(r["days"] is None for r in out) else None)
+    except Exception as e:
+        j.update(state="error", error=f"{e}"[:300] or type(e).__name__, diag=j.get("_last"))
+
+
+async def _fh_offline_remove(j: dict, dev: dict, user: dict, scan: dict, picked: List[dict]):
+    """Confere cada ONU de novo (ainda dn e com o mesmo serial), guarda os dados e tira da whitelist (pelo serial)."""
+    keep, skipped = [], []
+    try:
+        async with _FhSess(dev, j) as s:
+            await s.cd_onu(_gpon_rt["fhdir"].get(dev["id"], ""))
+            d = s.dir
+            cache: Dict[tuple, dict] = {}
+            for i, o in enumerate(picked, 1):
+                j.update(step=f"conferindo slot {o['slot']} pon {o['pon']} onu {o['onu']}", done=i)
+                if (o["slot"], o["pon"]) not in cache:
+                    cache[(o["slot"], o["pon"])] = {a["onu"]: a for a in oltfh.parse_auth(
+                        await s.run(f"show authorization slot {o['slot']} pon {o['pon']}", timeout=90), o["slot"], o["pon"])}
+                a = cache[(o["slot"], o["pon"])].get(o["onu"])
+                if not a:
+                    skipped.append({**o, "why": "não está mais autorizada"})
+                    continue
+                if not a["off"]:
+                    skipped.append({**o, "why": "agora está online"})
+                    continue
+                if o.get("sn") and a["sn"] != o["sn"]:
+                    skipped.append({**o, "why": f"serial mudou ({a['sn']})"})
+                    continue
+                keep.append({**o, "sn": a["sn"], "type": a.get("type") or o.get("type") or ""})
+        if not keep:
+            j.update(state="done", step="", removed=[], skipped=skipped, ok=True)
+            return
+        now = datetime.now(timezone.utc).isoformat()
+        await db.olt_removed_onus.insert_many([{"id": os.urandom(8).hex(), "owner_id": user["id"], "device_id": dev["id"],
+                                                "device_name": dev["name"], "at": now, "by": user.get("email", ""), "batch": j["id"],
+                                                **{k: o.get(k) for k in ("slot", "pon", "onu", "sn", "name", "description", "type", "days", "last_down")},
+                                                "config": f"slot {o['slot']} pon {o['pon']} onu {o['onu']} sn {o['sn']} type {o.get('type') or '?'}"} for o in keep])
+        removed, ok_all, failed = [], True, None
+        for n in range(0, len(keep), 64):                # o script aceita até 64 por vez
+            part = keep[n:n + 64]
+            j.update(step=f"removendo {n + 1}–{n + len(part)} de {len(keep)} e gravando")
+            sc = oltfh.onu_remove_script({"items": part, "dir": d, "write": True, "comments": False})["script"]
+            r = await _olt_run_script(dev, sc)
+            await db.sessions.insert_one({"id": os.urandom(8).hex(), "user_id": user["id"], "user_email": user["email"],
+                                          "device_id": dev["id"], "device_name": dev["name"], "kind": "batch",
+                                          "started_at": j["started_at"], "ended_at": datetime.now(timezone.utc).isoformat(),
+                                          "duration_seconds": int(time.time() - j["_t"]),
+                                          "commands": [x["command"] for x in r["steps"]], "oltgen": "offline-clean", "ok": r["ok"]})
+            okset = {(int(m.group(1)), int(m.group(2)), int(m.group(3))) for x in r["steps"] if x["ok"]
+                     for m in [re.search(r"action delete slot (\d+) pon (\d+) onu (\d+)", x["command"])] if m}
+            removed += [o for o in part if (o["slot"], o["pon"], o["onu"]) in okset]
+            if not r["ok"]:
+                ok_all, failed = False, r.get("failed")
+                break
+        if not ok_all:
+            gone = {(o["slot"], o["pon"], o["onu"]) for o in removed}
+            await db.olt_removed_onus.delete_many({"batch": j["id"], "$or": [
+                {"slot": o["slot"], "pon": o["pon"], "onu": o["onu"]} for o in keep if (o["slot"], o["pon"], o["onu"]) not in gone] or [{"_never": 1}]})
+        logger.info("Limpeza de ONUs off (FiberHome) por %s em %s: %d removidas, %d puladas", user.get("email"), dev["name"], len(removed), len(skipped))
+        j.update(state="done", step="", ok=ok_all, failed=failed, saved=ok_all,
+                 removed=[{k: o.get(k) for k in ("slot", "pon", "onu", "sn", "name")} for o in removed], skipped=skipped)
+    except Exception as e:
+        j.update(state="error", error=f"{e}"[:300] or type(e).__name__, skipped=skipped, diag=j.get("_last"))
 
 
 async def _hw_offline_remove(j: dict, dev: dict, user: dict, scan: dict, picked: List[dict]):

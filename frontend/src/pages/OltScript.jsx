@@ -915,8 +915,8 @@ function RemovedList({ deviceId, refresh }) {
 }
 
 function OnuClean({ devices, vendor = "zte" }) {
-  const hw = vendor === "huawei";
-  const ckey = CLEAN_KEY + (hw ? "_hw" : "");
+  const hw = vendor === "huawei", fhv = vendor === "fiberhome";
+  const ckey = CLEAN_KEY + (hw ? "_hw" : fhv ? "_fh" : "");
   const saved = (() => { try { return JSON.parse(localStorage.getItem(ckey) || "{}"); } catch { return {}; } })();
   const [devId, setDevId] = useState(saved.devId || "");
   const [days, setDays] = useState(saved.days || 15);
@@ -1034,7 +1034,7 @@ function OnuClean({ devices, vendor = "zte" }) {
 
           <div className="rounded-md border border-red-500/40 bg-red-500/5 p-3 space-y-2">
             <div className="flex items-start gap-2 text-xs text-red-200"><AlertTriangle className="w-4 h-4 shrink-0" />
-              <span>Remove <b>{nSel}</b> ONU(s) da OLT ({hw ? <><span className="font-mono">undo service-port</span>, <span className="font-mono">ont delete</span> e <span className="font-mono">save</span></> : <><span className="font-mono">no onu</span> e <span className="font-mono">write</span></>}). Antes, o BastiON confere cada uma de novo: se voltou a ficar online ou o serial mudou, ela é pulada. A configuração de cada ONU removida fica guardada.</span></div>
+              <span>Remove <b>{nSel}</b> ONU(s) da OLT ({hw ? <><span className="font-mono">undo service-port</span>, <span className="font-mono">ont delete</span> e <span className="font-mono">save</span></> : fhv ? <><span className="font-mono">set whitelist … action delete</span> e <span className="font-mono">save</span></> : <><span className="font-mono">no onu</span> e <span className="font-mono">write</span></>}). Antes, o BastiON confere cada uma de novo: se voltou a ficar online ou o serial mudou, ela é pulada. A configuração de cada ONU removida fica guardada.</span></div>
             <div className="flex flex-wrap gap-2 items-center">
               <Input value={confirmTxt} onChange={e => setConfirmTxt(e.target.value)} placeholder="digite REMOVER" className={`${inp} w-44`} data-testid="clean-confirm-txt" />
               <Button onClick={remove} disabled={!nSel || confirmTxt.trim().toUpperCase() !== "REMOVER" || running}
@@ -1046,7 +1046,7 @@ function OnuClean({ devices, vendor = "zte" }) {
             {rm?.state === "done" && (
               <div className="text-sm space-y-1" data-testid="clean-done">
                 <div className={rm.ok ? "text-emerald-300" : "text-red-300"}>{rm.ok ? <CheckCircle2 className="w-4 h-4 inline mr-1" /> : <XCircle className="w-4 h-4 inline mr-1" />}
-                  {rm.removed.length} removida(s){rm.saved ? ` e configuração gravada (${hw ? "save" : "write"})` : ""}{rm.failed ? ` — parou em "${rm.failed.command}"` : ""}</div>
+                  {rm.removed.length} removida(s){rm.saved ? ` e configuração gravada (${hw || fhv ? "save" : "write"})` : ""}{rm.failed ? ` — parou em "${rm.failed.command}"` : ""}</div>
                 {rm.skipped?.length > 0 && <div className="text-xs text-amber-300">Puladas: {rm.skipped.map(x => `${ponLabel(x)} (${x.why})`).join(", ")}</div>}
                 {rm.failed?.output && <pre className="text-[11px] text-slate-400 bg-sunken p-2 rounded max-h-40 overflow-auto whitespace-pre-wrap">{rm.failed.output}</pre>}
               </div>
@@ -1693,18 +1693,6 @@ function FhRemove({ devices }) {
   );
 }
 
-function FhNoClean() {
-  return (
-    <div className="p-4 md:p-6 max-w-3xl" data-testid="fh-noclean">
-      <Card className="bg-surface border-line p-5 text-sm text-slate-300 space-y-2">
-        <div className="flex items-center gap-2 text-slate-100 font-medium"><AlertTriangle className="w-4 h-4 text-amber-300" />Limpeza de ONUs off ainda não disponível para FiberHome</div>
-        <p>Para remover em massa com segurança o BastiON precisa saber há quantos dias cada ONU caiu, e isso muda entre firmwares da AN5516. Quando tiver uma OLT FiberHome cadastrada, me mande a saída do comando de última queda da sua versão que eu completo.</p>
-        <p className="text-slate-400">Enquanto isso: o estado das ONUs (online/offline) e as quedas em massa já aparecem no <b>GPON</b>, e dá para desautorizar na aba ao lado.</p>
-      </Card>
-    </div>
-  );
-}
-
 export default function OltScript() {
   const [view, setView] = useState(() => { try { return localStorage.getItem("bastion_oltgen_view") || "olt"; } catch { return "olt"; } });
   const [vendor, setVendor] = useState(() => { try { return localStorage.getItem("bastion_oltgen_vendor") || "zte"; } catch { return "zte"; } });
@@ -1745,7 +1733,7 @@ export default function OltScript() {
           ))}
         </div>
       </div>
-      {view === "mig" ? <OltMigration devices={all} /> : fh ? (view === "olt" ? <FhActivation devices={devices} /> : view === "rm" ? <FhRemove devices={devices} /> : view === "off" ? <FhNoClean /> : <FhAuthorize devices={devices} />)
+      {view === "mig" ? <OltMigration devices={all} /> : fh ? (view === "olt" ? <FhActivation devices={devices} /> : view === "rm" ? <FhRemove devices={devices} /> : view === "off" ? <OnuClean key="fh" devices={devices} vendor="fiberhome" /> : <FhAuthorize devices={devices} />)
         : hw ? (view === "olt" ? <HwActivation devices={devices} models={hwModels} /> : view === "rm" ? <HwRemove devices={devices} />
         : view === "off" ? <OnuClean key="hw" devices={devices} vendor="huawei" /> : <HwAuthorize devices={devices} />)
         : (view === "olt" ? <OltActivation /> : view === "rm" ? <OnuRemove meta={meta} devices={devices} /> : view === "off" ? <OnuClean key="zte" devices={devices} /> : <OnuAuthorize meta={meta} devices={devices} />)}
