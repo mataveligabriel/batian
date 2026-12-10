@@ -17,6 +17,8 @@ import TrafficEng from "@/pages/TrafficEng";
 import PublicLookingGlass from "@/pages/PublicLookingGlass";
 import TvMaps from "@/pages/TvMaps";
 import AvailPublic from "@/pages/AvailPublic";
+import OpsPublic from "@/pages/OpsPublic";
+import OpsPanels from "@/pages/OpsPanels";
 import Rpki from "@/pages/Rpki";
 import Rdp from "@/pages/Rdp";
 import Agents from "@/pages/Agents";
@@ -78,6 +80,8 @@ function App() {
   if (tv) return <TvMaps token={tv[1]} />;
   const disp = window.location.pathname.match(/^\/disp\/([\w-]{20,100})\/?$/);   // mapa de disponibilidade sem login
   if (disp) return <AvailPublic token={disp[1]} />;
+  const ops = window.location.pathname.match(/^\/ops\/([\w-]{20,100})\/?$/);   // painel de operação sem login
+  if (ops) return <OpsPublic token={ops[1]} />;
   return (
     <AuthProvider>
       <BrowserRouter>
@@ -92,6 +96,7 @@ function App() {
             <Route path="/logs" element={<Logs />} />
             <Route path="/probes" element={<Probes />} />
             <Route path="/cameras" element={<Cameras />} />
+            <Route path="/paineis" element={<OpsPanels />} />
             <Route path="/sla" element={<Sla />} />
             <Route path="/maint" element={<Maint />} />
             <Route path="/bgp-monitor" element={<Bgp />} />

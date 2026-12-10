@@ -122,6 +122,7 @@ import botnet
 import webpush
 import sharing
 import mailer
+import opspanel as opsmod
 import netanalysis
 import mplscli
 import netreport
@@ -279,6 +280,7 @@ async def startup():
     _bg_tasks.append(asyncio.create_task(_sftp_loop()))
     _bg_tasks.append(asyncio.create_task(_gpon_loop()))
     _bg_tasks.append(asyncio.create_task(_cam_bg_loop()))
+    _bg_tasks.append(asyncio.create_task(_bng_stats_loop()))
     _bg_tasks.append(asyncio.create_task(_siem_loop()))
     _bg_tasks.append(asyncio.create_task(_ti_loop()))
     _bg_tasks.append(asyncio.create_task(_cert_loop()))
@@ -20097,6 +20099,363 @@ async def camera_model_delete(_: dict = Depends(require_admin)):
     _cam_mgr.restart_all()
     await _cam_sync()
     return {"ok": True, "detector": "hog"}
+
+
+# =====================================================================================
+# Painéis de operação (NOC): blocos com BNG, OLTs/PONs, incidentes, disponibilidade, equipamentos e tráfego
+# =====================================================================================
+async def _bng_count_one(dev: dict) -> dict:
+    vendor = (dev.get("device_type") or "").lower()
+    cmds = opsmod.BNG_COUNT_CMDS.get(vendor) or opsmod.BNG_COUNT_CMDS["huawei"]
+    last = ""
+    for c in cmds:
+        out = (await asyncio.wait_for(_bng_run(dev, [c], timeout=200), 240))[0]
+        last = out
+        r = opsmod.parse_bng_count(vendor, out)
+        if r:
+            return {**r, "cmd": c}
+    raise RuntimeError("não achei o total de usuários na resposta: " + re.sub(r"\s+", " ", last.strip())[-160:])
+
+
+async def _bng_stats_loop():
+    """A cada 5 min: quantos assinantes cada BNG da Rede de Acesso tem (para os painéis e o histórico)."""
+    await asyncio.sleep(40)
+    try:
+        await db.bng_samples.create_index([("bng_id", 1), ("at", -1)])
+        await db.bng_samples.create_index("at", expireAfterSeconds=8 * 86400)
+    except Exception:
+        pass
+    while True:
+        try:
+            cfg = await _access_cfg()
+            devs = await db.devices.find({"id": {"$in": cfg["bngs"]}}, {"_id": 0}).to_list(50)
+            sem = asyncio.Semaphore(4)
+
+            async def one(d):
+                async with sem:
+                    now = datetime.now(timezone.utc)
+                    try:
+                        r = await _bng_count_one(d)
+                        await db.bng_samples.insert_one({"bng_id": d["id"], "at": now, "total": r["total"], "pppoe": r.get("pppoe")})
+                        return d["id"], {"total": r["total"], "pppoe": r.get("pppoe"), "at": now.isoformat(), "error": "", "name": d["name"]}
+                    except Exception as e:
+                        return d["id"], {"error": f"{type(e).__name__}: {str(e)[:200]}", "at": now.isoformat(), "name": d["name"]}
+            res = dict(await asyncio.gather(*[one(d) for d in devs])) if devs else {}
+            prev = (await db.config.find_one({"key": "bng_stats"}, {"_id": 0}) or {}).get("bngs") or {}
+            for k, v in res.items():
+                if v.get("error") and prev.get(k, {}).get("total") is not None:   # falhou agora: mantém o último número, marcado
+                    v = {**prev[k], "error": v["error"], "failed_at": v["at"]}
+                res[k] = v
+            await db.config.update_one({"key": "bng_stats"}, {"$set": {"key": "bng_stats", "bngs": res, "at": datetime.now(timezone.utc).isoformat()}}, upsert=True)
+        except Exception as e:
+            logger.warning(f"clientes no BNG: {e}")
+        await asyncio.sleep(300)
+
+
+def _ops_out(p: dict) -> dict:
+    sh = p.get("share") or {}
+    try:
+        token = vault.decrypt(sh.get("token_enc", "")) if sh.get("token_enc") else ""
+    except Exception:
+        token = ""
+    return {**{k: v for k, v in p.items() if k not in ("share", "_id")},
+            "share": {"enabled": bool(sh.get("enabled")), "token": token, "last_seen": sh.get("last_seen")}}
+
+
+async def _ops_for(user: dict, pid: str) -> dict:
+    p = await db.ops_panels.find_one({"id": pid, "owner_id": user["id"]}, {"_id": 0})
+    if not p:
+        raise HTTPException(404, "Painel não encontrado")
+    return p
+
+
+@api.get("/ops-panels")
+async def ops_list(user: dict = Depends(get_current_user)):
+    _no_viewer(user)
+    docs = await db.ops_panels.find({"owner_id": user["id"]}, {"_id": 0}).sort("name", 1).to_list(200)
+    return {"panels": [_ops_out(p) for p in docs], "widgets": opsmod.WIDGETS, "kpi_items": opsmod.KPI_ITEMS,
+            "tags": sorted({t for d in await db.devices.find({}, {"_id": 0, "tags": 1}).to_list(20000) for t in d.get("tags") or []}, key=str.lower)}
+
+
+@api.post("/ops-panels")
+async def ops_create(body: dict, user: dict = Depends(get_current_user)):
+    _no_viewer(user)
+    try:
+        p = opsmod.clean_panel({"widgets": [{"type": "kpis", "w": 12}, {"type": "devices", "w": 8}, {"type": "incidents", "w": 4},
+                                            {"type": "pons", "w": 6}, {"type": "olts", "w": 6}, {"type": "bng", "w": 12}], **(body or {})})
+    except opsmod.PanelError as e:
+        raise HTTPException(400, str(e))
+    now = datetime.now(timezone.utc).isoformat()
+    doc = {**p, "id": os.urandom(8).hex(), "owner_id": user["id"], "created_at": now, "updated_at": now, "share": {"enabled": False}}
+    await db.ops_panels.insert_one(dict(doc))
+    return _ops_out(doc)
+
+
+@api.put("/ops-panels/{pid}")
+async def ops_update(pid: str, body: dict, user: dict = Depends(get_current_user)):
+    _no_viewer(user)
+    old = await _ops_for(user, pid)
+    try:
+        p = opsmod.clean_panel(body or {}, old)
+    except opsmod.PanelError as e:
+        raise HTTPException(400, str(e))
+    await db.ops_panels.update_one({"id": pid}, {"$set": {**p, "updated_at": datetime.now(timezone.utc).isoformat()}})
+    return _ops_out(await _ops_for(user, pid))
+
+
+@api.delete("/ops-panels/{pid}")
+async def ops_delete(pid: str, user: dict = Depends(get_current_user)):
+    _no_viewer(user)
+    await _ops_for(user, pid)
+    await db.ops_panels.delete_one({"id": pid})
+    return {"ok": True}
+
+
+@api.post("/ops-panels/{pid}/share")
+async def ops_share(pid: str, body: dict, user: dict = Depends(get_current_user)):
+    """Link público (TV, celular, sem login), só leitura. new_link: o endereço antigo para de funcionar."""
+    _no_viewer(user)
+    p = await _ops_for(user, pid)
+    sh = dict(p.get("share") or {})
+    if body.get("new_link") or not sh.get("token_hash"):
+        token = secrets.token_urlsafe(32)
+        sh.update(token_hash=_tv_hash(token), token_enc=vault.encrypt(token))
+    if "enabled" in body:
+        sh["enabled"] = bool(body["enabled"])
+    await db.ops_panels.update_one({"id": pid}, {"$set": {"share": sh}})
+    return _ops_out(await _ops_for(user, pid))
+
+
+@api.get("/ops-panels/{pid}/data")
+async def ops_data(pid: str, user: dict = Depends(get_current_user)):
+    _no_viewer(user)
+    p = await _ops_for(user, pid)
+    return await _ops_build(p, user)
+
+
+async def _ops_public(token: str, request: Request) -> Tuple[dict, dict]:
+    if not token or len(token) > 100:
+        raise HTTPException(404, "Link inválido")
+    p = await db.ops_panels.find_one({"share.token_hash": _tv_hash(token)}, {"_id": 0})
+    if not p or not (p.get("share") or {}).get("enabled"):
+        raise HTTPException(404, "Link do painel inválido ou desativado")
+    owner = await db.users.find_one({"id": p["owner_id"]}, {"_id": 0})
+    if not owner or owner.get("disabled"):
+        raise HTTPException(404, "Link do painel inválido ou desativado")
+    now = datetime.now(timezone.utc)
+    last = (p.get("share") or {}).get("last_seen")
+    if not last or (now - datetime.fromisoformat(last)).total_seconds() > 60:
+        await db.ops_panels.update_one({"id": p["id"]}, {"$set": {"share.last_seen": now.isoformat(), "share.last_ip": security.client_ip(request)}})
+    u = {"id": owner["id"], "email": owner["email"], "name": owner.get("name", ""), "role": owner.get("role") or "operator",
+         "op_tags": (owner.get("op_tags") or None) if owner.get("role") != "admin" else None,
+         "avail_maps": (owner.get("avail_maps") or None) if owner.get("role") != "admin" else None,
+         "view_maps": owner.get("view_maps") or [], "view_dashboards": owner.get("view_dashboards") or []}
+    return p, u
+
+
+@api.get("/ops-panels/{pid}/traffic/{wid}")
+async def ops_traffic(pid: str, wid: str, minutes: int = 1440, user: dict = Depends(get_current_user)):
+    _no_viewer(user)
+    p = await _ops_for(user, pid)
+    w = next((x for x in p.get("widgets") or [] if x["id"] == wid and x["type"] == "traffic"), None)
+    if not w:
+        raise HTTPException(404, "Gráfico não encontrado")
+    return await _ops_traffic_series(user, w["opts"]["dashboard_id"], w["opts"]["widget_id"], minutes)
+
+
+@api.get("/public/ops/{token}")
+async def ops_public_data(token: str, request: Request):
+    p, u = await _ops_public(token, request)
+    return await _ops_build(p, u)
+
+
+@api.get("/public/ops/{token}/traffic/{wid}")
+async def ops_public_traffic(token: str, wid: str, request: Request, minutes: int = 1440):
+    p, u = await _ops_public(token, request)
+    w = next((x for x in p.get("widgets") or [] if x["id"] == wid and x["type"] == "traffic"), None)
+    if not w:
+        raise HTTPException(404, "Gráfico não encontrado")
+    return await _ops_traffic_series(u, w["opts"]["dashboard_id"], w["opts"]["widget_id"], minutes)
+
+
+async def _ops_dash_widget(u: dict, dash_id: str, widget_id: str) -> Optional[dict]:
+    d = await db.dashboards.find_one({"id": dash_id}, {"_id": 0})
+    if not d or (d.get("owner_id") != u["id"] and dash_id not in (u.get("view_dashboards") or [])):
+        return None
+    return next((x for x in d.get("widgets") or [] if x.get("id") == widget_id), None)
+
+
+async def _ops_traffic_series(u: dict, dash_id: str, widget_id: str, minutes: int) -> dict:
+    w = await _ops_dash_widget(u, dash_id, widget_id)
+    if not w:
+        raise HTTPException(404, "Gráfico do dashboard não encontrado")
+    minutes = minutes if minutes in (60, 360, 1440, 10080) else 1440
+    if w.get("type") == "aggregate":
+        out = await monitor_series_multi(SeriesMultiPayload(sources=w.get("sources") or [], minutes=minutes, points=300), u)
+    else:
+        out = await monitor_series(w["device_id"], int(w["if_index"]), minutes, 300, u)
+    return {**out, "widget": {k: w.get(k) for k in ("id", "type", "title", "if_name", "capacity_mbps", "device_id", "if_index")}}
+
+
+def _ops_live_traffic(w: dict) -> Optional[dict]:
+    srcs = w.get("sources") if w.get("type") == "aggregate" else [{"device_id": w.get("device_id"), "if_index": w.get("if_index")}]
+    tin = tout = 0.0
+    seen = False
+    for s in srcs or []:
+        lv = net_monitor.iface_live(s.get("device_id"), int(s.get("if_index") or 0)) or {}
+        vi, vo = lv.get("in_bps"), lv.get("out_bps")
+        if s.get("invert"):
+            vi, vo = vo, vi
+        if vi is not None:
+            tin += vi
+            seen = True
+        if vo is not None:
+            tout += vo
+    return {"in_bps": tin, "out_bps": tout} if seen else None
+
+
+async def _ops_build(p: dict, u: dict) -> dict:
+    """Todos os dados do painel numa leitura (a tela e o link público atualizam juntos)."""
+    tag = p.get("tag") or ""
+    ws = p.get("widgets") or []
+    types = {w["type"] for w in ws}
+    kpi_items = {i for w in ws if w["type"] == "kpis" for i in w["opts"].get("items") or []}
+    need = lambda *k: bool(types & set(k)) or bool(kpi_items & set(k))   # noqa: E731
+    now = datetime.now(timezone.utc)
+    out: dict = {"panel": {k: p.get(k) for k in ("id", "name", "subtitle", "tag", "refresh_sec", "widgets")}, "at": now.isoformat()}
+
+    # equipamentos da operação (tag) do dono
+    dq = {} if u.get("role") == "admin" else {"owner_id": u["id"]}
+    if tag:
+        dq["tags"] = tag
+    devs = [d for d in await db.devices.find(dq, {"_id": 0, "id": 1, "name": 1, "host": 1, "device_type": 1, "status": 1, "latency_ms": 1,
+                                                   "last_seen": 1, "tags": 1, "description": 1, "no_alert": 1}).to_list(20000) if _op_ok(u, d)]
+    tag_dev_ids = {d["id"] for d in devs}
+
+    # disponibilidade: mapas escolhidos (com submapas) ou todos que ele vê
+    maps = await _avail_all_maps() if need("devices", "incidents", "avail_down") else {}
+    allowed = _avail_allowed(u, maps) if maps else None
+
+    def avail_ids(sel: List[str]) -> set:
+        roots = [m for m in (sel or []) if m in maps and (allowed is None or m in allowed)]
+        ids = set(roots) | {x for r in roots for x in availmap.descendants(r, maps)} if roots else set(maps if allowed is None else allowed)
+        return {n["device_id"] for mid in ids for n in maps.get(mid, {}).get("nodes", []) if n.get("kind") == "device" and n.get("device_id")}
+    astat = {x["device_id"]: x async for x in db.avail_status.find({}, {"_id": 0})} if maps else {}
+
+    # GPON
+    olts, pons = [], []
+    if need("olts", "pons", "onus"):
+        ids = await _gpon_olt_ids(u, tag)
+        names = {d["id"]: d["name"] async for d in db.devices.find({"id": {"$in": ids}}, {"_id": 0, "id": 1, "name": 1})}
+        st = (await db.config.find_one({"key": "gpon_status"}, {"_id": 0}) or {}).get("olts") or {}
+        allp = await db.gpon_pons.find({"olt_id": {"$in": ids}}, {"_id": 0, "flaps": 0}).to_list(10000)
+        for oid in ids:
+            ps = [x for x in allp if x["olt_id"] == oid]
+            tot, onl = sum(x.get("total") or 0 for x in ps), sum(x.get("online") or 0 for x in ps)
+            olts.append({"id": oid, "name": names.get(oid, "?"), "total": tot, "online": onl, "offline": tot - onl,
+                         "alarms": sum(1 for x in ps if x.get("mass_open") or x.get("degraded") or x.get("rogue")),
+                         "read_at": (st.get(oid) or {}).get("at"), "error": (st.get(oid) or {}).get("error", "")})
+        for x in allp:
+            if x.get("mass_open") or x.get("rogue") or x.get("degraded") or (x.get("offline") or 0) >= 4:
+                c = opsmod.pon_cause(x)
+                pons.append({"olt": x.get("olt_name"), "olt_id": x["olt_id"], "pon": x.get("pon_name") or f"{x['slot']}/{x['pon']}",
+                             "total": x.get("total"), "online": x.get("online"), "offline": x.get("offline"),
+                             "mass": bool(x.get("mass_open")), "since": (x.get("mass_open") or {}).get("at"), "rogue": bool(x.get("rogue")),
+                             "degraded": bool(x.get("degraded")), "rx_median": x.get("rx_median"), **c})
+        pons.sort(key=lambda x: (not x["mass"], -(x["offline"] or 0)))
+        olts.sort(key=lambda x: x["name"].lower())
+    out["olts"], out["pons"] = olts, pons[:200]
+
+    # BNG
+    bngs = []
+    if need("bng"):
+        cfg = await _access_cfg()
+        mine = await _access_devs(u, cfg["bngs"], tag)
+        stats = (await db.config.find_one({"key": "bng_stats"}, {"_id": 0}) or {}).get("bngs") or {}
+        since = now - timedelta(hours=24)
+        for d in mine:
+            s = stats.get(d["id"]) or {}
+            hist = [{"t": r["at"].replace(tzinfo=timezone.utc).isoformat() if r["at"].tzinfo is None else r["at"].isoformat(), "v": r["total"]}
+                    async for r in db.bng_samples.find({"bng_id": d["id"], "at": {"$gte": since}}, {"_id": 0, "at": 1, "total": 1}).sort("at", 1)]
+            bngs.append({"id": d["id"], "name": d["name"], "type": d.get("device_type"), "total": s.get("total"), "pppoe": s.get("pppoe"),
+                         "at": s.get("at"), "error": s.get("error", ""), "history": hist[-300:]})
+    out["bngs"] = bngs
+
+    # incidentes (+ quem está fora no mapa de disponibilidade)
+    inc_rank = {"info": 0, "low": 1, "medium": 2, "high": 3, "critical": 4}
+    if need("incidents"):
+        q = {"status": {"$in": ["open", "ack"]}, **(await _inc_scope(u))}
+        rows = await db.incidents.find(q, {"_id": 0, "id": 1, "number": 1, "source": 1, "severity": 1, "title": 1, "status": 1,
+                                           "device_id": 1, "device_name": 1, "host_name": 1, "created_at": 1, "muted": 1,
+                                           "maintenance": 1}).sort("created_at", -1).to_list(3000)
+        if tag:
+            rows = [r for r in rows if r.get("device_id") in tag_dev_ids or (r.get("source") == "gpon" and r.get("device_id") in {o["id"] for o in olts})]
+        out["incidents"] = [{**r, "source_label": incmod.SOURCES.get(r.get("source"), r.get("source"))} for r in rows if not r.get("muted")]
+    for w in ws:
+        if w["type"] == "incidents" and w["opts"].get("avail") and maps:
+            down = []
+            ids = avail_ids(w["opts"].get("avail_maps"))
+            dn = {d["id"]: d async for d in db.devices.find({"id": {"$in": list(ids)}}, {"_id": 0, "id": 1, "name": 1, "host": 1})}
+            for did in ids:
+                s = astat.get(did) or {}
+                if s.get("state") == "down":
+                    down.append({"id": f"avail:{did}", "source": "avail", "source_label": "Disponibilidade", "severity": "high",
+                                 "title": f"{(dn.get(did) or {}).get('name', did)} sem resposta ao ping", "device_id": did,
+                                 "device_name": (dn.get(did) or {}).get("name", ""), "created_at": s.get("since"), "status": "open"})
+            out.setdefault("avail_down", {})[w["id"]] = down
+
+    # equipamentos (blocos)
+    for w in ws:
+        if w["type"] != "devices":
+            continue
+        o = w["opts"]
+        if o.get("source") == "avail":
+            ids = avail_ids(o.get("avail_maps"))
+        elif o.get("source") == "ids":
+            ids = set(o.get("device_ids") or [])
+        else:
+            ids = tag_dev_ids
+        rows = [d for d in devs if d["id"] in ids] if o.get("source") != "avail" else \
+            await db.devices.find({"id": {"$in": list(ids)}}, {"_id": 0, "id": 1, "name": 1, "host": 1, "device_type": 1, "status": 1,
+                                                                "latency_ms": 1, "description": 1}).to_list(2000)
+        tiles = []
+        for d in rows:
+            s = astat.get(d["id"]) or {}
+            state = s.get("state") or d.get("status") or "unknown"
+            tiles.append({"id": d["id"], "name": d["name"], "type": d.get("device_type"), "description": d.get("description", ""),
+                          "state": "online" if state in ("up", "online") else "offline" if state in ("down", "offline") else state,
+                          "ms": s.get("ms") if s.get("ms") is not None else d.get("latency_ms"), "loss": s.get("loss")})
+        out.setdefault("devices", {})[w["id"]] = sorted(tiles, key=lambda t: (t["state"] == "online", t["name"].lower()))
+
+    # tráfego: valor atual para indicadores; série vem por bloco
+    for w in ws:
+        ref = (w["opts"].get("traffic") if w["type"] == "kpis" else w["opts"] if w["type"] == "traffic" else None)
+        if ref and ref.get("dashboard_id"):
+            dw = await _ops_dash_widget(u, ref["dashboard_id"], ref["widget_id"])
+            out.setdefault("traffic_now", {})[w["id"]] = {"live": _ops_live_traffic(dw) if dw else None,
+                                                           "title": (dw or {}).get("title") or (dw or {}).get("if_name") or "", "missing": not dw}
+
+    # indicadores
+    if kpi_items:
+        all_avail = avail_ids([]) if maps else set()
+        k = {}
+        if "devices" in kpi_items:
+            k["devices"] = {"online": sum(1 for d in devs if d.get("status") == "online"), "total": len(devs)}
+        if "incidents" in kpi_items:
+            inc = out.get("incidents") or []
+            k["incidents"] = {"total": len(inc), "by_sev": {s: sum(1 for r in inc if r.get("severity") == s) for s in inc_rank}}
+        if "onus" in kpi_items:
+            k["onus"] = {"online": sum(o["online"] for o in olts), "total": sum(o["total"] for o in olts), "olts": len(olts)}
+        if "bng" in kpi_items:
+            k["bng"] = {"total": sum(b["total"] or 0 for b in bngs), "bngs": len(bngs), "at": max([b["at"] for b in bngs if b.get("at")] or [None]),
+                        "errors": sum(1 for b in bngs if b.get("error"))}
+        if "pons" in kpi_items:
+            k["pons"] = {"mass": sum(1 for x in pons if x["mass"]), "fibra": sum(1 for x in pons if x["mass"] and x["kind"] == "fibra"),
+                         "energia": sum(1 for x in pons if x["mass"] and x["kind"] == "energia")}
+        if "avail_down" in kpi_items:
+            k["avail_down"] = {"down": sum(1 for i in all_avail if (astat.get(i) or {}).get("state") == "down"), "total": len(all_avail)}
+        out["kpis"] = k
+    return out
 
 
 app.include_router(api)

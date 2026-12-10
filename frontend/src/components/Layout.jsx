@@ -28,6 +28,7 @@ const MENU = [
   { to: "/incidents", icon: Siren, label: "Incidentes", testid: "nav-incidents" },
   { group: "monitor", icon: Gauge, label: "Monitoramento", items: [
     { to: "/maps", icon: Network, label: "Mapas de rede", testid: "nav-maps" },
+    { to: "/paineis", icon: LayoutDashboard, label: "Painéis de operação", testid: "nav-ops" },
     { to: "/disponibilidade", icon: Radar, label: "Disponibilidade", testid: "nav-avail" },
     { to: "/kmz", icon: Globe, label: "Mapas KMZ", testid: "nav-kmz" },
     { to: "/servidor", icon: Cpu, label: "Servidor do BastiON", adminOnly: true, testid: "nav-server" },

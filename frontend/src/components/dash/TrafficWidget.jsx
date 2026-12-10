@@ -67,12 +67,12 @@ function MembersTable({ members, totalIn, totalOut }) {
 }
 
 /** Consumo de uma interface: valores atuais grandes, % do link, p95 e pico do período + gráfico. */
-export function TrafficWidget({ widget, minutes, refreshKey, height = 260 }) {
+export function TrafficWidget({ widget, minutes, refreshKey, height = 260, fetcher = null }) {
   const [data, setData] = useState(null);
   const [err, setErr] = useState("");
   useEffect(() => {
     let alive = true;
-    const req = widget.type === "aggregate"
+    const req = fetcher ? () => fetcher(minutes) : widget.type === "aggregate"
       ? () => api.post("/monitor/series-multi", { sources: widget.sources || [], minutes, points: 500 })
       : () => api.get("/monitor/series", { params: { device_id: widget.device_id, if_index: widget.if_index, minutes, points: 500 } });
     const load = () => req()
