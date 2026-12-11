@@ -5893,7 +5893,7 @@ async def avail_list(user: dict = Depends(get_current_user)):
         for r in rows:
             r["parents"] = [p for p in r["parents"] if p in ok]
             r["children"] = [c for c in r["children"] if c in ok]
-    trash = [] if ok is not None else await db.avail_maps_trash.find({}, {"_id": 0, "id": 1, "name": 1, "deleted_at": 1, "deleted_by": 1}).sort("deleted_at", -1).to_list(50)
+    trash = [] if ok is not None else await db.avail_maps_trash.find({}, {"_id": 0, "id": 1, "name": 1, "deleted_at": 1, "deleted_by": 1}).sort("deleted_at", -1).to_list(1000)
     return {"maps": rows, "trash": trash, "can_edit": not _is_viewer(user), "info": _avail_info, "settings": await _avail_cfg()}
 
 
@@ -6029,16 +6029,19 @@ async def avail_delete(map_id: str, user: dict = Depends(get_current_user)):
     return {"deleted": 1, "unlinked": len(refs)}
 
 
-async def _avail_trash(ids, user: dict) -> int:
-    """Manda vários mapas para a lixeira de uma vez e tira os nós que apontavam para eles nos mapas que ficam."""
+async def _avail_trash(ids, user: dict, permanent: bool = False) -> int:
+    """Manda vários mapas para a lixeira de uma vez (ou apaga de vez) e tira os nós que apontavam para eles nos mapas que ficam."""
     ids = list(ids)
     if not ids:
         return 0
     now = datetime.now(timezone.utc).isoformat()
     docs = await db.avail_maps.find({"id": {"$in": ids}}, {"_id": 0}).to_list(len(ids) + 1)
     if docs:
-        await db.avail_maps_trash.insert_many([{**m, "deleted_at": now, "deleted_by": user.get("email")} for m in docs])
+        if not permanent:
+            await db.avail_maps_trash.insert_many([{**m, "deleted_at": now, "deleted_by": user.get("email")} for m in docs])
         await db.avail_maps.delete_many({"id": {"$in": ids}})
+        if permanent:
+            await db.avail_shares.delete_many({"map_id": {"$in": ids}})
     gone_ids = set(ids)
     async for r in db.avail_maps.find({"nodes.map_id": {"$in": ids}}, {"_id": 0, "id": 1, "nodes": 1, "links": 1}):
         gone = {n["id"] for n in r["nodes"] if n.get("map_id") in gone_ids}
@@ -6060,8 +6063,26 @@ async def avail_delete_many(body: dict, user: dict = Depends(get_current_user)):
         raise HTTPException(status_code=400, detail="Nenhum mapa selecionado")
     if body.get("dry_run"):
         return {"count": len(out), "names": sorted(maps[i]["name"] for i in out)[:50]}
-    n = await _avail_trash(out, user)
+    permanent = bool(body.get("permanent"))
+    if permanent and _avail_restricted(user):
+        raise HTTPException(status_code=403, detail="Usuário com mapas restritos não apaga mapas de vez")
+    n = await _avail_trash(out, user, permanent)
+    if permanent:
+        logger.info("Disponibilidade: %s apagou de vez %d mapa(s)", user.get("email"), n)
     _avail_kick.set()
+    return {"deleted": n, "permanent": permanent}
+
+
+@api.post("/avail/trash/empty")
+async def avail_trash_empty(body: dict, user: dict = Depends(get_current_user)):
+    """Apaga de vez da lixeira: os escolhidos (ids) ou tudo."""
+    _no_viewer(user)
+    if _avail_restricted(user):
+        raise HTTPException(status_code=403, detail="Usuário com mapas restritos não mexe na lixeira")
+    ids = [str(i) for i in (body.get("ids") or [])][:5000]
+    q = {"id": {"$in": ids}} if ids else {}
+    n = (await db.avail_maps_trash.delete_many(q)).deleted_count
+    logger.info("Disponibilidade: %s esvaziou a lixeira (%d mapa(s))", user.get("email"), n)
     return {"deleted": n}
 
 

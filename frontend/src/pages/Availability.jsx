@@ -10,10 +10,11 @@ import { Input } from "@/components/ui/input";
 import { toast } from "sonner";
 import { DeviceSelect } from "@/components/TagSelect";
 import {
-  ChevronDown, ChevronRight, Hexagon, Link2, Loader2, Maximize2, MousePointer2, Pencil, Plus, RotateCcw, Save, Search, Settings2,
+  Layers, ChevronDown, ChevronRight, Hexagon, Link2, Loader2, Maximize2, MousePointer2, Pencil, Plus, RotateCcw, Save, Search, Settings2,
   Palette, Shapes, StickyNote, Trash2, Type, Upload, Volume2, VolumeX, X, Zap, FileDown, FileUp, Send, Copy, ClipboardPaste, Megaphone, Play, Square,
 } from "lucide-react";
 import { ImportMapDialog, downloadMap } from "@/components/MapTransfer";
+import { AvailCleanup } from "@/components/AvailCleanup";
 import { VOICE_DEFAULT, VOICE_PRESETS, INTROS, listVoices, guessGender, speakAlert, stopAlerts, alertText, ttsSupported, useVoiceAlerts, effectiveVoice, primeAudio, useAutoUnlock, SERVER_VOICES, setTtsSource } from "@/lib/voiceAlert";
 
 // Paleta própria do mapa (independe do tema do app: o mapa é sempre "sala escura")
@@ -1575,6 +1576,14 @@ export default function Availability() {
   const selLive = sel && live?.nodes?.[sel.id];
   const sum = live?.summary;
   const roots = (list?.maps || []).filter(m => !m.parents.length);
+  // celular: a lista em árvore (mapa principal e os submapas embaixo), em vez de todos os mapas misturados
+  const mobileOpts = useMemo(() => {
+    const out = [], seen = new Set();
+    const walk = (id, d) => { const m = byId[id]; if (!m || seen.has(id)) return; seen.add(id); out.push([m, d]); m.children.forEach(c => walk(c, d + 1)); };
+    roots.slice().sort((a, b) => a.name.localeCompare(b.name)).forEach(r => walk(r.id, 0));
+    (list?.maps || []).forEach(m => { if (!seen.has(m.id)) out.push([m, 0]); });
+    return out;
+  }, [list]); // eslint-disable-line react-hooks/exhaustive-deps
   const isSub = !!(cur && (byId[cur.id]?.parents || []).length);
   const viewStyle = !cur ? {} : (!isSub || styleOwn(cur.style)) ? (cur.style || { bg: cur.bg }) : effectiveStyle(cur.id, byId, trail);
   const viewMap = cur && cur.style !== viewStyle ? { ...cur, style: viewStyle } : cur;
@@ -1695,6 +1704,7 @@ export default function Availability() {
           {canEdit && <button onClick={() => setDlg("dude")} className="ml-auto p-1 text-slate-400 hover:text-slate-100" aria-label="Importar do The Dude" title="Importar do The Dude" data-testid="av-dude"><Upload className="w-4 h-4" /></button>}
           {canEdit && <button onClick={() => setDlg("import")} className="p-1 text-slate-400 hover:text-slate-100" aria-label="Importar mapa de outro BastiON" title="Importar mapa de outro BastiON (.json)" data-testid="av-import"><FileUp className="w-4 h-4" /></button>}
           {canEdit && <button onClick={() => setNewName("")} className="p-1 text-slate-400 hover:text-slate-100" aria-label="Novo mapa" data-testid="av-new"><Plus className="w-4 h-4" /></button>}
+          {canEdit && <button onClick={() => setDlg("cleanup")} className="p-1 text-slate-400 hover:text-slate-100" aria-label="Organizar mapas" title="Organizar mapas: excluir em massa o que está fora do mapa principal e esvaziar a lixeira" data-testid="av-cleanup-open"><Layers className="w-4 h-4" /></button>}
           {canEdit && <button onClick={() => (picking ? stopPicking() : setPicking(true))} className={`p-1 ${picking ? "text-sky-300" : "text-slate-400 hover:text-slate-100"}`}
                               aria-label="Marcar mapas para excluir" title="Marcar mapas para excluir" aria-pressed={picking} data-testid="av-pick"><Trash2 className="w-4 h-4" /></button>}
         </div>
@@ -1727,7 +1737,7 @@ export default function Availability() {
         </div>
         {list?.trash?.length > 0 && (
           <details className="px-3 py-2 border-t border-line text-xs text-slate-400">
-            <summary className="cursor-pointer">Lixeira ({list.trash.length})</summary>
+            <summary className="cursor-pointer">Lixeira ({list.trash.length}){canEdit && <button onClick={(e) => { e.preventDefault(); setDlg("cleanup"); }} className="ml-2 text-brand-soft hover:underline">esvaziar…</button>}</summary>
             {list.trash.map(t => (
               <div key={t.id} className="flex items-center gap-2 py-1"><span className="truncate">{t.name}</span>
                 {canEdit && <button onClick={() => restore(t.id)} className="ml-auto text-brand-soft hover:underline flex items-center gap-1"><RotateCcw className="w-3 h-3" />restaurar</button>}</div>
@@ -1739,9 +1749,10 @@ export default function Availability() {
 
       <div className="flex-1 flex flex-col min-w-0">
         <div className="px-3 md:px-4 py-2.5 border-b border-line flex flex-wrap items-center gap-2">
-          <select className="lg:hidden h-8 rounded-md bg-sunken border border-line px-2 text-sm text-slate-100" value={mapId} onChange={e => open(e.target.value)} aria-label="Mapa">
-            {(list?.maps || []).map(m => <option key={m.id} value={m.id}>{m.name}</option>)}
+          <select className="lg:hidden h-8 rounded-md bg-sunken border border-line px-2 text-sm text-slate-100 max-w-[60vw]" value={mapId} onChange={e => open(e.target.value)} aria-label="Mapa">
+            {mobileOpts.map(([m, d]) => <option key={`${m.id}-${d}`} value={m.id}>{"\u00a0\u00a0".repeat(d)}{d ? "└ " : ""}{m.name}</option>)}
           </select>
+          {canEdit && <button onClick={() => setDlg("cleanup")} className="lg:hidden h-8 px-2 rounded-md border border-line text-slate-300" aria-label="Organizar mapas" title="Organizar mapas"><Layers className="w-4 h-4" /></button>}
           <nav className="hidden lg:flex items-center gap-1 text-sm min-w-0" aria-label="Caminho">
             {trail.filter(id => byId[id]).map((id, i, arr) => (
               <React.Fragment key={id}>
@@ -1917,6 +1928,7 @@ export default function Availability() {
         onDone={async () => { setDlg(null); setClip(null); await loadList(); api.get(`/avail/maps/${mapId}`).then(r => { setMap(r.data); setFitSig(x => x + 1); }).catch(() => {}); }} />}
       {dlg === "voice" && map && <VoiceDialog map={map} inherited={voiceCfg} onClose={() => setDlg(null)}
         onSaved={async (v) => { setDlg(null); setMap(m => ({ ...m, voice: v })); await loadList(); }} />}
+      {dlg === "cleanup" && <AvailCleanup list={list} onClose={() => setDlg(null)} onDone={async () => { const fresh = await loadList(); if (fresh && !fresh.maps.some(m => m.id === mapId)) { setTrail([]); setMapId(fresh.maps[0]?.id || ""); } }} />}
       {dlg === "dude" && <DudeImport onClose={() => setDlg(null)} onDone={async (openId) => { setDlg(null); await loadList(); api.get("/devices").then(r => setDevices(r.data || [])).catch(() => {}); if (openId) { setTrail([]); setMapId(openId); } }} />}
       {dlg === "settings" && <SettingsDlg init={list.settings} onClose={() => setDlg(null)} onSaved={(s) => { setList(l => ({ ...l, settings: s })); setDlg(null); }} />}
     </div>
