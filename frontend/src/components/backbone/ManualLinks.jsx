@@ -5,6 +5,7 @@ import { Input } from "@/components/ui/input";
 import { toast } from "sonner";
 import { Plus, Trash2, X } from "lucide-react";
 import { fmtMbps } from "./util";
+import PortSelect from "./PortSelect";
 
 // Enlaces que a descoberta não acha (rádio, L2 sem LLDP, transporte de terceiro…): equipamento A + porta, equipamento B (+ porta).
 function DevPick({ devices, value, onChange, placeholder }) {
@@ -31,10 +32,9 @@ function IfPick({ dev, value, onChange, optional }) {
   }, [dev]);
   return (
     <div>
-      <select value={value} onChange={e => onChange(e.target.value)} className="w-full h-8 rounded border border-line bg-sunken text-xs px-1" disabled={!dev || !ports}>
-        <option value="">{!dev ? "escolha o equipamento" : !ports ? "lendo as portas…" : optional ? "porta do lado B (opcional)" : "porta do lado A"}</option>
-        {(ports || []).map(i => <option key={i.idx} value={i.idx}>{i.name}{i.lag ? " (LAG)" : ""} · {fmtMbps(i.speed)}</option>)}
-      </select>
+      <PortSelect groups={[{ label: "", ports: ports || [] }]} value={value} onChange={onChange} disabled={!dev || !ports}
+        placeholder={!dev ? "escolha o equipamento" : !ports ? "lendo as portas…" : optional ? "porta do lado B (opcional)" : "porta do lado A"}
+        emptyLabel={optional ? "sem porta do lado B" : null} />
       {err && <div className="text-[10px] text-red-300 mt-0.5">{err}</div>}
     </div>);
 }

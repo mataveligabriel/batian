@@ -346,9 +346,10 @@ def manual_link(m: dict, dev_ifaces: Dict[str, dict]) -> Optional[dict]:
 
 def compact_ifaces(data: dict, stack: dict) -> dict:
     """Lista de interfaces de um equipamento para a escolha manual (só físicas/LAG com velocidade)."""
-    ifs = {str(i): [f.get("name"), f.get("speed_mbps") or 0] for i, f in (data.get("ifaces") or {}).items()
+    ifs = {str(i): [f.get("name"), f.get("speed_mbps") or 0, (f.get("alias") or f.get("descr") or "")[:120] if (f.get("alias") or "") != f.get("name") else ""]
+           for i, f in (data.get("ifaces") or {}).items()
            if f.get("name") and not is_logical(f.get("name")) and (f.get("speed_mbps") or i in stack)}
-    return {"ifaces": ifs, "stack": {str(k): v for k, v in (stack or {}).items()}}
+    return {"ifaces": ifs, "stack": {str(k): v for k, v in (stack or {}).items()}, "ver": 2}
 
 
 def poll_targets(topo: dict) -> Dict[str, List[int]]:

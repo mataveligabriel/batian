@@ -6016,7 +6016,7 @@ async def bb_link(lid: str, hours: int = 24, user: dict = Depends(get_current_us
 async def _bb_ifaces_of(owner: str, did: str) -> dict:
     """Interfaces guardadas na descoberta; se não tiver (descoberta antiga), lê agora por SNMP e guarda."""
     d = await db.bb_ifaces.find_one({"owner_id": owner, "dev": did}, {"_id": 0})
-    if d and d.get("ifaces"):
+    if d and d.get("ifaces") and d.get("ver") == 2:          # ver 2 = com a descrição das portas
         return d
     dev = await db.devices.find_one({"owner_id": owner, "id": did}, {"_id": 0})
     if not dev:
@@ -6047,7 +6047,7 @@ async def bb_link_ports(lid: str, user: dict = Depends(get_current_user)):
     for side in ("a", "b"):
         d = await _bb_ifaces_of(user["id"], L[side])
         stack = d.get("stack") or {}
-        out[side] = sorted([{"idx": int(i), "name": v[0], "speed": v[1], "lag": len(stack.get(i) or []) > 1}
+        out[side] = sorted([{"idx": int(i), "name": v[0], "speed": v[1], "alias": v[2] if len(v) > 2 else "", "lag": len(stack.get(i) or []) > 1}
                             for i, v in (d.get("ifaces") or {}).items()], key=lambda x: (not x["lag"], x["name"]))
     ov = await db.bb_overrides.find_one({"owner_id": user["id"], "link": lid}, {"_id": 0})
     return {"a": out["a"], "b": out["b"], "override": ov}
@@ -6141,7 +6141,7 @@ async def bb_device_ports(did: str, user: dict = Depends(get_current_user)):
     """Portas físicas/LAG de um equipamento (guardadas na descoberta ou lidas agora por SNMP)."""
     d = await _bb_ifaces_of(user["id"], did)
     stack = d.get("stack") or {}
-    ports = sorted([{"idx": int(i), "name": v[0], "speed": v[1], "lag": len(stack.get(i) or []) > 1} for i, v in (d.get("ifaces") or {}).items()],
+    ports = sorted([{"idx": int(i), "name": v[0], "speed": v[1], "alias": v[2] if len(v) > 2 else "", "lag": len(stack.get(i) or []) > 1} for i, v in (d.get("ifaces") or {}).items()],
                    key=lambda x: (not x["lag"], x["name"]))
     if not ports:
         raise HTTPException(status_code=502, detail="Não consegui ler as portas desse equipamento por SNMP")

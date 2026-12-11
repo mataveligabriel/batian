@@ -4,6 +4,7 @@ import { Loader2, X } from "lucide-react";
 import { toast } from "sonner";
 import { pctColor } from "./GeoMap";
 import { fmtBps, fmtMbps, ago } from "./util";
+import PortSelect from "./PortSelect";
 
 function Spark({ series, th }) {
   const pts = series.map(s => Math.max(s.ab ?? 0, s.ba ?? 0));
@@ -38,11 +39,8 @@ function PortPick({ id, a, b, onSaved }) {
   };
   return (
     <div className="flex gap-2 items-center">
-      <select value={sel} onChange={e => setSel(e.target.value)} className="flex-1 h-8 rounded border border-line bg-sunken text-xs px-1" aria-label="Porta física">
-        <option value="">detecção automática (ARP/MAC → LLDP)</option>
-        {[["a", a, p.a], ["b", b, p.b]].map(([sd, name, list]) => (
-          <optgroup key={sd} label={name}>{list.map(x => <option key={x.idx} value={`${sd}:${x.idx}`}>{x.name}{x.lag ? " (LAG)" : ""} · {fmtMbps(x.speed)}</option>)}</optgroup>))}
-      </select>
+      <div className="flex-1"><PortSelect value={sel} onChange={setSel} placeholder="detecção automática (ARP/MAC → LLDP)" emptyLabel="detecção automática (ARP/MAC → LLDP)"
+        groups={[{ label: a, prefix: "a:", ports: p.a }, { label: b, prefix: "b:", ports: p.b }]} /></div>
       <button onClick={() => save(sel)} className="h-8 px-3 rounded bg-brand text-white text-xs">Salvar</button>
     </div>);
 }
