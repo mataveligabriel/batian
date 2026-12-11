@@ -457,3 +457,41 @@ def parse_mac_location(text: str, mac: str) -> Optional[dict]:
     if fsp and ont and h in re.sub(r"[^0-9a-f]", "", text.lower()):
         return {"vendor": "huawei", "frame": int(fsp.group(1)), "slot": int(fsp.group(2)), "pon": int(fsp.group(3)), "onu": int(ont.group(1)), "vlan": None}
     return None
+
+
+# ----- índice de logins PPPoE (para achar o cliente por parte do nome) -----
+BNG_LIST_CMD = {
+    "huawei": "display access-user user-type pppoe",
+    "juniper": "show subscribers client-type pppoe",
+    "mikrotik": "/ppp active print terse without-paging",
+}
+_MAC_ANY = r"([0-9a-f]{4}[-.][0-9a-f]{4}[-.][0-9a-f]{4}|(?:[0-9a-f]{2}[:-]){5}[0-9a-f]{2})"
+
+
+def parse_login_list(text: str, vendor: str) -> List[dict]:
+    """Lista de sessões PPPoE do BNG → [{user, ip, mac, interface}] (só o que cada linha tiver)."""
+    out = []
+    t = text or ""
+    if vendor == "huawei":
+        for m in re.finditer(r"^\s*(\d+)\s+(\S+)\s+(\S+)\s+(\d+\.\d+\.\d+\.\d+|-)\s+" + _MAC_ANY, t, re.M | re.I):
+            out.append({"user": m.group(2), "interface": m.group(3), "ip": "" if m.group(4) == "-" else m.group(4), "mac": m.group(5)})
+    elif vendor == "mikrotik":
+        for line in t.splitlines():
+            n = re.search(r"\bname=(\"[^\"]+\"|\S+)", line)
+            if not n:
+                continue
+            ip = re.search(r"\baddress=(\d+\.\d+\.\d+\.\d+)", line)
+            mac = re.search(r"\bcaller-id=" + _MAC_ANY, line, re.I)
+            out.append({"user": n.group(1).strip('"'), "interface": "", "ip": ip.group(1) if ip else "", "mac": mac.group(1) if mac else ""})
+    elif vendor == "juniper":
+        # Interface  IP Address/VLAN ID  User Name  LS:RI
+        for m in re.finditer(r"^(\S+)\s+(\d+\.\d+\.\d+\.\d+)\s+(\S+)\s+\S+\s*$", t, re.M):
+            out.append({"user": m.group(3), "interface": m.group(1), "ip": m.group(2), "mac": ""})
+    seen, res = set(), []
+    for r in out:
+        k = r["user"].lower()
+        if k in seen or k in ("username", "user-name"):
+            continue
+        seen.add(k)
+        res.append(r)
+    return res

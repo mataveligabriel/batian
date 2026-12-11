@@ -283,6 +283,7 @@ async def startup():
     _bg_tasks.append(asyncio.create_task(_cam_bg_loop()))
     _bg_tasks.append(asyncio.create_task(_bng_stats_loop()))
     _bg_tasks.append(asyncio.create_task(_bb_loop()))
+    _bg_tasks.append(asyncio.create_task(_login_index_loop()))
     _bg_tasks.append(asyncio.create_task(_siem_loop()))
     _bg_tasks.append(asyncio.create_task(_ti_loop()))
     _bg_tasks.append(asyncio.create_task(_cert_loop()))
@@ -17528,6 +17529,13 @@ async def _bng_lookup(user: dict, login: str, tag: str = "") -> dict:
     tries = [{"bng": d["name"], **t} for d, _, _, tr in res for t in tr]
     for dev, sess, out, _ in res:
         if sess:
+            try:
+                await db.access_logins.update_one({"bng_id": dev["id"], "login_l": login.lower()},
+                                                  {"$set": {"bng_id": dev["id"], "bng": dev["name"], "login": login, "login_l": login.lower(),
+                                                            "ip": sess.get("ip") or "", "mac": sess.get("mac") or "", "online": True,
+                                                            "last_seen": datetime.now(timezone.utc)}}, upsert=True)
+            except Exception:
+                pass
             return {"configured": True, "online": True, "bng": dev["name"], "bng_id": dev["id"], **sess, "raw": (out or "")[-6000:],
                     "bngs": [d["name"] for d in devs]}
     # não está online: por que caiu / por que não autentica (Huawei guarda no AAA)
@@ -17544,6 +17552,118 @@ async def _bng_lookup(user: dict, login: str, tag: str = "") -> dict:
             raw = f"não consegui ler os registros do AAA: {e}"
     raw = "\n\n".join(f"== {t['bng']} · {t['command']}\n{t['output']}" for t in tries) + ("\n\n== registros do AAA\n" + raw if raw else "")
     return {"configured": True, "online": False, "reasons": reasons, "raw": raw, "bngs": [d["name"] for d in devs], "errors": errors[:5]}
+
+
+# ----- índice de logins PPPoE: achar o cliente por parte do nome ("emerson" → emersonrodrigues, emerson.silva…) -----
+_login_idx_rt: Dict[str, Any] = {"running": False, "at": None}
+
+
+async def _login_index_bng(dev: dict) -> int:
+    vendor = (dev.get("device_type") or "").lower()
+    cmd = accessdiag.BNG_LIST_CMD.get(vendor)
+    if not cmd:
+        return 0
+    start = datetime.now(timezone.utc)
+    out = (await asyncio.wait_for(_bng_run(dev, [cmd], timeout=300), 330))[0]
+    rows = accessdiag.parse_login_list(out, vendor)
+    for r in rows:
+        await db.access_logins.update_one({"bng_id": dev["id"], "login_l": r["user"].lower()},
+                                          {"$set": {"bng_id": dev["id"], "bng": dev["name"], "login": r["user"], "login_l": r["user"].lower(),
+                                                    "ip": r["ip"], "mac": r["mac"], "interface": r["interface"], "online": True,
+                                                    "last_seen": start}}, upsert=True)
+    if rows:       # quem não apareceu nesta leitura está desconectado (fica no índice para achar pelo nome)
+        await db.access_logins.update_many({"bng_id": dev["id"], "last_seen": {"$lt": start}}, {"$set": {"online": False}})
+    return len(rows)
+
+
+async def _login_index_run():
+    if _login_idx_rt["running"]:
+        return
+    _login_idx_rt["running"] = True
+    try:
+        cfg = await _access_cfg()
+        devs = await db.devices.find({"id": {"$in": cfg.get("bngs") or []}}, {"_id": 0}).to_list(50)
+        sem = asyncio.Semaphore(3)
+
+        async def one(d):
+            async with sem:
+                try:
+                    return await _login_index_bng(d)
+                except Exception as e:
+                    logger.warning(f"índice de logins {d.get('name')}: {e}")
+                    return 0
+        n = sum(await asyncio.gather(*[one(d) for d in devs])) if devs else 0
+        _login_idx_rt["at"] = datetime.now(timezone.utc).isoformat()
+        _login_idx_rt["count"] = n
+    finally:
+        _login_idx_rt["running"] = False
+
+
+async def _login_index_loop():
+    """A cada 30 min lê a lista de PPPoE de cada BNG e guarda login/IP/MAC (mantém 60 dias quem sumiu)."""
+    await asyncio.sleep(90)
+    try:
+        await db.access_logins.create_index([("login_l", 1)])
+        await db.access_logins.create_index([("bng_id", 1), ("login_l", 1)])
+        await db.access_logins.create_index("last_seen", expireAfterSeconds=60 * 86400)
+    except Exception:
+        pass
+    while True:
+        try:
+            await _login_index_run()
+        except Exception as e:
+            logger.warning(f"índice de logins: {e}")
+        await asyncio.sleep(1800)
+
+
+@api.post("/accessnet/logins/refresh")
+async def access_logins_refresh(user: dict = Depends(get_current_user)):
+    _no_viewer(user)
+    if not _login_idx_rt["running"]:
+        _bg(_login_index_run())
+    return {"running": True}
+
+
+@api.get("/accessnet/find")
+async def access_find(q: str, tag: str = "", user: dict = Depends(get_current_user)):
+    """Busca por parte do login, nome/descrição da ONU ou serial: lista os clientes para escolher.
+    Junta as ONUs (gpon_onus) e os logins vistos nos BNGs (índice), casando ONU ↔ login pelo PPPoE."""
+    _no_viewer(user)
+    q = q.strip()
+    if len(q) < 3:
+        raise HTTPException(400, "Digite pelo menos 3 caracteres")
+    onus = await gpon_search(q, tag, user)
+    cfg = await _access_cfg()
+    bng_ids = [d["id"] for d in await _access_devs(user, cfg.get("bngs") or [], tag)]
+    words = [w for w in re.split(r"\s+", q.lower()) if w][:4]          # "emerson rodrigues" casa emersonrodrigues e emerson.rodrigues
+    lq = {"bng_id": {"$in": bng_ids}, "$and": [{"login_l": {"$regex": re.escape(w)}} for w in words]}
+    logins = await db.access_logins.find(lq, {"_id": 0}).sort([("online", -1), ("login_l", 1)]).to_list(300) if bng_ids else []
+    by_login: Dict[str, dict] = {}
+    for o in onus:
+        for lg in o.get("pppoe") or []:
+            by_login.setdefault(lg.lower(), o)
+    # ONUs dos logins achados no índice (o nome não bate na ONU, mas o login sim)
+    extra = [l["login"] for l in logins if l["login_l"] not in by_login]
+    if extra:
+        ids = await _gpon_olt_ids(user, tag)
+        async for o in db.gpon_onus.find({"olt_id": {"$in": ids}, "pppoe": {"$in": extra[:300]}}, {"_id": 0}):
+            for lg in o.get("pppoe") or []:
+                by_login.setdefault(lg.lower(), o)
+    items, used_onus = [], set()
+    for l in logins:
+        o = by_login.get(l["login_l"])
+        if o:
+            used_onus.add((o["olt_id"], o["slot"], o["pon"], o["onu"]))
+        items.append({"login": l["login"], "online": bool(l.get("online")), "ip": l.get("ip"), "mac": l.get("mac"), "bng": l.get("bng"),
+                      "last_seen": _bb_iso(l.get("last_seen")) if l.get("last_seen") else None, "onu": o})
+    for o in onus:
+        if (o["olt_id"], o["slot"], o["pon"], o["onu"]) in used_onus:
+            continue
+        items.append({"login": (o.get("pppoe") or [""])[0], "online": None, "ip": None, "mac": None, "bng": None, "last_seen": None, "onu": o})
+    exact = [i for i in items if (i["login"] or "").lower() == q.lower()]
+    return {"items": items[:300], "exact": len(exact) == 1 and len(items) >= 1 and exact[0] or None,
+            "index_at": _login_idx_rt.get("at"), "index_running": _login_idx_rt["running"],
+            "index_count": await db.access_logins.count_documents({"bng_id": {"$in": bng_ids}}) if bng_ids else 0}
 
 
 # ----- CGNAT (A10) -----

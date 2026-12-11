@@ -145,3 +145,12 @@ def test_rogue_pattern_only_one_up_rest_los():
     assert A.rogue_pattern([up, {**up, "onu": 9}, *los], ts) is None
     # poucas caíram
     assert A.rogue_pattern([up, *los[:2]], ts) is None
+
+
+def test_parse_login_list():
+    import accessdiag as a
+    hw = "  1234     clienteteste                 Eth-Trunk1.100 100.64.1.10     00e0-fc12-3456\n  1235     clienteteste2@isp  Eth-Trunk1.100 -  00e0-fc12-3457\n"
+    r = a.parse_login_list(hw, "huawei")
+    assert [x["user"] for x in r] == ["clienteteste", "clienteteste2@isp"] and r[1]["ip"] == ""
+    mt = '0 R name="clienteteste3" service=pppoe caller-id=AA:BB:CC:DD:EE:FF address=100.64.2.3'
+    assert a.parse_login_list(mt, "mikrotik")[0]["mac"] == "AA:BB:CC:DD:EE:FF"

@@ -234,6 +234,8 @@ export default function AccessClient() {
   const [res, setRes] = useState(null);
   const [cur, setCur] = useState(null);
   const [cfg, setCfg] = useState(false);
+  const [idx, setIdx] = useState(null);
+  const [fq, setFq] = useState("");
   const at = useAccessTag();
   useEffect(() => { setFound(null); setRes(null); setCur(null); }, [at.tag]);
   const search = async (text) => {
@@ -246,14 +248,17 @@ export default function AccessClient() {
       catch (e) { toast.error(formatApiError(e)); } finally { setBusy(""); }
       return;
     }
-    setBusy("search"); setRes(null); setCur(null); setSp({ q: t });
+    setBusy("search"); setRes(null); setCur(null); setSp({ q: t }); setFq("");
     try {
-      const r = await api.get("/gpon/search", { params: { q: t, tag: at.tag } });
-      setFound(r.data || []);
-      if ((r.data || []).length === 1) open(r.data[0], t);
-      else if (!(r.data || []).length && /^[\w.@+-]{1,64}$/.test(t)) open(null, t);       // sem ONU: consulta só o PPPoE
+      // parte do login/nome: lista os clientes (ONUs + logins vistos nos BNGs) para escolher
+      const r = (await api.get("/accessnet/find", { params: { q: t, tag: at.tag } })).data;
+      setFound(r.items || []); setIdx(r);
+      if (r.exact) pickItem(r.exact, t);
+      else if ((r.items || []).length === 1) pickItem(r.items[0], t);
+      else if (!(r.items || []).length && /^[\w.@+-]{1,64}$/.test(t)) open(null, t);       // nada no índice: consulta o PPPoE exato
     } catch (e) { toast.error(formatApiError(e)); } finally { setBusy(b => (b === "search" ? "" : b)); }
   };
+  const pickItem = (it, t) => (it.onu ? open(it.onu, it.login || t) : open(null, it.login || t));
   const open = async (o, login) => {
     setCur({ o, login }); setBusy("diag");
     const lg = o ? ((o.pppoe || []).includes(login) ? login : (o.pppoe || [])[0] || "") : login;
@@ -277,20 +282,45 @@ export default function AccessClient() {
           <Input value={q} onChange={e => setQ(cleanMac(e.target.value))} placeholder="login PPPoE, serial (ZTEG…), nome da ONU ou MAC do roteador" className="h-10 pl-9 bg-sunken border-line" autoFocus data-testid="access-q" /></div>
         <Button type="submit" disabled={!!busy} className="h-10 bg-brand hover:bg-brand-strong" data-testid="access-go">{busy === "search" ? <Loader2 className="w-4 h-4 animate-spin" /> : "Diagnosticar"}</Button>
       </form>
-      {found && found.length > 1 && !cur && (
-        <div className="rounded-lg border border-line bg-surface divide-y divide-line max-w-3xl mb-4">
-          {found.map(o => (
-            <button key={`${o.olt_id}-${o.slot}-${o.pon}-${o.onu}`} onClick={() => open(o, q.trim())} className="w-full text-left px-3 py-2 hover:bg-white/5 flex items-center gap-3">
-              <span className={`w-2 h-2 rounded-full ${o.off ? "bg-red-400" : "bg-emerald-400"}`} />
-              <span className="flex-1 min-w-0"><span className="text-sm text-slate-100">{o.name || o.description || o.sn}</span>
-                <span className="block text-xs text-slate-500 font-mono truncate">{o.olt_name} · {onuName(o)} · {(o.pppoe || []).join(", ") || "sem PPPoE"}</span></span>
-            </button>))}
-        </div>
-      )}
+      {found && found.length > 1 && !cur && (() => {
+        const list = found.filter(it => !fq || `${it.login} ${it.onu?.name || ""} ${it.onu?.description || ""} ${it.onu?.sn || ""} ${it.ip || ""}`.toLowerCase().includes(fq.toLowerCase()));
+        return (
+          <div className="rounded-lg border border-line bg-surface max-w-4xl mb-4" data-testid="access-matches">
+            <div className="flex items-center gap-2 px-3 py-2 border-b border-line">
+              <span className="text-sm text-slate-200 flex-1">{found.length} cliente(s) com "{q.trim()}" — escolha um</span>
+              {found.length > 8 && <Input value={fq} onChange={e => setFq(e.target.value)} placeholder="filtrar a lista…" className="h-8 w-48 bg-sunken border-line text-xs" />}
+            </div>
+            <div className="max-h-[26rem] overflow-y-auto divide-y divide-line">
+              {list.map((it, k) => {
+                const o = it.onu;
+                const dot = it.online ? "bg-emerald-400" : it.online === false ? "bg-slate-500" : o ? (o.off ? "bg-red-400" : "bg-emerald-400") : "bg-slate-500";
+                return (
+                  <button key={`${it.login}-${o ? `${o.olt_id}-${o.slot}-${o.pon}-${o.onu}` : k}`} onClick={() => pickItem(it, q.trim())} className="w-full text-left px-3 py-2 hover:bg-white/5 flex items-start gap-3">
+                    <span className={`mt-1.5 w-2 h-2 rounded-full shrink-0 ${dot}`} />
+                    <span className="flex-1 min-w-0">
+                      <span className="flex items-baseline gap-2 flex-wrap">
+                        <span className="text-sm font-medium text-slate-100">{it.login || o?.name || o?.sn || "sem login"}</span>
+                        {it.online === true && <span className="text-[11px] text-emerald-300">PPPoE conectado</span>}
+                        {it.online === false && <span className="text-[11px] text-slate-500">PPPoE fora{it.last_seen ? ` · visto ${new Date(it.last_seen).toLocaleString("pt-BR")}` : ""}</span>}
+                      </span>
+                      {o && <span className="block text-xs text-slate-400 truncate">{[o.name, o.description].filter(Boolean).join(" · ") || o.sn} <span className="font-mono text-slate-500">· {o.olt_name} · {onuName(o)}{o.off ? " · ONU fora" : ""}</span></span>}
+                      {(it.bng || it.ip || it.mac) && <span className="block text-[11px] text-slate-500 font-mono truncate">{[it.bng, it.ip, it.mac].filter(Boolean).join(" · ")}</span>}
+                    </span>
+                  </button>);
+              })}
+              {!list.length && <div className="px-3 py-3 text-xs text-slate-500">Nada com esse filtro.</div>}
+            </div>
+            {idx && <div className="px-3 py-1.5 border-t border-line text-[10px] text-slate-500 flex items-center gap-2">
+              <span className="flex-1">Logins vindos da lista dos BNGs ({idx.index_count} no índice{idx.index_at ? `, atualizada ${new Date(idx.index_at).toLocaleString("pt-BR")}` : ""}) e das ONUs (nome/descrição/PPPoE).</span>
+              <button onClick={async () => { try { await api.post("/accessnet/logins/refresh"); toast.info("Lendo a lista de PPPoE dos BNGs — leva alguns minutos"); } catch (e) { toast.error(formatApiError(e)); } }}
+                className="text-brand-soft hover:underline">atualizar índice</button></div>}
+          </div>);
+      })()}
+      {found && found.length > 1 && cur && <button onClick={() => { setCur(null); setRes(null); }} className="mb-3 text-xs text-brand-soft hover:underline">← voltar à lista ({found.length} clientes com "{q.trim()}")</button>}
       {busy === "diag" && <div className="flex items-center gap-2 text-sm text-slate-400"><Loader2 className="w-4 h-4 animate-spin" />Consultando a OLT e o BNG…</div>}
       {res && <div className="max-w-7xl"><ClientDashboard r={res} busy={busy === "diag"} onRefresh={() => cur && (cur.mac ? search(cur.mac) : open(cur.o, cur.login))} /></div>}
       <div className="mt-6"><CgnatPools key={at.tag} tag={at.tag} /></div>
-      {found && !found.length && !res && busy !== "diag" && <div className="text-sm text-slate-500">Nenhuma ONU com esse login/serial/nome nas OLTs monitoradas (GPON).</div>}
+      {found && !found.length && !res && busy !== "diag" && <div className="text-sm text-slate-500">Nenhum cliente com esse login/serial/nome nas OLTs e nos BNGs{idx && !idx.index_count ? " (o índice de logins dos BNGs ainda está vazio — ele enche sozinho a cada 30 min)" : ""}.</div>}
     </div>
   );
 }

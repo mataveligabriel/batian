@@ -1872,3 +1872,10 @@ Em **Configurações → Automação e alertas → Grupos de alerta do Telegram*
   - **painéis de operação**: o bloco de incidentes filtrado por tag mostra os da integração com essa tag;
   - a origem aparece com o nome da integração (ex.: "Zabbix HELP") nos incidentes e no aviso.
 - Dois Zabbix com o mesmo event_id não se misturam (a chave do incidente leva a integração). "Testar" abre um incidente de teste com as tags; "Token novo" troca a URL. A URL geral continua valendo para quem não precisa separar.
+
+## 110. Ficha do cliente: busca por parte do nome
+
+- Digitar parte do login/nome ("emerson", "emerson rodrigues") lista **todos os clientes que casam**, com barra de rolagem e filtro: login, PPPoE conectado/fora (e quando foi visto), ONU (nome/descrição, OLT e posição), BNG, IP e MAC. Clique no cliente para abrir a ficha; "← voltar à lista" volta.
+- Login exato (ou um resultado só) abre direto, como antes. Nada encontrado e o texto parece login: consulta o PPPoE exato no BNG.
+- De onde vêm os nomes: ONUs (nome, descrição, serial, PPPoE) e um **índice de logins dos BNGs** — a cada 30 min o BastiON lê a lista de PPPoE de cada BNG (Huawei `display access-user user-type pppoe`, Juniper `show subscribers client-type pppoe`, MikroTik `/ppp active print terse`) e guarda login/IP/MAC; quem desconecta continua no índice por 60 dias (aparece como "PPPoE fora"). "atualizar índice" no rodapé da lista força a leitura.
+- Vários termos ("emerson rodrigues") precisam aparecer todos no login (casa emersonrodrigues e emerson.rodrigues).
