@@ -52,6 +52,8 @@ export default function LinkDetail({ id, onClose }) {
             [fmtMbps(L.capacity_mbps), L.members?.length && L.capacity_up_mbps !== L.capacity_mbps ? `ativa: ${fmtMbps(L.capacity_up_mbps)}` : "capacidade", "text-slate-100"]].map(([v, l, c], i) => (
             <div key={i} className="rounded border border-line bg-sunken/60 p-2"><div className={`font-mono font-semibold ${c}`}>{v}</div><div className="text-[10px] text-slate-500 truncate">{l}</div></div>))}
         </div>
+        {L.trunk_pct != null && <div className="rounded border border-line bg-sunken/60 p-2 text-[12px] text-slate-300">
+          Este enlace passa por <b>{L.members_side === "a" ? L.a_if : L.b_if}</b>, que divide o trunk com outras VLANs: este enlace usa <b style={{ color: pctColor(L.own_pct, th) }}>{L.own_pct ?? "—"}%</b>, o trunk inteiro está a <b style={{ color: pctColor(L.trunk_pct, th) }}>{L.trunk_pct}%</b> de {fmtMbps(L.capacity_up_mbps)} no ar. A utilização do enlace é o maior dos dois.</div>}
         {L.cap_suspect && <div className="rounded border border-amber-500/40 bg-amber-500/10 p-2 text-[12px] text-amber-200">O tráfego medido passou da velocidade que a interface informa ({fmtMbps(L.capacity_mbps)}) — a interface é lógica ou o ifHighSpeed está errado, então o % foi escondido. Redescobrir a topologia usa as portas físicas do LLDP quando o enlace está numa Vlanif/irb.</div>}
         <div className="text-[11px] text-slate-500">{2 + (L.members?.length || 0)} porta(s) lida(s) {ago(d.load_at)} · enlace {L.method === "lldp" ? "LLDP (L2)" : `L3 ${L.net || ""}`}{L.phys ? " · medido nas portas físicas" : ""}{L.alias ? ` · ${L.alias}` : ""}</div>
 
@@ -76,8 +78,8 @@ export default function LinkDetail({ id, onClose }) {
           <div>
             <div className="text-xs uppercase tracking-wide text-slate-400 mb-1">Circuitos — {L.members.length} no LAG</div>
             <div className="rounded border border-brand/40 bg-brand/5 p-3 mb-2">
-              <div className="flex"><span className="font-semibold text-slate-100 flex-1">LAG {lagName}</span><span className="font-mono" style={{ color: pctColor(L.pct, th) }}>{L.pct ?? "—"}%</span></div>
-              <div className="text-[11px] text-slate-400">{up.length} de {L.members.length} circuito(s) no ar · {fmtMbps(L.capacity_up_mbps)} ·{" "}
+              <div className="flex"><span className="font-semibold text-slate-100 flex-1">LAG {lagName}</span><span className="font-mono" style={{ color: pctColor(L.trunk_pct ?? L.pct, th) }}>{L.trunk_pct ?? L.pct ?? "—"}%</span></div>
+              <div className="text-[11px] text-slate-400">{up.length} de {L.members.length} circuito(s) no ar · {fmtMbps(L.capacity_up_mbps)} de {fmtMbps(L.capacity_mbps)} ·{" "}
                 {L.hash_spread == null ? "hash: sem leitura" : L.hash_spread <= 20 ? <span className="text-emerald-300">hash entre {up.length} membros ✓ equilibrado</span>
                   : <span className="text-amber-300">hash desequilibrado ({L.hash_spread} pontos de diferença)</span>}</div>
             </div>

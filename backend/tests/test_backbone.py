@@ -152,3 +152,16 @@ def test_group_filter():
     assert bb.view(links, [], dv, {}, groups=["HELP"])["kpis"]["links"] == 0
     v = bb.view(links, [], dv, {}, groups=["NETDRP"])
     assert v["kpis"]["links"] == 1 and v["groups"] == {"NETDRP": 2, "HELP": 1}
+
+
+def test_subif_on_trunk_uses_member_capacity():
+    assert bb.is_logical("Eth-Trunk0.2117") and bb.is_logical("Vlanif2117") and not bb.is_logical("et-0/0/8:1")
+    topo = {"links": [{"id": "L", "a": "d1", "b": "d2", "a_idx": 50, "b_idx": 70, "a_if": "Vlanif2117", "b_if": "Eth-Trunk0.2117",
+                       "capacity_mbps": 1000, "members_a": [], "members_b": [{"idx": i, "name": f"GE0/3/{i}", "speed": 10000} for i in range(4)]}],
+            "borders": []}
+    load = {"d1:50": {"out_bps": 911e6, "in_bps": 76e6, "oper": "up"},
+            "d2:0": {"in_bps": 1.7e9, "out_bps": 1.6e9, "oper": "up"}, "d2:1": {"oper": "down"},
+            "d2:2": {"in_bps": 1.6e9, "out_bps": 1.8e9, "oper": "up"}, "d2:3": {"oper": "down"}}
+    L = bb.apply_load(topo, load)[0]
+    assert L["capacity_mbps"] == 40000 and L["capacity_up_mbps"] == 20000
+    assert L["own_pct"] == 4.6 and L["trunk_pct"] == 17.0 and L["pct"] == 17.0 and not L["cap_suspect"]

@@ -66,7 +66,9 @@ _LOGICAL = re.compile(r"^(vlanif|vlan|irb|bdif|bvi|ve|svi|interface-vlan|vbdif)"
 
 
 def is_logical(name: str) -> bool:
-    return bool(_LOGICAL.match((name or "").strip()))
+    """Interface sem velocidade própria confiável: Vlanif/irb… e subinterfaces (Eth-Trunk0.2117, ge-0/0/1.100)."""
+    n = (name or "").strip()
+    return bool(_LOGICAL.match(n) or re.search(r"[.:]\d+$", n) and not re.search(r"\d+/\d+:\d+$", n))
 
 
 def link_capacity(a_if: str, a_speed, b_if: str, b_speed) -> Optional[float]:
@@ -171,6 +173,19 @@ def build_topology(devs: Dict[str, dict], data: Dict[str, dict], lldp: Dict[str,
                 out.append({"idx": idx, "name": f.get("name") or f"ifIndex {idx}", "speed": f.get("speed_mbps") or 0})
         return sorted({m["idx"]: m for m in out}.values(), key=lambda m: m["name"])
 
+    def side_cap(did, idx, name, speed):
+        """Velocidade confiável de um lado: soma das portas físicas debaixo dela (LAG/subinterface) ou a própria."""
+        leaves = stack_leaves(stacks.get(did) or {}, idx) if idx is not None else []
+        ifs = (ok.get(did) or {}).get("ifaces") or {}
+        sp = sum((ifs.get(i) or {}).get("speed_mbps") or 0 for i in leaves)
+        if sp:
+            return sp
+        return None if is_logical(name) else (speed or None)
+
+    def side_cap_link(r):
+        c = [x for x in (side_cap(r["a"], r["a_idx"], r["a_if"], r.get("a_speed")), side_cap(r["b"], r["b_idx"], r["b_if"], r.get("b_speed"))) if x]
+        return min(c) if c else (None if is_logical(r["a_if"]) and is_logical(r["b_if"]) else r["capacity_mbps"])
+
     links = []
     for r in rows:
         if r["a_idx"] is None:
@@ -178,7 +193,7 @@ def build_topology(devs: Dict[str, dict], data: Dict[str, dict], lldp: Dict[str,
         phys = phys_ports(r) if (is_logical(r["a_if"]) or is_logical(r["b_if"])) else []
         links.append({"id": link_id(r["a"], r["a_idx"], r["b"], r["b_idx"]), "a": r["a"], "b": r["b"],
                       "a_idx": r["a_idx"], "b_idx": r["b_idx"], "a_if": r["a_if"], "b_if": r["b_if"], "alias": r.get("a_alias") or "",
-                      "capacity_mbps": link_capacity(r["a_if"], r.get("a_speed"), r["b_if"], r.get("b_speed")) if (r.get("a_speed") or r.get("b_speed")) else r["capacity_mbps"],
+                      "capacity_mbps": side_cap_link(r),
                       "method": r["method"], "net": r.get("net"),
                       "cost_a": _cost(ok, r["a"], r["a_idx"]), "cost_b": _cost(ok, r["b"], r["b_idx"]),
                       "members_a": phys or _members(ok, stacks, r["a"], r["a_idx"]), "members_b": [] if phys else _members(ok, stacks, r["b"], r["b_idx"]),
@@ -245,11 +260,21 @@ def apply_load(topo: dict, load: Dict[str, dict]) -> List[dict]:
             ab = sum(m["out_bps"] or 0 for m in mem)       # Vlanif: o tráfego real é o das portas físicas (lado A)
             ba = sum(m["in_bps"] or 0 for m in mem)
         up = [m for m in mem if m["oper"] == "up"]
+        if mem and sum(m["speed"] for m in mem):
+            cap = sum(m["speed"] for m in mem)           # LAG: a capacidade é a soma dos membros, não o ifHighSpeed do trunk/subinterface
         cap_up = sum(m["speed"] for m in up) if mem and any(m["oper"] for m in mem) else cap
-        R = {**L, "ab_bps": ab, "ba_bps": ba, "ab_pct": _pct(ab, cap), "ba_pct": _pct(ba, cap),
+        eff = cap_up or cap                              # % sobre o que está no ar (2 de 4 membros = metade)
+        R = {**L, "capacity_mbps": cap, "ab_bps": ab, "ba_bps": ba, "ab_pct": _pct(ab, eff), "ba_pct": _pct(ba, eff),
              "oper": A.get("oper") or B.get("oper"), "members": mem, "members_side": side,
-             "members_up": len(up) if mem else None, "capacity_up_mbps": cap_up or cap}
-        R["pct"] = max([p for p in (R["ab_pct"], R["ba_pct"]) if p is not None] or [None]) if cap else None
+             "members_up": len(up) if mem else None, "capacity_up_mbps": eff}
+        R["own_pct"] = max([p for p in (R["ab_pct"], R["ba_pct"]) if p is not None] or [None]) if eff else None
+        R["trunk_pct"] = None
+        if mem and eff and not L.get("phys"):
+            # enlace numa VLAN/subinterface de um trunk compartilhado: o que satura é o trunk inteiro
+            tin, tout = sum(m["in_bps"] or 0 for m in mem), sum(m["out_bps"] or 0 for m in mem)
+            if any(m["in_bps"] is not None or m["out_bps"] is not None for m in mem):
+                R["trunk_pct"] = _pct(max(tin, tout), eff)
+        R["pct"] = max([p for p in (R["own_pct"], R["trunk_pct"]) if p is not None] or [None])
         R["cap_suspect"] = False
         if R["pct"] is not None and R["pct"] > 110:      # tráfego maior que a velocidade lida: a velocidade está errada
             R.update({"cap_suspect": True, "pct": None, "ab_pct": None, "ba_pct": None})
