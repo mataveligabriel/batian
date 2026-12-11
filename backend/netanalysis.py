@@ -126,6 +126,36 @@ def _bgp_err_code(le) -> Optional[Tuple[int, int]]:
     return None if code in (None, (0, 0)) else code
 
 
+IP_ADDRESS_IFINDEX = "1.3.6.1.2.1.4.34.1.3"
+IP_ADDRESS_PREFIX = "1.3.6.1.2.1.4.34.1.5"
+
+
+def parse_ip_address_table(ifidx: Dict[str, object], prefix: Dict[str, object]) -> List[Tuple[str, int, int]]:
+    """ipAddressIfIndex/ipAddressPrefix → [(ip, ifIndex, prefixlen)] só IPv4. Índice = tipo(1).tamanho(4).a.b.c.d
+    (alguns agentes omitem o tamanho). O prefixo é o último número do OID apontado por ipAddressPrefix."""
+    out = []
+    for oid, v in ifidx.items():
+        parts = _suffix(oid, IP_ADDRESS_IFINDEX).split(".")
+        if not parts or parts[0] != "1" or not isinstance(v, int):
+            continue
+        octs = parts[2:6] if len(parts) == 6 and parts[1] == "4" else parts[1:5] if len(parts) == 5 else None
+        if not octs:
+            continue
+        ip = ".".join(octs)
+        pv = prefix.get(f"{IP_ADDRESS_PREFIX}.{'.'.join(parts)}")
+        try:
+            plen = int(str(pv).strip(".").split(".")[-1]) if isinstance(pv, str) and pv else 32
+        except ValueError:
+            plen = 32
+        if 0 < plen <= 32:
+            out.append((ip, v, plen))
+    return out
+
+
+async def ip_address_table(client) -> List[Tuple[str, int, int]]:
+    return parse_ip_address_table(await _walk(client, IP_ADDRESS_IFINDEX), await _walk(client, IP_ADDRESS_PREFIX))
+
+
 async def collect_device(client, sample_sec: float = 10) -> dict:
     """Lê tudo o que a análise precisa de um equipamento (tolerante: o que não existir fica vazio)."""
     info = await S.discover_interfaces(client)     # falha aqui = sem SNMP (erro sobe)
@@ -147,6 +177,12 @@ async def collect_device(client, sample_sec: float = 10) -> dict:
     for ip, i in ip_if.items():
         if i in ifaces and ip_mask.get(ip):
             ifaces[i].setdefault("ips", []).append(f"{ip}/{ip_mask[ip]}")
+    if not ip_if:          # só a IP-MIB nova (ipAddressTable, RFC 4293) — ex.: alguns Datacom DmOS
+        for ip, i, plen in await ip_address_table(client):
+            ip_if[ip] = i
+            ip_mask[ip] = str(ipaddress.IPv4Network(f"0.0.0.0/{plen}").netmask)
+            if i in ifaces:
+                ifaces[i].setdefault("ips", []).append(f"{ip}/{ip_mask[ip]}")
 
     # OSPF
     rid = None
