@@ -5637,7 +5637,7 @@ async def _bb_discover(owner: str):
             async with sem:
                 try:
                     client = await _snmp_client(dev, settings)
-                    d = await asyncio.wait_for(netanalysis.collect_device(client, sample_sec=1), timeout=150)
+                    d = await asyncio.wait_for(netanalysis.collect_device(client, sample_sec=1), timeout=300)
                     try:
                         d["vlan_ports"] = await asyncio.wait_for(bbmod.resolve_vlan_ports(client, d.get("ifaces") or {}), timeout=90)
                     except Exception:
@@ -5657,6 +5657,32 @@ async def _bb_discover(owner: str):
                     data[did] = {"ok": False, "error": str(e)[:200]}
         await asyncio.gather(*[one(i, d) for i, d in devs.items()])
         topo = bbmod.build_topology(devs, data, lldp, stacks)
+        # custo OSPF que o SNMP não trouxe (OSPF-MIB de outro processo/fechada na view): lê pela CLI, como na Eng. de tráfego
+        need = sorted({L[sd] for L in topo["links"] if L.get("net") for sd in ("a", "b") if L.get(f"cost_{sd}") is None})
+        cli_costs: Dict[str, Dict[str, int]] = {}
+        ssh_sem = asyncio.Semaphore(6)
+
+        async def cli_one(did):
+            dev = devs.get(did)
+            cmds = teopt.OSPF_CLI.get((dev or {}).get("device_type") or "")
+            if not dev or not cmds:
+                return
+            async with ssh_sem:
+                try:
+                    cli = await _connect_device(dev)
+                    try:
+                        for cmd in cmds:
+                            got = teopt.parse_ospf_cli(_out_text(await asyncio.wait_for(cli.run_command(cmd, timeout=60), timeout=90)))
+                            if got:
+                                cli_costs[did] = got
+                                return
+                    finally:
+                        await cli.close()
+                except Exception:
+                    return
+        if need:
+            await asyncio.gather(*[cli_one(d) for d in need[:200]])
+            bbmod.fill_cli_costs(topo["links"], data, cli_costs)
         for did, d in data.items():
             if d.get("ok"):
                 await db.bb_ifaces.update_one({"owner_id": owner, "dev": did},
@@ -5678,7 +5704,8 @@ async def _bb_discover(owner: str):
                                "text": f"custo OSPF {L['a_if']} ↔ {L['b_if']}: {o.get('cost_a')}/{o.get('cost_b')} → {L.get('cost_a')}/{L.get('cost_b')}"})
             if ev and len(was):
                 await db.bb_events.insert_many(ev[:500])
-        await db.bb_topo.update_one({"owner_id": owner}, {"$set": {"owner_id": owner, "at": now.isoformat(), "devices": list(devs),
+        diag = bbmod.diagnose(devs, data, lldp, topo)
+        await db.bb_topo.update_one({"owner_id": owner}, {"$set": {"owner_id": owner, "at": now.isoformat(), "devices": list(devs), "diag": diag,
                                                                     "ok": sum(1 for v in data.values() if v.get("ok")), **topo}}, upsert=True)
         await _bb_poll(owner)
     except Exception as e:
@@ -5981,6 +6008,29 @@ async def bb_link(lid: str, hours: int = 24, user: dict = Depends(get_current_us
             "load_at": ld.get("at"), "thresholds": {"warn": cfg["warn"], "crit": cfg["crit"]}}
 
 
+async def _bb_ifaces_of(owner: str, did: str) -> dict:
+    """Interfaces guardadas na descoberta; se não tiver (descoberta antiga), lê agora por SNMP e guarda."""
+    d = await db.bb_ifaces.find_one({"owner_id": owner, "dev": did}, {"_id": 0})
+    if d and d.get("ifaces"):
+        return d
+    dev = await db.devices.find_one({"owner_id": owner, "id": did}, {"_id": 0})
+    if not dev:
+        return {}
+    try:
+        client = await _snmp_client(dev)
+        info = await asyncio.wait_for(snmp_service.discover_interfaces(client), timeout=90)
+        try:
+            stack = bbmod.parse_stack(await asyncio.wait_for(client.walk(bbmod.IF_STACK_STATUS), timeout=60))
+        except Exception:
+            stack = {}
+        c = bbmod.compact_ifaces({"ifaces": {i["index"]: i for i in info["interfaces"]}}, stack)
+        await db.bb_ifaces.update_one({"owner_id": owner, "dev": did}, {"$set": {"owner_id": owner, "dev": did, **c}}, upsert=True)
+        return c
+    except Exception as e:
+        logger.warning(f"backbone portas {dev.get('name')}: {e}")
+        return {}
+
+
 @api.get("/backbone/link/{lid}/ports")
 async def bb_link_ports(lid: str, user: dict = Depends(get_current_user)):
     """Portas físicas/LAG dos dois equipamentos do enlace, para escolher à mão onde medir."""
@@ -5990,7 +6040,7 @@ async def bb_link_ports(lid: str, user: dict = Depends(get_current_user)):
         raise HTTPException(status_code=404, detail="Enlace não encontrado")
     out = {}
     for side in ("a", "b"):
-        d = await db.bb_ifaces.find_one({"owner_id": user["id"], "dev": L[side]}, {"_id": 0}) or {}
+        d = await _bb_ifaces_of(user["id"], L[side])
         stack = d.get("stack") or {}
         out[side] = sorted([{"idx": int(i), "name": v[0], "speed": v[1], "lag": len(stack.get(i) or []) > 1}
                             for i, v in (d.get("ifaces") or {}).items()], key=lambda x: (not x["lag"], x["name"]))
@@ -6014,6 +6064,12 @@ async def bb_link_port_set(lid: str, body: dict, user: dict = Depends(get_curren
     except Exception:
         pass
     return {"ok": True, "override": {k: v for k, v in o.items() if k != "owner_id"}}
+
+
+@api.get("/backbone/diag")
+async def bb_diag(user: dict = Depends(get_current_user)):
+    t = await db.bb_topo.find_one({"owner_id": user["id"]}, {"_id": 0, "diag": 1, "at": 1})
+    return {"at": (t or {}).get("at"), "rows": (t or {}).get("diag") or []}
 
 
 @api.get("/backbone/manual-links")

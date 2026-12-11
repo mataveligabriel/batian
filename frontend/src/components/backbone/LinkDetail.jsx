@@ -26,7 +26,8 @@ function PortPick({ id, a, b, onSaved }) {
   const [p, setP] = useState(null);
   const [sel, setSel] = useState("");
   useEffect(() => { api.get(`/backbone/link/${id}/ports`).then(r => { setP(r.data); if (r.data.override) setSel(`${r.data.override.side}:${r.data.override.idx}`); }).catch(() => setP({ a: [], b: [] })); }, [id]);
-  if (!p) return <div className="text-[11px] text-slate-500">carregando portas…</div>;
+  if (!p) return <div className="text-[11px] text-slate-500">lendo as portas dos dois equipamentos…</div>;
+  if (!p.a.length && !p.b.length) return <div className="text-[11px] text-red-300">Não consegui ler as portas por SNMP de nenhum dos dois lados.</div>;
   const save = async (v) => {
     try {
       const [side, idx] = v ? v.split(":") : [null, null];
@@ -103,8 +104,11 @@ export default function LinkDetail({ id, onClose, onChanged }) {
         <div className="rounded border border-line">
           <div className="px-3 py-1.5 text-xs uppercase tracking-wide text-slate-400 border-b border-line">Roteamento</div>
           <div className="divide-y divide-line/60 text-[13px]">
-            <div className="flex px-3 py-1.5"><span className="text-slate-400 flex-1">custo OSPF</span>
-              <span className="font-mono">{L.cost_a ?? "—"} → / {L.cost_b ?? "—"} ←{L.cost_a != null && L.cost_b != null && L.cost_a !== L.cost_b ? <span className="text-amber-300 ml-2">assimétrico</span> : null}</span></div>
+            <div className="flex px-3 py-1.5"><span className="text-slate-400 flex-1">custo OSPF{L.cost_src === "CLI" ? <span className="text-[10px] text-slate-500"> (lido pela CLI)</span> : null}</span>
+              {L.method === "lldp" ? <span className="text-slate-500 text-[12px]">enlace L2 (LLDP) — sem IGP</span>
+                : L.method === "manual" ? <span className="text-slate-500 text-[12px]">enlace criado à mão</span>
+                : L.cost_a == null && L.cost_b == null ? <span className="text-slate-500 text-[12px]">sem OSPF nessa interface (IS-IS?)</span>
+                : <span className="font-mono">{L.cost_a ?? "—"} → / {L.cost_b ?? "—"} ←{L.cost_a != null && L.cost_b != null && L.cost_a !== L.cost_b ? <span className="text-amber-300 ml-2">assimétrico</span> : null}</span>}</div>
             <div className="flex px-3 py-1.5"><span className="text-slate-400 flex-1">livre (capacidade − tráfego)</span>
               <span className="font-mono">{L.capacity_up_mbps ? fmtBps(L.capacity_up_mbps * 1e6 - Math.max(L.ab_bps || 0, L.ba_bps || 0)) : "—"}</span></div>
           </div>

@@ -685,3 +685,85 @@ def unplaced_tokens(unplaced: List[dict]) -> List[dict]:
         for t in u["cand"][:2]:
             c[t].append(u["name"])
     return sorted([{"token": t, "count": len(v), "examples": v[:4]} for t, v in c.items()], key=lambda x: -x["count"])
+
+
+def diagnose(devs: Dict[str, dict], data: Dict[str, dict], lldp: Dict[str, list], topo: dict) -> List[dict]:
+    """Por equipamento: o que a coleta achou e, quando ficou sem enlace, o motivo provável."""
+    nets: Dict[str, set] = defaultdict(set)
+    for did, d in data.items():
+        for f in (d.get("ifaces") or {}).values():
+            for c in f.get("ips") or []:
+                try:
+                    n = ipaddress.IPv4Interface(c).network
+                except ValueError:
+                    continue
+                if 29 <= n.prefixlen <= 31:
+                    nets[str(n)].add(did)
+    nlinks: Dict[str, int] = defaultdict(int)
+    for L in topo.get("links") or []:
+        nlinks[L["a"]] += 1
+        nlinks[L["b"]] += 1
+    nb: Dict[str, int] = defaultdict(int)
+    for b in topo.get("borders") or []:
+        nb[b["dev"]] += 1
+    names = {topodisc.norm_host(str(x)) for dv in devs.values() for x in (dv.get("name"), dv.get("snmp_sys_name")) if x} | \
+            {topodisc.norm_host(str(d.get("sys_name"))) for d in data.values() if d.get("sys_name")}
+    out = []
+    for did, dv in devs.items():
+        d = data.get(did) or {"ok": False, "error": "não lido"}
+        ifs = d.get("ifaces") or {}
+        mine = [n for n, s in nets.items() if did in s]
+        alone = [n for n in mine if len(nets[n]) == 1]
+        ll = lldp.get(did) or []
+        ll_match = sum(1 for x in ll if topodisc.norm_host(x.get("sys_name") or "") in names)
+        row = {"id": did, "name": dv.get("name"), "type": dv.get("device_type"), "ok": bool(d.get("ok")), "error": d.get("error") if not d.get("ok") else None,
+               "sys_name": d.get("sys_name"), "ifaces": len(ifs), "p2p": len(mine), "p2p_alone": len(alone), "lldp": len(ll), "lldp_match": ll_match,
+               "ospf": bool((d.get("ospf") or {}).get("enabled")), "vlan_ports": len(d.get("vlan_ports") or {}), "links": nlinks.get(did, 0),
+               "borders": nb.get(did, 0)}
+        if not row["ok"]:
+            why = f"SNMP: {row['error']}"
+        elif row["links"]:
+            why = ""
+        elif not ifs:
+            why = "SNMP respondeu mas sem interfaces (IF-MIB)"
+        elif not mine and not ll:
+            why = "sem IP ponto a ponto (/29–/31) e sem LLDP pela SNMP"
+        elif mine and len(alone) == len(mine) and not ll_match:
+            why = f"tem {len(mine)} /30 mas o outro lado não está no escopo" + (f"; LLDP vê {len(ll)} vizinho(s) que não casaram pelo nome" if ll else "")
+        elif ll and not ll_match:
+            why = f"LLDP vê {len(ll)} vizinho(s), nenhum casou pelo nome com os equipamentos do escopo"
+        else:
+            why = "enlaces descartados (sub-rede com mais de 2 equipamentos?)"
+        row["why"] = why
+        out.append(row)
+    return sorted(out, key=lambda r: (r["links"] > 0, r["ok"], (r["name"] or "").lower()))
+
+
+def side_ip(data: dict, did: str, idx, net: Optional[str]) -> Optional[str]:
+    """IP da interface idx que está dentro da sub-rede do enlace."""
+    if not net or idx is None:
+        return None
+    f = ((data.get(did) or {}).get("ifaces") or {}).get(idx) or {}
+    for c in f.get("ips") or []:
+        try:
+            ii = ipaddress.IPv4Interface(c)
+        except ValueError:
+            continue
+        if str(ii.network) == net:
+            return str(ii.ip)
+    return None
+
+
+def fill_cli_costs(links: List[dict], data: dict, costs_by_dev: Dict[str, Dict[str, int]]) -> int:
+    """Custo OSPF que o SNMP não trouxe, pelo IP da interface na saída da CLI ({dev: {ip: custo}})."""
+    n = 0
+    for L in links:
+        for sd in ("a", "b"):
+            if L.get(f"cost_{sd}") is None:
+                ip = side_ip(data, L[sd], L[f"{sd}_idx"], L.get("net"))
+                c = (costs_by_dev.get(L[sd]) or {}).get(ip or "")
+                if c is not None:
+                    L[f"cost_{sd}"] = c
+                    L["cost_src"] = "CLI"
+                    n += 1
+    return n

@@ -238,3 +238,21 @@ def test_manual_link():
     assert bb.poll_targets({"links": [L]}) == {"d1": [1, 2, 31]}
     L2 = bb.manual_link({"id": "m_2", "a": "d1", "a_idx": 31, "b": "d2", "b_idx": 5, "capacity_mbps": 500}, di)
     assert L2["capacity_mbps"] == 500.0 and L2["b_if"] == "GE0/0/5"
+
+
+def test_diagnose():
+    devs = {"d1": {"name": "DM4270-X"}, "d2": {"name": "PE-Y"}, "d3": {"name": "SW-Z"}}
+    data = {"d1": {"ok": True, "ifaces": {1: {"name": "ten-gigabit-ethernet-1/1/1", "ips": ["10.0.0.1/30"]}}},
+            "d2": {"ok": False, "error": "sem resposta SNMP"},
+            "d3": {"ok": True, "ifaces": {1: {"name": "x", "ips": []}}}}
+    rows = {r["id"]: r for r in bb.diagnose(devs, data, {"d3": [{"sys_name": "OUTRO"}]}, {"links": []})}
+    assert "outro lado não está no escopo" in rows["d1"]["why"]
+    assert rows["d2"]["why"].startswith("SNMP")
+    assert "nenhum casou" in rows["d3"]["why"]
+
+
+def test_fill_cli_costs():
+    data = {"d1": {"ifaces": {10: {"name": "Vlanif424", "ips": ["172.25.45.1/30"]}}}, "d2": {"ifaces": {20: {"name": "Vlanif424", "ips": ["172.25.45.2/30"]}}}}
+    links = [{"a": "d1", "b": "d2", "a_idx": 10, "b_idx": 20, "net": "172.25.45.0/30", "cost_a": None, "cost_b": 5}]
+    assert bb.fill_cli_costs(links, data, {"d1": {"172.25.45.1": 100}}) == 1
+    assert links[0]["cost_a"] == 100 and links[0]["cost_b"] == 5 and links[0]["cost_src"] == "CLI"

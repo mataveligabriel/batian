@@ -9,6 +9,7 @@ import LinkDetail from "@/components/backbone/LinkDetail";
 import Places, { CityPick } from "@/components/backbone/Places";
 import Settings from "@/components/backbone/Settings";
 import ManualLinks from "@/components/backbone/ManualLinks";
+import Diag from "@/components/backbone/Diag";
 import { ago, fmtBps, fmtMbps } from "@/components/backbone/util";
 import Alarms from "@/components/backbone/Alarms";
 
@@ -128,8 +129,8 @@ export default function Backbone() {
           <Button size="sm" variant="outline" onClick={() => setSide({ kind: "settings" })} className="h-7 border-line bg-transparent text-xs"><Cog className="w-3.5 h-3.5" /></Button>
           <Button size="sm" variant="outline" onClick={discover} disabled={v.running} title="Redescobrir a topologia agora" className="h-7 border-line bg-transparent text-xs"><Radar className="w-3.5 h-3.5" /></Button>
         </div>
-        {!!v.errors.length && <details className="mt-2 text-[11px] text-amber-300"><summary className="cursor-pointer">{v.errors.length} equipamento(s) sem leitura</summary>
-          {v.errors.map((e, i) => <div key={i} className="text-slate-400 truncate" title={e.error}>{e.name}: {e.error}</div>)}</details>}
+        <button onClick={() => setSide({ kind: "diag" })} className={`mt-2 text-[11px] hover:underline ${v.errors.length ? "text-amber-300" : "text-slate-400"}`}>
+          Diagnóstico da coleta{v.errors.length ? ` · ${v.errors.length} sem leitura` : ""}</button>
       </div>
 
       {edit && <div className="absolute bottom-14 left-1/2 -translate-x-1/2 rounded-full bg-sky-600 text-white text-xs px-4 py-1.5 shadow-lg">
@@ -177,6 +178,7 @@ export default function Backbone() {
       {side && (
         <div className={`${panel} absolute top-3 bottom-3 right-[22rem] w-[30rem] max-w-[calc(100vw-24rem)] overflow-hidden`}>
           {side.kind === "link" && <LinkDetail id={side.id} onClose={() => setSide(null)} onChanged={() => { setSide(null); load(); }} />}
+          {side.kind === "diag" && <Diag onClose={() => setSide(null)} />}
           {side.kind === "manual" && <ManualLinks onClose={() => setSide(null)} onSaved={load} />}
           {side.kind === "places" && <Places tokens={v.unplaced_tokens} unplaced={v.unplaced} onClose={() => setSide(null)} onSaved={load} />}
           {side.kind === "settings" && <Settings onClose={() => setSide(null)} onSaved={load} />}
