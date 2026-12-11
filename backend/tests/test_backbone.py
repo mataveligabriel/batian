@@ -224,3 +224,17 @@ def test_manual_device_place_and_city_move():
                     {"d2": {"name": "Alegre", "uf": "ES", "lat": -20.76, "lon": -41.53}}, {"ES:VITORIA": {"lat": -20.3, "lon": -40.29}})
     assert dv["d2"]["place"]["key"] == "ES:ALEGRE" and dv["d2"]["how"] == "manual"
     assert dv["d1"]["place"]["lat"] == -20.3 and dv["d1"]["place"]["moved"]
+
+
+def test_manual_link():
+    di = {"d1": bb.compact_ifaces({"ifaces": {31: {"name": "Eth-Trunk1", "speed_mbps": 20000}, 1: {"name": "XGE0/0/1", "speed_mbps": 10000},
+                                              2: {"name": "XGE0/0/2", "speed_mbps": 10000}}}, {31: [1, 2]}),
+          "d2": bb.compact_ifaces({"ifaces": {5: {"name": "GE0/0/5", "speed_mbps": 1000}}}, {})}
+    L = bb.manual_link({"id": "m_1", "a": "d1", "a_idx": 31, "b": "d2", "b_idx": None, "name": "rádio PTP"}, di)
+    assert L["a_if"] == "Eth-Trunk1" and L["capacity_mbps"] == 20000 and len(L["members_a"]) == 2 and L["b_idx"] is None
+    R = bb.apply_load({"links": [L]}, {"d1:31": {"out_bps": 2e9, "in_bps": 1e9, "oper": "up"},
+                                       "d1:1": {"out_bps": 1e9, "in_bps": 5e8, "oper": "up"}, "d1:2": {"out_bps": 1e9, "in_bps": 5e8, "oper": "up"}})[0]
+    assert R["ab_bps"] == 2e9 and R["ba_bps"] == 1e9 and R["pct"] == 10.0
+    assert bb.poll_targets({"links": [L]}) == {"d1": [1, 2, 31]}
+    L2 = bb.manual_link({"id": "m_2", "a": "d1", "a_idx": 31, "b": "d2", "b_idx": 5, "capacity_mbps": 500}, di)
+    assert L2["capacity_mbps"] == 500.0 and L2["b_if"] == "GE0/0/5"

@@ -321,6 +321,29 @@ def apply_overrides(topo: dict, overrides: Dict[str, dict], dev_ifaces: Dict[str
     return {**topo, "links": links}
 
 
+def manual_link(m: dict, dev_ifaces: Dict[str, dict]) -> Optional[dict]:
+    """Enlace criado à mão: {id, a, a_idx, b, b_idx?, name}. Porta LAG vira membros; capacidade = soma das físicas."""
+    def side(did, idx):
+        di = dev_ifaces.get(did) or {}
+        ifs = {int(k): v for k, v in (di.get("ifaces") or {}).items()}
+        stack = {int(k): v for k, v in (di.get("stack") or {}).items()}
+        if idx is None:
+            return None, [], None
+        leaves = stack_leaves(stack, int(idx))
+        mem = [{"idx": i, "name": (ifs.get(i) or [f"ifIndex {i}"])[0], "speed": (ifs.get(i) or [None, 0])[1] or 0} for i in leaves]
+        speed = sum(x["speed"] for x in mem) or (ifs.get(int(idx)) or [None, 0])[1] or None
+        return (ifs.get(int(idx)) or [f"ifIndex {idx}"])[0], (mem if len(mem) > 1 else []), speed
+    if not m.get("a") or m.get("a_idx") is None or not m.get("b"):
+        return None
+    an, am, asp = side(m["a"], m["a_idx"])
+    bn, bm, bsp = side(m["b"], m.get("b_idx"))
+    caps = [c for c in (asp, bsp) if c]
+    return {"id": m["id"], "a": m["a"], "b": m["b"], "a_idx": int(m["a_idx"]), "b_idx": int(m["b_idx"]) if m.get("b_idx") is not None else None,
+            "a_if": an, "b_if": bn or "—", "alias": m.get("name") or "", "capacity_mbps": float(m["capacity_mbps"]) if m.get("capacity_mbps") else (min(caps) if caps else None),
+            "method": "manual", "net": None, "cost_a": None, "cost_b": None,
+            "members_a": am, "members_b": [] if am else bm, "phys": False, "manual": True, "cap_fixed": bool(m.get("capacity_mbps"))}
+
+
 def compact_ifaces(data: dict, stack: dict) -> dict:
     """Lista de interfaces de um equipamento para a escolha manual (só físicas/LAG com velocidade)."""
     ifs = {str(i): [f.get("name"), f.get("speed_mbps") or 0] for i, f in (data.get("ifaces") or {}).items()
@@ -384,7 +407,7 @@ def apply_load(topo: dict, load: Dict[str, dict]) -> List[dict]:
             so, si = sum(m["out_bps"] or 0 for m in mem), sum(m["in_bps"] or 0 for m in mem)   # Vlanif: o que conta é a porta física
             ab, ba = (so, si) if side == "a" else (si, so)
         up = [m for m in mem if m["oper"] == "up"]
-        if mem and sum(m["speed"] for m in mem):
+        if mem and sum(m["speed"] for m in mem) and not L.get("cap_fixed"):
             cap = sum(m["speed"] for m in mem)           # LAG: a capacidade é a soma dos membros, não o ifHighSpeed do trunk/subinterface
         cap_up = sum(m["speed"] for m in up) if mem and any(m["oper"] for m in mem) else cap
         eff = cap_up or cap                              # % sobre o que está no ar (2 de 4 membros = metade)

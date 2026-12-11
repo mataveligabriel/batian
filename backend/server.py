@@ -5693,11 +5693,17 @@ async def _bb_topo(owner: str, proj: Optional[dict] = None) -> Optional[dict]:
     if not topo:
         return None
     ov = {o["link"]: o async for o in db.bb_overrides.find({"owner_id": owner}, {"_id": 0})}
-    if not ov:
+    manual = [m async for m in db.bb_manual_links.find({"owner_id": owner}, {"_id": 0})]
+    hidden = {h["link"] async for h in db.bb_hidden.find({"owner_id": owner}, {"_id": 0, "link": 1})}
+    if not ov and not manual and not hidden:
         return topo
-    devs = {L[o["side"]] for L in topo.get("links") or [] for o in [ov.get(L["id"])] if o}
+    devs = {L[o["side"]] for L in topo.get("links") or [] for o in [ov.get(L["id"])] if o} | {m[k] for m in manual for k in ("a", "b")}
     di = {d["dev"]: d async for d in db.bb_ifaces.find({"owner_id": owner, "dev": {"$in": list(devs)}}, {"_id": 0})}
-    return bbmod.apply_overrides(topo, ov, di)
+    topo = bbmod.apply_overrides(topo, ov, di)
+    links = [L for L in topo.get("links") or [] if L["id"] not in hidden]
+    links += [x for x in (bbmod.manual_link(m, di) for m in manual) if x]
+    devices = list(dict.fromkeys(list(topo.get("devices") or []) + [m[k] for m in manual for k in ("a", "b")]))
+    return {**topo, "links": links, "devices": devices}
 
 
 async def _bb_poll(owner: str) -> dict:
@@ -6008,6 +6014,72 @@ async def bb_link_port_set(lid: str, body: dict, user: dict = Depends(get_curren
     except Exception:
         pass
     return {"ok": True, "override": {k: v for k, v in o.items() if k != "owner_id"}}
+
+
+@api.get("/backbone/manual-links")
+async def bb_manual_list(user: dict = Depends(get_current_user)):
+    """Enlaces criados à mão + os equipamentos já lidos (com interfaces) para o formulário."""
+    rows = [m async for m in db.bb_manual_links.find({"owner_id": user["id"]}, {"_id": 0, "owner_id": 0})]
+    di = {d["dev"]: d async for d in db.bb_ifaces.find({"owner_id": user["id"]}, {"_id": 0})}
+    names = {d["id"]: d["name"] async for d in db.devices.find({"owner_id": user["id"], "id": {"$in": list(di)}}, {"_id": 0, "id": 1, "name": 1})}
+    devices = []
+    for did, d in di.items():
+        if did not in names:
+            continue
+        stack = d.get("stack") or {}
+        devices.append({"id": did, "name": names[did], "ifaces": sorted([{"idx": int(i), "name": v[0], "speed": v[1], "lag": len(stack.get(i) or []) > 1}
+                                                                           for i, v in (d.get("ifaces") or {}).items()], key=lambda x: (not x["lag"], x["name"]))})
+    devices.sort(key=lambda x: x["name"].lower())
+    for m in rows:
+        m["a_name"], m["b_name"] = names.get(m["a"], "?"), names.get(m["b"], "?")
+    return {"links": rows, "devices": devices}
+
+
+@api.post("/backbone/manual-links")
+async def bb_manual_create(body: dict, user: dict = Depends(get_current_user)):
+    _no_viewer(user)
+    a, b = str(body.get("a") or ""), str(body.get("b") or "")
+    if not a or not b or a == b or body.get("a_idx") in (None, ""):
+        raise HTTPException(status_code=400, detail="Escolha os dois equipamentos (diferentes) e a interface do lado A")
+    n = await db.devices.count_documents({"owner_id": user["id"], "id": {"$in": [a, b]}})
+    if n != 2:
+        raise HTTPException(status_code=404, detail="Equipamento não encontrado")
+    try:
+        cap = float(body["capacity_mbps"]) if body.get("capacity_mbps") not in (None, "") else None
+    except (TypeError, ValueError):
+        raise HTTPException(status_code=400, detail="Capacidade inválida")
+    m = {"owner_id": user["id"], "id": f"m_{uuid.uuid4().hex[:12]}", "a": a, "a_idx": int(body["a_idx"]), "b": b,
+         "b_idx": int(body["b_idx"]) if body.get("b_idx") not in (None, "") else None, "name": str(body.get("name") or "")[:80],
+         "capacity_mbps": cap, "created_at": datetime.now(timezone.utc).isoformat()}
+    await db.bb_manual_links.insert_one(dict(m))
+    try:
+        await asyncio.wait_for(_bb_poll(user["id"]), timeout=60)
+    except Exception:
+        pass
+    return {k: v for k, v in m.items() if k != "owner_id"}
+
+
+@api.delete("/backbone/manual-links/{mid}")
+async def bb_manual_delete(mid: str, user: dict = Depends(get_current_user)):
+    _no_viewer(user)
+    r = await db.bb_manual_links.delete_one({"owner_id": user["id"], "id": mid})
+    return {"deleted": r.deleted_count}
+
+
+@api.post("/backbone/link/{lid}/hide")
+async def bb_link_hide(lid: str, body: dict, user: dict = Depends(get_current_user)):
+    """Esconde um enlace achado automaticamente que está errado (ou mostra de novo)."""
+    _no_viewer(user)
+    if body.get("hidden", True):
+        await db.bb_hidden.update_one({"owner_id": user["id"], "link": lid}, {"$set": {"owner_id": user["id"], "link": lid}}, upsert=True)
+    else:
+        await db.bb_hidden.delete_one({"owner_id": user["id"], "link": lid})
+    return {"ok": True}
+
+
+@api.get("/backbone/hidden-links")
+async def bb_hidden_list(user: dict = Depends(get_current_user)):
+    return [h["link"] async for h in db.bb_hidden.find({"owner_id": user["id"]}, {"_id": 0, "link": 1})]
 
 
 @api.get("/backbone/events")
