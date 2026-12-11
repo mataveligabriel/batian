@@ -79,6 +79,84 @@ def link_capacity(a_if: str, a_speed, b_if: str, b_speed) -> Optional[float]:
     return min(sp) if sp else None
 
 
+# ---- Vlanif/irb → porta física: IP do vizinho (/30–/31) → ARP (MAC) → tabela MAC da VLAN (bridge port) → ifIndex
+ARP_PHYS = "1.3.6.1.2.1.4.22.1.2"            # ipNetToMediaPhysAddress.ifIndex.ip
+ARP_PHYS2 = "1.3.6.1.2.1.4.35.1.4"           # ipNetToPhysicalPhysAddress.ifIndex.1.4.ip
+QFDB_PORT = "1.3.6.1.2.1.17.7.1.2.2.1.2"     # dot1qTpFdbPort.fdbId(vlan).mac
+FDB_PORT = "1.3.6.1.2.1.17.4.3.1.2"          # dot1dTpFdbPort.mac (sem VLAN)
+BASE_PORT_IF = "1.3.6.1.2.1.17.1.4.1.2"      # dot1dBasePortIfIndex.port
+
+
+def vlan_id(name: str) -> Optional[int]:
+    m = re.match(r"^(?:vlanif|vlan-?interface|vlan|irb\.|bvi|ve|svi)\s*(\d{1,4})$", (name or "").strip(), re.I)
+    return int(m.group(1)) if m and 1 <= int(m.group(1)) <= 4094 else None
+
+
+def vlan_peer_targets(ifaces: Dict[int, dict]) -> List[Tuple[int, int, str]]:
+    """(ifIndex, vlan, IP do vizinho) das interfaces de VLAN com IP ponto a ponto."""
+    out = []
+    for idx, f in ifaces.items():
+        v = vlan_id(f.get("name") or "")
+        if not v:
+            continue
+        for cidr in f.get("ips") or []:
+            try:
+                ipi = ipaddress.IPv4Interface(cidr)
+            except ValueError:
+                continue
+            if ipi.network.prefixlen not in (30, 31):
+                continue
+            hosts = [h for h in (ipi.network.hosts() if ipi.network.prefixlen == 30 else ipi.network) if h != ipi.ip]
+            if len(hosts) == 1:
+                out.append((idx, v, str(hosts[0])))
+    return out
+
+
+def mac_bytes(v) -> Optional[bytes]:
+    if isinstance(v, bytes):
+        b = v
+    elif isinstance(v, str):
+        b = None
+        for enc in ("latin-1", "utf-8"):
+            try:
+                x = v.encode(enc)
+            except UnicodeEncodeError:
+                continue
+            if len(x) == 6:
+                b = x
+                break
+        if b is None:
+            hx = re.sub(r"[^0-9a-fA-F]", "", v)
+            b = bytes.fromhex(hx) if len(hx) == 12 else None
+    else:
+        return None
+    return b if b and len(b) == 6 and any(b) else None
+
+
+async def resolve_vlan_ports(client, ifaces: Dict[int, dict]) -> Dict[int, int]:
+    """{ifIndex da Vlanif: ifIndex da porta (física ou Eth-Trunk) por onde o vizinho é aprendido}."""
+    out: Dict[int, int] = {}
+    for idx, vlan, peer in vlan_peer_targets(ifaces)[:200]:
+        try:
+            r = await client.get([f"{ARP_PHYS}.{idx}.{peer}", f"{ARP_PHYS2}.{idx}.1.4.{peer}"])
+            mac = mac_bytes(r.get(f"{ARP_PHYS}.{idx}.{peer}")) or mac_bytes(r.get(f"{ARP_PHYS2}.{idx}.1.4.{peer}"))
+            if not mac:
+                continue
+            md = ".".join(str(x) for x in mac)
+            r = await client.get([f"{QFDB_PORT}.{vlan}.{md}", f"{FDB_PORT}.{md}"])
+            bport = next((x for x in (r.get(f"{QFDB_PORT}.{vlan}.{md}"), r.get(f"{FDB_PORT}.{md}")) if isinstance(x, int) and x > 0), None)
+            if not bport:
+                continue
+            r = await client.get([f"{BASE_PORT_IF}.{bport}"])
+            ifx = r.get(f"{BASE_PORT_IF}.{bport}")
+            ifx = ifx if isinstance(ifx, int) and ifx > 0 else (bport if bport in ifaces else None)
+            if ifx and ifx != idx:
+                out[idx] = ifx
+        except Exception:
+            continue
+    return out
+
+
 def link_id(a: str, ai, b: str, bi) -> str:
     return f"{a[:8]}_{ai}-{b[:8]}_{bi}"
 
@@ -190,18 +268,64 @@ def build_topology(devs: Dict[str, dict], data: Dict[str, dict], lldp: Dict[str,
     for r in rows:
         if r["a_idx"] is None:
             continue
-        phys = phys_ports(r) if (is_logical(r["a_if"]) or is_logical(r["b_if"])) else []
+        phys, pside, via = [], "a", ""
+        for sd in ("a", "b"):
+            if not vlan_id(r[f"{sd}_if"]):
+                continue
+            port = ((ok.get(r[sd]) or {}).get("vlan_ports") or {}).get(r[f"{sd}_idx"])
+            if port is None:
+                port = ((ok.get(r[sd]) or {}).get("vlan_ports") or {}).get(str(r[f"{sd}_idx"]))
+            if port:
+                ifs = (ok.get(r[sd]) or {}).get("ifaces") or {}
+                leaves = stack_leaves(stacks.get(r[sd]) or {}, port) or [port]
+                phys = [{"idx": i, "name": (ifs.get(i) or {}).get("name") or f"ifIndex {i}", "speed": (ifs.get(i) or {}).get("speed_mbps") or 0,
+                         "port": (ifs.get(port) or {}).get("name")} for i in leaves]
+                pside, via = sd, "ARP/MAC"
+                break
+        if not phys and (is_logical(r["a_if"]) or is_logical(r["b_if"])):
+            phys = phys_ports(r)
+            via = "LLDP" if phys else ""
         links.append({"id": link_id(r["a"], r["a_idx"], r["b"], r["b_idx"]), "a": r["a"], "b": r["b"],
                       "a_idx": r["a_idx"], "b_idx": r["b_idx"], "a_if": r["a_if"], "b_if": r["b_if"], "alias": r.get("a_alias") or "",
                       "capacity_mbps": side_cap_link(r),
                       "method": r["method"], "net": r.get("net"),
                       "cost_a": _cost(ok, r["a"], r["a_idx"]), "cost_b": _cost(ok, r["b"], r["b_idx"]),
-                      "members_a": phys or _members(ok, stacks, r["a"], r["a_idx"]), "members_b": [] if phys else _members(ok, stacks, r["b"], r["b_idx"]),
-                      "phys": bool(phys)})
+                      "members_a": (phys if pside == "a" else []) if phys else _members(ok, stacks, r["a"], r["a_idx"]),
+                      "members_b": (phys if pside == "b" else []) if phys else _members(ok, stacks, r["b"], r["b_idx"]),
+                      "phys": bool(phys), "phys_via": via, "phys_port": (phys[0].get("port") if phys else None)})
         if phys and sum(m["speed"] for m in phys):
             links[-1]["capacity_mbps"] = sum(m["speed"] for m in phys)
     return {"links": links, "borders": borders(devs, ok, own_ips),
             "errors": {d: v.get("error") for d, v in data.items() if not v.get("ok")}}
+
+
+def apply_overrides(topo: dict, overrides: Dict[str, dict], dev_ifaces: Dict[str, dict]) -> dict:
+    """Porta física escolhida à mão para um enlace (quando ARP/MAC e LLDP não acham): {link_id: {side, idx}}.
+    dev_ifaces: {dev: {"ifaces": {idx: [nome, velocidade]}, "stack": {idx: [lower]}}}."""
+    if not overrides:
+        return topo
+    links = []
+    for L in topo.get("links") or []:
+        o = overrides.get(L["id"])
+        if o and o.get("side") in ("a", "b") and o.get("idx"):
+            di = dev_ifaces.get(L[o["side"]]) or {}
+            ifs = {int(k): v for k, v in (di.get("ifaces") or {}).items()}
+            stack = {int(k): v for k, v in (di.get("stack") or {}).items()}
+            port = int(o["idx"])
+            leaves = stack_leaves(stack, port) or [port]
+            mem = [{"idx": i, "name": (ifs.get(i) or [f"ifIndex {i}"])[0], "speed": (ifs.get(i) or [None, 0])[1] or 0,
+                    "port": (ifs.get(port) or [f"ifIndex {port}"])[0]} for i in leaves]
+            L = {**L, "members_a": mem if o["side"] == "a" else [], "members_b": mem if o["side"] == "b" else [],
+                 "phys": True, "phys_via": "manual", "phys_port": mem[0]["port"]}
+        links.append(L)
+    return {**topo, "links": links}
+
+
+def compact_ifaces(data: dict, stack: dict) -> dict:
+    """Lista de interfaces de um equipamento para a escolha manual (só físicas/LAG com velocidade)."""
+    ifs = {str(i): [f.get("name"), f.get("speed_mbps") or 0] for i, f in (data.get("ifaces") or {}).items()
+           if f.get("name") and not is_logical(f.get("name")) and (f.get("speed_mbps") or i in stack)}
+    return {"ifaces": ifs, "stack": {str(k): v for k, v in (stack or {}).items()}}
 
 
 def poll_targets(topo: dict) -> Dict[str, List[int]]:
@@ -257,8 +381,8 @@ def apply_load(topo: dict, load: Dict[str, dict]) -> List[dict]:
             mx = max([v for v in (M.get("in_bps"), M.get("out_bps")) if v is not None] or [None]) if M else None
             mem.append({**m, "in_bps": M.get("in_bps"), "out_bps": M.get("out_bps"), "oper": M.get("oper"), "pct": _pct(mx, m["speed"])})
         if L.get("phys") and mem and any(m["out_bps"] is not None for m in mem):
-            ab = sum(m["out_bps"] or 0 for m in mem)       # Vlanif: o tráfego real é o das portas físicas (lado A)
-            ba = sum(m["in_bps"] or 0 for m in mem)
+            so, si = sum(m["out_bps"] or 0 for m in mem), sum(m["in_bps"] or 0 for m in mem)   # Vlanif: o que conta é a porta física
+            ab, ba = (so, si) if side == "a" else (si, so)
         up = [m for m in mem if m["oper"] == "up"]
         if mem and sum(m["speed"] for m in mem):
             cap = sum(m["speed"] for m in mem)           # LAG: a capacidade é a soma dos membros, não o ifHighSpeed do trunk/subinterface
@@ -295,14 +419,22 @@ def border_load(topo: dict, load: Dict[str, dict]) -> List[dict]:
     return out
 
 
-def devinfo(devs: Dict[str, dict], by_sigla: Dict[str, dict], by_name: Dict[str, Optional[dict]]) -> Dict[str, dict]:
+def devinfo(devs: Dict[str, dict], by_sigla: Dict[str, dict], by_name: Dict[str, Optional[dict]],
+            dev_place: Optional[Dict[str, dict]] = None, city_pos: Optional[Dict[str, dict]] = None) -> Dict[str, dict]:
+    """dev_place: cidade escolhida à mão por equipamento (ganha do hostname); city_pos: posição de uma cidade arrastada no mapa."""
+    dev_place, city_pos = dev_place or {}, city_pos or {}
     out = {}
     for did, d in devs.items():
-        p, how, cand = geoloc.resolve(d.get("name") or "", by_sigla, by_name)
+        if dev_place.get(did):
+            p, how, cand = dev_place[did], "manual", []
+        else:
+            p, how, cand = geoloc.resolve(d.get("name") or "", by_sigla, by_name)
         place = None
         if p:
-            place = {"key": f"{p['uf']}:{geoloc.norm(p['name'])}", "name": p["name"], "uf": p["uf"], "lat": p["lat"], "lon": p["lon"],
-                     "region": geoloc.region(p["uf"]), "sigla": p.get("sigla")}
+            key = f"{p['uf']}:{geoloc.norm(p['name'])}"
+            pos = city_pos.get(key) or {}
+            place = {"key": key, "name": p["name"], "uf": p["uf"], "lat": pos.get("lat", p["lat"]), "lon": pos.get("lon", p["lon"]),
+                     "region": geoloc.region(p["uf"]), "sigla": p.get("sigla"), "moved": bool(pos)}
         out[did] = {"id": did, "name": d.get("name") or did, "host": d.get("host") or "", "role": geoloc.role(d.get("name") or "") or "OUTRO",
                     "tags": list(d.get("tags") or []),
                     "place": place, "how": how, "cand": cand}
@@ -386,7 +518,7 @@ def view(links: List[dict], brd: List[dict], dv: Dict[str, dict], flaps: Dict[st
         p = x["place"]
         if not p:
             continue
-        c = cities.setdefault(p["key"], {"key": p["key"], "name": p["name"], "uf": p["uf"], "region": p["region"], "lat": p["lat"],
+        c = cities.setdefault(p["key"], {"key": p["key"], "name": p["name"], "uf": p["uf"], "region": p["region"], "moved": p.get("moved"), "lat": p["lat"],
                                          "lon": p["lon"], "devices": [], "roles": defaultdict(int), "worst": None, "worst_label": ""})
         c["devices"].append(d)
         c["roles"][x["role"]] += 1

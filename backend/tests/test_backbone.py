@@ -165,3 +165,62 @@ def test_subif_on_trunk_uses_member_capacity():
     L = bb.apply_load(topo, load)[0]
     assert L["capacity_mbps"] == 40000 and L["capacity_up_mbps"] == 20000
     assert L["own_pct"] == 4.6 and L["trunk_pct"] == 17.0 and L["pct"] == 17.0 and not L["cap_suspect"]
+
+
+def test_vlan_targets_and_mac():
+    ifs = {10: {"name": "Vlanif2456", "ips": ["172.25.45.17/30"]}, 11: {"name": "Vlanif9", "ips": ["10.0.0.1/24"]},
+           12: {"name": "GE0/0/1", "ips": ["10.1.1.1/30"]}, 13: {"name": "irb.300", "ips": ["10.2.2.0/31"]}}
+    assert bb.vlan_peer_targets(ifs) == [(10, 2456, "172.25.45.18"), (13, 300, "10.2.2.1")]
+    assert bb.mac_bytes("\x00\x1a\x2b\x3c\x4d\x5e") == bytes([0, 0x1a, 0x2b, 0x3c, 0x4d, 0x5e])
+    assert bb.mac_bytes("00:1a:2b:3c:4d:5e") == bytes([0, 0x1a, 0x2b, 0x3c, 0x4d, 0x5e])
+
+
+def test_resolve_vlan_ports_fake_snmp():
+    import asyncio
+
+    class C:
+        async def get(self, oids):
+            db = {f"{bb.ARP_PHYS}.10.172.25.45.18": "\x00\x1a\x2b\x3c\x4d\x5e",
+                  f"{bb.QFDB_PORT}.2456.0.26.43.60.77.94": 7, f"{bb.BASE_PORT_IF}.7": 31}
+            return {o: db.get(o) for o in oids}
+    ifs = {10: {"name": "Vlanif2456", "ips": ["172.25.45.17/30"]}, 31: {"name": "Eth-Trunk1"}}
+    assert asyncio.run(bb.resolve_vlan_ports(C(), ifs)) == {10: 31}
+
+
+def test_build_topology_vlanif_via_arp():
+    devs = {"d1": {"name": "6720 SANTA CLARA"}, "d2": {"name": "S6730-DORES"}}
+    data = {"d1": {"ok": True, "ifaces": {10: {"name": "Vlanif2456", "ips": ["172.25.45.17/30"], "speed_mbps": 1000},
+                                         31: {"name": "Eth-Trunk1", "speed_mbps": 20000}, 1: {"name": "XGE0/0/1", "speed_mbps": 10000},
+                                         2: {"name": "XGE0/0/2", "speed_mbps": 10000}}, "vlan_ports": {10: 31}},
+            "d2": {"ok": True, "ifaces": {20: {"name": "Vlanif2456", "ips": ["172.25.45.18/30"], "speed_mbps": 1000}}}}
+    topo = bb.build_topology(devs, data, {}, {"d1": {31: [1, 2]}})
+    L = topo["links"][0]
+    side = "members_a" if L["a"] == "d1" else "members_b"
+    assert L["phys"] and L["phys_via"] == "ARP/MAC" and [m["name"] for m in L[side]] == ["XGE0/0/1", "XGE0/0/2"]
+    load = {"d1:1": {"out_bps": 3e9, "in_bps": 1e9, "oper": "up"}, "d1:2": {"out_bps": 2e9, "in_bps": 1e9, "oper": "up"}, "d1:10": {"out_bps": 1}}
+    R = bb.apply_load(topo, load)[0]
+    d1_out = R["ab_bps"] if R["a"] == "d1" else R["ba_bps"]
+    assert d1_out == 5e9 and R["capacity_mbps"] == 20000 and R["pct"] == 25.0
+
+
+def test_manual_override():
+    topo = {"links": [{"id": "L", "a": "d1", "b": "d2", "a_idx": 10, "b_idx": 20, "a_if": "Vlanif2456", "b_if": "Vlanif2456",
+                       "capacity_mbps": None, "members_a": [], "members_b": []}], "borders": []}
+    di = {"d2": bb.compact_ifaces({"ifaces": {31: {"name": "Eth-Trunk1", "speed_mbps": 20000}, 1: {"name": "XGE0/0/1", "speed_mbps": 10000},
+                                              2: {"name": "XGE0/0/2", "speed_mbps": 10000}, 20: {"name": "Vlanif2456", "speed_mbps": 1000}}},
+                                  {31: [1, 2]})}
+    assert "20" not in di["d2"]["ifaces"]
+    t = bb.apply_overrides(topo, {"L": {"side": "b", "idx": 31}}, di)
+    L = t["links"][0]
+    assert L["phys_via"] == "manual" and L["phys_port"] == "Eth-Trunk1" and [m["idx"] for m in L["members_b"]] == [1, 2]
+    assert bb.poll_targets(t)["d2"] == [1, 2, 20]
+    R = bb.apply_load(t, {"d2:1": {"in_bps": 4e9, "out_bps": 1e9, "oper": "up"}, "d2:2": {"in_bps": 4e9, "out_bps": 1e9, "oper": "up"}})[0]
+    assert R["ab_bps"] == 8e9 and R["pct"] == 40.0
+
+
+def test_manual_device_place_and_city_move():
+    seeds = {p["sigla"]: p for p in g.seed_places()}
+    dv = bb.devinfo({"d1": {"name": "SW-VTA-01"}, "d2": {"name": "6730 ALEGRE 02"}}, seeds, {},
+                    {"d2": {"name": "Alegre", "uf": "ES", "lat": -20.76, "lon": -41.53}}, {"ES:VITORIA": {"lat": -20.3, "lon": -40.29}})
+    assert dv["d2"]["place"]["key"] == "ES:ALEGRE" and dv["d2"]["how"] == "manual"
+    assert dv["d1"]["place"]["lat"] == -20.3 and dv["d1"]["place"]["moved"]

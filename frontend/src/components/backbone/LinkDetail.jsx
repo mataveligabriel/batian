@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from "react";
 import { api, formatApiError } from "@/lib/api";
 import { Loader2, X } from "lucide-react";
+import { toast } from "sonner";
 import { pctColor } from "./GeoMap";
 import { fmtBps, fmtMbps, ago } from "./util";
 
@@ -19,20 +20,48 @@ function Spark({ series, th }) {
     </div>);
 }
 
+const LOGICAL = /^(vlanif|vlan|irb|bdif|bvi|ve|svi|vbdif)/i;
+
+function PortPick({ id, a, b, onSaved }) {
+  const [p, setP] = useState(null);
+  const [sel, setSel] = useState("");
+  useEffect(() => { api.get(`/backbone/link/${id}/ports`).then(r => { setP(r.data); if (r.data.override) setSel(`${r.data.override.side}:${r.data.override.idx}`); }).catch(() => setP({ a: [], b: [] })); }, [id]);
+  if (!p) return <div className="text-[11px] text-slate-500">carregando portas…</div>;
+  const save = async (v) => {
+    try {
+      const [side, idx] = v ? v.split(":") : [null, null];
+      await api.put(`/backbone/link/${id}/port`, { side, idx: idx ? Number(idx) : null });
+      toast.success(v ? "Porta salva — o tráfego aparece na próxima leitura" : "Voltou para a detecção automática");
+      onSaved();
+    } catch (e) { toast.error(formatApiError(e)); }
+  };
+  return (
+    <div className="flex gap-2 items-center">
+      <select value={sel} onChange={e => setSel(e.target.value)} className="flex-1 h-8 rounded border border-line bg-sunken text-xs px-1" aria-label="Porta física">
+        <option value="">detecção automática (ARP/MAC → LLDP)</option>
+        {[["a", a, p.a], ["b", b, p.b]].map(([sd, name, list]) => (
+          <optgroup key={sd} label={name}>{list.map(x => <option key={x.idx} value={`${sd}:${x.idx}`}>{x.name}{x.lag ? " (LAG)" : ""} · {fmtMbps(x.speed)}</option>)}</optgroup>))}
+      </select>
+      <button onClick={() => save(sel)} className="h-8 px-3 rounded bg-brand text-white text-xs">Salvar</button>
+    </div>);
+}
+
 export default function LinkDetail({ id, onClose }) {
   const [d, setD] = useState(null);
   const [hours, setHours] = useState(24);
+  const [rev, setRev] = useState(0);
+  const [pick, setPick] = useState(false);
   useEffect(() => {
     let alive = true;
     setD(null);
     api.get(`/backbone/link/${id}`, { params: { hours } }).then(r => alive && setD(r.data)).catch(e => alive && setD({ error: formatApiError(e) }));
     return () => { alive = false; };
-  }, [id, hours]);
+  }, [id, hours, rev]);
   if (!d) return <div className="p-6 text-slate-400 text-sm"><Loader2 className="w-4 h-4 animate-spin inline mr-2" />carregando…</div>;
   if (d.error) return <div className="p-4 text-sm text-red-300">{d.error}</div>;
   const L = d.link, th = d.thresholds;
   const city = (x) => x?.place?.name || x?.name || "?";
-  const lagName = L.members_side === "a" ? L.a_if : L.b_if;
+  const lagName = L.phys_port || (L.members_side === "a" ? L.a_if : L.b_if);
   const up = (L.members || []).filter(m => m.oper === "up");
   return (
     <div className="flex flex-col h-full" data-testid="bb-link-detail">
@@ -54,8 +83,16 @@ export default function LinkDetail({ id, onClose }) {
         </div>
         {L.trunk_pct != null && <div className="rounded border border-line bg-sunken/60 p-2 text-[12px] text-slate-300">
           Este enlace passa por <b>{L.members_side === "a" ? L.a_if : L.b_if}</b>, que divide o trunk com outras VLANs: este enlace usa <b style={{ color: pctColor(L.own_pct, th) }}>{L.own_pct ?? "—"}%</b>, o trunk inteiro está a <b style={{ color: pctColor(L.trunk_pct, th) }}>{L.trunk_pct}%</b> de {fmtMbps(L.capacity_up_mbps)} no ar. A utilização do enlace é o maior dos dois.</div>}
+        {(L.phys || LOGICAL.test(L.a_if) || LOGICAL.test(L.b_if)) && (
+          <div className="rounded border border-line p-2 text-[12px] space-y-1.5">
+            <div className="flex items-center gap-2"><span className="flex-1 text-slate-300">
+              {L.phys ? <>Medido na porta física <b className="font-mono">{L.phys_port}</b> ({L.phys_via === "manual" ? "escolhida à mão" : `achada por ${L.phys_via || "LLDP"}`})</>
+                : <span className="text-amber-300">Enlace em interface de VLAN e a porta física não foi achada (ARP/MAC nem LLDP) — o tráfego é o da Vlanif.</span>}</span>
+              <button onClick={() => setPick(x => !x)} className="text-[11px] text-brand-soft hover:underline shrink-0">{pick ? "fechar" : "escolher porta"}</button></div>
+            {pick && <PortPick id={id} a={d.a?.name} b={d.b?.name} onSaved={() => { setPick(false); setRev(x => x + 1); }} />}
+          </div>)}
         {L.cap_suspect && <div className="rounded border border-amber-500/40 bg-amber-500/10 p-2 text-[12px] text-amber-200">O tráfego medido passou da velocidade que a interface informa ({fmtMbps(L.capacity_mbps)}) — a interface é lógica ou o ifHighSpeed está errado, então o % foi escondido. Redescobrir a topologia usa as portas físicas do LLDP quando o enlace está numa Vlanif/irb.</div>}
-        <div className="text-[11px] text-slate-500">{2 + (L.members?.length || 0)} porta(s) lida(s) {ago(d.load_at)} · enlace {L.method === "lldp" ? "LLDP (L2)" : `L3 ${L.net || ""}`}{L.phys ? " · medido nas portas físicas" : ""}{L.alias ? ` · ${L.alias}` : ""}</div>
+        <div className="text-[11px] text-slate-500">{2 + (L.members?.length || 0)} porta(s) lida(s) {ago(d.load_at)} · enlace {L.method === "lldp" ? "LLDP (L2)" : `L3 ${L.net || ""}`}{L.phys ? ` · medido na porta física ${L.phys_port || ""} (achada por ${L.phys_via || "LLDP"})` : ""}{L.alias ? ` · ${L.alias}` : ""}</div>
 
         <div>
           <div className="flex items-center gap-2 mb-1"><span className="text-xs uppercase tracking-wide text-slate-400">Utilização</span>

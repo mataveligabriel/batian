@@ -5616,7 +5616,9 @@ async def _bb_devinfo(owner: str, devs: Dict[str, dict]) -> Dict[str, dict]:
     places = await _bb_places(owner)
     by_sigla = {p["sigla"]: p for p in places if p.get("sigla")}
     by_name = geoloc.name_index(places, await _bb_municipios())
-    return bbmod.devinfo(devs, by_sigla, by_name)
+    dev_place = {x["dev"]: x async for x in db.geo_dev_place.find({"owner_id": owner, "dev": {"$in": list(devs)}}, {"_id": 0})}
+    city_pos = {x["key"]: x async for x in db.geo_city_pos.find({"owner_id": owner}, {"_id": 0})}
+    return bbmod.devinfo(devs, by_sigla, by_name, dev_place, city_pos)
 
 
 async def _bb_discover(owner: str):
@@ -5637,6 +5639,10 @@ async def _bb_discover(owner: str):
                     client = await _snmp_client(dev, settings)
                     d = await asyncio.wait_for(netanalysis.collect_device(client, sample_sec=1), timeout=150)
                     try:
+                        d["vlan_ports"] = await asyncio.wait_for(bbmod.resolve_vlan_ports(client, d.get("ifaces") or {}), timeout=90)
+                    except Exception:
+                        d["vlan_ports"] = {}
+                    try:
                         lldp[did] = await asyncio.wait_for(topodisc.collect_lldp(client), timeout=60)
                     except Exception:
                         lldp[did] = []
@@ -5651,6 +5657,10 @@ async def _bb_discover(owner: str):
                     data[did] = {"ok": False, "error": str(e)[:200]}
         await asyncio.gather(*[one(i, d) for i, d in devs.items()])
         topo = bbmod.build_topology(devs, data, lldp, stacks)
+        for did, d in data.items():
+            if d.get("ok"):
+                await db.bb_ifaces.update_one({"owner_id": owner, "dev": did},
+                                              {"$set": {"owner_id": owner, "dev": did, **bbmod.compact_ifaces(d, stacks.get(did) or {})}}, upsert=True)
         now = datetime.now(timezone.utc)
         old = await db.bb_topo.find_one({"owner_id": owner}, {"_id": 0, "links": 1})
         if old:
@@ -5677,9 +5687,22 @@ async def _bb_discover(owner: str):
         _bb_running.pop(owner, None)
 
 
+async def _bb_topo(owner: str, proj: Optional[dict] = None) -> Optional[dict]:
+    """Topologia com as portas físicas escolhidas à mão aplicadas."""
+    topo = await db.bb_topo.find_one({"owner_id": owner}, proj or {"_id": 0})
+    if not topo:
+        return None
+    ov = {o["link"]: o async for o in db.bb_overrides.find({"owner_id": owner}, {"_id": 0})}
+    if not ov:
+        return topo
+    devs = {L[o["side"]] for L in topo.get("links") or [] for o in [ov.get(L["id"])] if o}
+    di = {d["dev"]: d async for d in db.bb_ifaces.find({"owner_id": owner, "dev": {"$in": list(devs)}}, {"_id": 0})}
+    return bbmod.apply_overrides(topo, ov, di)
+
+
 async def _bb_poll(owner: str) -> dict:
     """Carga: só os contadores das interfaces dos enlaces, membros de LAG e bordas; taxa = diferença p/ a leitura anterior."""
-    topo = await db.bb_topo.find_one({"owner_id": owner}, {"_id": 0})
+    topo = await _bb_topo(owner)
     if not topo:
         return {}
     targets = bbmod.poll_targets(topo)
@@ -5726,7 +5749,7 @@ async def _bb_flap_poll(owner: str) -> int:
     ifLastChange mudou = a interface mudou de estado desde a leitura anterior — mesmo que tenha caído e voltado
     entre as duas leituras (flap "silencioso": nenhum monitoramento por polling chega a ver a interface fora).
     sysUpTime menor que o anterior = equipamento reiniciou: não conta como flap."""
-    topo = await db.bb_topo.find_one({"owner_id": owner}, {"_id": 0, "links": 1, "borders": 1})
+    topo = await _bb_topo(owner, {"_id": 0, "links": 1, "borders": 1})
     if not topo:
         return 0
     targets = bbmod.poll_targets(topo)
@@ -5816,7 +5839,7 @@ async def _bb_loop():
 
 
 async def _bb_state(owner: str):
-    topo = await db.bb_topo.find_one({"owner_id": owner}, {"_id": 0})
+    topo = await _bb_topo(owner)
     ld = await db.bb_load.find_one({"owner_id": owner}, {"_id": 0, "load": 1, "at": 1}) or {}
     return topo, ld
 
@@ -5910,7 +5933,8 @@ async def bb_view(region: str = "", groups: str = "", user: dict = Depends(get_c
     v = bbmod.view(links, brd, dv, await _bb_flap_counts(owner), cfg["warn"], cfg["crit"], region or None,
                    [g for g in groups.split(",") if g] or None, cfg["trunk_warn"], cfg["trunk_crit"], cfg["trunk_hot"])
     v["border_kinds"] = bbmod.BORDER_LABEL
-    v["devices"] = {d: {"name": x["name"], "host": x["host"], "tags": x["tags"], "city": (x["place"] or {}).get("key")} for d, x in dv.items()}
+    v["devices"] = {d: {"name": x["name"], "host": x["host"], "tags": x["tags"], "city": (x["place"] or {}).get("key"), "how": x["how"]}
+                    for d, x in dv.items()}
     v["links"] = {L["id"]: {"a": L["a"], "b": L["b"], "pct": L["pct"], "a_if": L["a_if"], "b_if": L["b_if"], "cap": L.get("capacity_mbps"),
                             "lag": len(L.get("members") or []), "ab_bps": L["ab_bps"], "ba_bps": L["ba_bps"], "cap_suspect": L.get("cap_suspect")} for L in links}
     v.update({"topo_at": topo["at"], "load_at": ld.get("at"), "running": owner in _bb_running, "settings": cfg,
@@ -5951,11 +5975,87 @@ async def bb_link(lid: str, hours: int = 24, user: dict = Depends(get_current_us
             "load_at": ld.get("at"), "thresholds": {"warn": cfg["warn"], "crit": cfg["crit"]}}
 
 
+@api.get("/backbone/link/{lid}/ports")
+async def bb_link_ports(lid: str, user: dict = Depends(get_current_user)):
+    """Portas físicas/LAG dos dois equipamentos do enlace, para escolher à mão onde medir."""
+    topo = await db.bb_topo.find_one({"owner_id": user["id"]}, {"_id": 0, "links": 1})
+    L = next((x for x in (topo or {}).get("links") or [] if x["id"] == lid), None)
+    if not L:
+        raise HTTPException(status_code=404, detail="Enlace não encontrado")
+    out = {}
+    for side in ("a", "b"):
+        d = await db.bb_ifaces.find_one({"owner_id": user["id"], "dev": L[side]}, {"_id": 0}) or {}
+        stack = d.get("stack") or {}
+        out[side] = sorted([{"idx": int(i), "name": v[0], "speed": v[1], "lag": len(stack.get(i) or []) > 1}
+                            for i, v in (d.get("ifaces") or {}).items()], key=lambda x: (not x["lag"], x["name"]))
+    ov = await db.bb_overrides.find_one({"owner_id": user["id"], "link": lid}, {"_id": 0})
+    return {"a": out["a"], "b": out["b"], "override": ov}
+
+
+@api.put("/backbone/link/{lid}/port")
+async def bb_link_port_set(lid: str, body: dict, user: dict = Depends(get_current_user)):
+    _no_viewer(user)
+    if not body.get("idx"):
+        await db.bb_overrides.delete_one({"owner_id": user["id"], "link": lid})
+        return {"ok": True, "override": None}
+    side = body.get("side")
+    if side not in ("a", "b"):
+        raise HTTPException(status_code=400, detail="Lado inválido")
+    o = {"owner_id": user["id"], "link": lid, "side": side, "idx": int(body["idx"])}
+    await db.bb_overrides.update_one({"owner_id": user["id"], "link": lid}, {"$set": o}, upsert=True)
+    try:
+        await asyncio.wait_for(_bb_poll(user["id"]), timeout=60)      # 1ª leitura já com a porta nova
+    except Exception:
+        pass
+    return {"ok": True, "override": {k: v for k, v in o.items() if k != "owner_id"}}
+
+
 @api.get("/backbone/events")
 async def bb_events(hours: int = 24, user: dict = Depends(get_current_user)):
     since = datetime.now(timezone.utc) - timedelta(hours=max(1, min(hours, 24 * 90)))
     return [{"at": _bb_iso(e["at"]), "kind": e["kind"], "text": e["text"], "link": e.get("link")}
             async for e in db.bb_events.find({"owner_id": user["id"], "at": {"$gte": since}}, {"_id": 0}).sort("at", -1).limit(500)]
+
+
+@api.put("/backbone/city-pos")
+async def bb_city_pos(body: dict, user: dict = Depends(get_current_user)):
+    """Cidade arrastada no mapa: guarda a posição nova (vale para todos os equipamentos dela). Sem lat/lon = volta à original."""
+    _no_viewer(user)
+    key = str(body.get("key") or "")[:120]
+    if not key:
+        raise HTTPException(status_code=400, detail="Cidade inválida")
+    if body.get("lat") is None:
+        await db.geo_city_pos.delete_one({"owner_id": user["id"], "key": key})
+        return {"ok": True}
+    try:
+        lat, lon = float(body["lat"]), float(body["lon"])
+    except (TypeError, ValueError, KeyError):
+        raise HTTPException(status_code=400, detail="Coordenadas inválidas")
+    if not (-60 <= lat <= 15 and -90 <= lon <= -20):
+        raise HTTPException(status_code=400, detail="Posição fora da América do Sul")
+    await db.geo_city_pos.update_one({"owner_id": user["id"], "key": key},
+                                     {"$set": {"owner_id": user["id"], "key": key, "lat": round(lat, 5), "lon": round(lon, 5)}}, upsert=True)
+    return {"ok": True}
+
+
+@api.put("/backbone/device-place")
+async def bb_device_place(body: dict, user: dict = Depends(get_current_user)):
+    """Equipamento na cidade errada: põe na cidade escolhida (ganha do hostname). Sem cidade = volta ao automático."""
+    _no_viewer(user)
+    did = str(body.get("dev") or "")
+    if not await db.devices.find_one({"id": did, "owner_id": user["id"]}, {"_id": 1}):
+        raise HTTPException(status_code=404, detail="Equipamento não encontrado")
+    if not body.get("name"):
+        await db.geo_dev_place.delete_one({"owner_id": user["id"], "dev": did})
+        return {"ok": True}
+    try:
+        p = geoloc.clean_place({**body, "sigla": "MAN"})
+    except geoloc.GeoError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    await db.geo_dev_place.update_one({"owner_id": user["id"], "dev": did},
+                                      {"$set": {"owner_id": user["id"], "dev": did, "name": p["name"], "uf": p["uf"], "lat": p["lat"], "lon": p["lon"]}},
+                                      upsert=True)
+    return {"ok": True}
 
 
 @api.get("/backbone/places")
