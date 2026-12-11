@@ -66,6 +66,11 @@ def norm(s: str) -> str:
     return re.sub(r"[^A-Z0-9]", "", s.upper())
 
 
+def norm_text(s: str) -> str:
+    """Sem acento e maiúsculo, mantendo espaços e pontuação."""
+    return unicodedata.normalize("NFKD", str(s or "")).encode("ascii", "ignore").decode().upper()
+
+
 def tokens(hostname: str) -> List[str]:
     t = unicodedata.normalize("NFKD", str(hostname or "")).encode("ascii", "ignore").decode().upper()
     return [x for x in re.split(r"[^A-Z0-9]+", t) if x]
