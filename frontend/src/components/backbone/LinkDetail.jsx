@@ -52,7 +52,8 @@ export default function LinkDetail({ id, onClose }) {
             [fmtMbps(L.capacity_mbps), L.members?.length && L.capacity_up_mbps !== L.capacity_mbps ? `ativa: ${fmtMbps(L.capacity_up_mbps)}` : "capacidade", "text-slate-100"]].map(([v, l, c], i) => (
             <div key={i} className="rounded border border-line bg-sunken/60 p-2"><div className={`font-mono font-semibold ${c}`}>{v}</div><div className="text-[10px] text-slate-500 truncate">{l}</div></div>))}
         </div>
-        <div className="text-[11px] text-slate-500">{2 + (L.members?.length || 0)} porta(s) lida(s) {ago(d.load_at)} · enlace {L.method === "lldp" ? "LLDP (L2)" : `L3 ${L.net || ""}`}{L.alias ? ` · ${L.alias}` : ""}</div>
+        {L.cap_suspect && <div className="rounded border border-amber-500/40 bg-amber-500/10 p-2 text-[12px] text-amber-200">O tráfego medido passou da velocidade que a interface informa ({fmtMbps(L.capacity_mbps)}) — a interface é lógica ou o ifHighSpeed está errado, então o % foi escondido. Redescobrir a topologia usa as portas físicas do LLDP quando o enlace está numa Vlanif/irb.</div>}
+        <div className="text-[11px] text-slate-500">{2 + (L.members?.length || 0)} porta(s) lida(s) {ago(d.load_at)} · enlace {L.method === "lldp" ? "LLDP (L2)" : `L3 ${L.net || ""}`}{L.phys ? " · medido nas portas físicas" : ""}{L.alias ? ` · ${L.alias}` : ""}</div>
 
         <div>
           <div className="flex items-center gap-2 mb-1"><span className="text-xs uppercase tracking-wide text-slate-400">Utilização</span>
@@ -89,8 +90,8 @@ export default function LinkDetail({ id, onClose }) {
               </div>))}</div>
           </div>)}
 
-        {!!d.flaps.length && <div><div className="text-xs uppercase tracking-wide text-slate-400 mb-1">Quedas (7 dias)</div>
-          {d.flaps.map((f, i) => <div key={i} className="text-[12px] text-slate-300">{new Date(f.at).toLocaleString("pt-BR")} · {f.oper === "up" ? "voltou" : "caiu"}</div>)}</div>}
+        {!!d.flaps.length && <div><div className="text-xs uppercase tracking-wide text-slate-400 mb-1">Flaps (7 dias)</div>
+          {d.flaps.map((f, i) => <div key={i} className="text-[12px] text-slate-300">{new Date(f.at).toLocaleString("pt-BR")} · <span className="font-mono">{(L.members || []).find(m => f.key.endsWith(`:${m.idx}`))?.name || (f.key.endsWith(`:${L.a_idx}`) ? L.a_if : L.b_if)}</span> · {f.silent ? <span className="text-teal-300">caiu e voltou entre leituras (não alarmou)</span> : f.oper === "up" ? "voltou" : <span className="text-red-300">caiu</span>}</div>)}</div>}
         {!!d.events.length && <div><div className="text-xs uppercase tracking-wide text-slate-400 mb-1">Mudanças na topologia</div>
           {d.events.map((e, i) => <div key={i} className="text-[12px] text-slate-300">{new Date(e.at).toLocaleString("pt-BR")} · {e.text}</div>)}</div>}
       </div>

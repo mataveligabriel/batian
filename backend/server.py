@@ -5563,7 +5563,8 @@ async def mon_remove(body: MonRemoveIn, user: dict = Depends(get_current_user)):
 import backbone as bbmod
 import geoloc
 
-BB_DEFAULTS = {"enabled": False, "roles": ["P", "PE", "BORDA", "SW", "EDGE"], "tags": [], "interval_min": 5, "topo_hours": 6,
+BB_DEFAULTS = {"enabled": False, "tags": [], "hosts": [], "exclude": [], "interval_min": 5, "topo_hours": 6, "flap_sec": 60,
+               "trunk_warn": 20, "trunk_crit": 40, "trunk_hot": 50,
                "warn": 75, "crit": 90}
 _bb_running: Dict[str, str] = {}
 
@@ -5573,11 +5574,20 @@ async def _bb_cfg(owner: str) -> dict:
     return {**BB_DEFAULTS, **{k: v for k, v in s.items() if k in BB_DEFAULTS}}
 
 
+def _bb_pat(pats: List[str]):
+    """Linhas com * e ? (curinga), sem diferenciar maiúsculas; casa com o nome ou o IP do equipamento."""
+    import fnmatch
+    rx = [re.compile(fnmatch.translate(p.strip().lower())) for p in pats if p.strip()]
+    return lambda d: any(r.match((d.get("name") or "").lower()) or r.match((d.get("host") or "").lower()) for r in rx)
+
+
 async def _bb_devices(owner: str, cfg: dict) -> Dict[str, dict]:
-    roles, tags = set(cfg["roles"] or []), set(cfg["tags"] or [])
+    """Escopo: equipamentos dos grupos escolhidos + hostnames/IPs avulsos (com curinga), menos os excluídos."""
+    tags = set(cfg["tags"] or [])
+    inc, exc = _bb_pat(cfg.get("hosts") or []), _bb_pat(cfg.get("exclude") or [])
     out = {}
     async for d in db.devices.find({"owner_id": owner}, {"_id": 0}):
-        if (roles and geoloc.role(d.get("name") or "") in roles) or (tags and tags & set(d.get("tags") or [])):
+        if ((tags and tags & set(d.get("tags") or [])) or inc(d)) and not exc(d):
             out[d["id"]] = d
     return out
 
@@ -5677,7 +5687,7 @@ async def _bb_poll(owner: str) -> dict:
     settings = await monitoring.get_settings(db)
     prev_doc = await db.bb_load.find_one({"owner_id": owner}, {"_id": 0, "raw": 1}) or {}
     prev = prev_doc.get("raw") or {}
-    raw, load, flaps = {}, {}, []
+    raw, load = {}, {}
     sem = asyncio.Semaphore(10)
 
     async def one(did, idxs):
@@ -5689,7 +5699,7 @@ async def _bb_poll(owner: str) -> dict:
                 client = await _snmp_client(dev, settings)
                 oids = []
                 for i in idxs:
-                    oids += [f"{snmp_service.IF_HC_IN}.{i}", f"{snmp_service.IF_HC_OUT}.{i}", f"{snmp_service.IF_OPER}.{i}", f"{bbmod.IF_LAST_CHANGE}.{i}"]
+                    oids += [f"{snmp_service.IF_HC_IN}.{i}", f"{snmp_service.IF_HC_OUT}.{i}", f"{snmp_service.IF_OPER}.{i}"]
                 vals = await asyncio.wait_for(client.get(oids), timeout=40)
             except Exception:
                 return
@@ -5698,23 +5708,75 @@ async def _bb_poll(owner: str) -> dict:
                 k = f"{did}:{i}"
                 op = vals.get(f"{snmp_service.IF_OPER}.{i}")
                 cur = {"t": t, "in": vals.get(f"{snmp_service.IF_HC_IN}.{i}"), "out": vals.get(f"{snmp_service.IF_HC_OUT}.{i}"),
-                       "oper": {1: "up", 2: "down"}.get(op, "unknown") if isinstance(op, int) else None,
-                       "lc": vals.get(f"{bbmod.IF_LAST_CHANGE}.{i}")}
+                       "oper": {1: "up", 2: "down"}.get(op, "unknown") if isinstance(op, int) else None}
                 raw[k] = cur
-                p = prev.get(k)
-                load[k] = bbmod.rate(p, cur)
-                if p and isinstance(p.get("lc"), int) and isinstance(cur["lc"], int) and p["lc"] != cur["lc"]:
-                    flaps.append({"owner_id": owner, "key": k, "at": datetime.now(timezone.utc), "oper": cur["oper"], "was": p.get("oper")})
+                load[k] = bbmod.rate(prev.get(k), cur)
     await asyncio.gather(*[one(d, i) for d, i in targets.items()])
     now = datetime.now(timezone.utc)
     await db.bb_load.update_one({"owner_id": owner}, {"$set": {"owner_id": owner, "at": now.isoformat(), "raw": raw, "load": load}}, upsert=True)
-    if flaps:
-        await db.bb_flaps.insert_many(flaps)
     links = bbmod.apply_load(topo, load)
     pts = {L["id"]: [L["ab_pct"], L["ba_pct"]] for L in links if L["ab_pct"] is not None or L["ba_pct"] is not None}
     if pts:
         await db.bb_series.insert_one({"owner_id": owner, "at": now, "l": pts})
     return load
+
+
+async def _bb_flap_poll(owner: str) -> int:
+    """A cada ~1 min: ifOperStatus + ifLastChange das interfaces do backbone (enlaces, membros de LAG, bordas).
+    ifLastChange mudou = a interface mudou de estado desde a leitura anterior — mesmo que tenha caído e voltado
+    entre as duas leituras (flap "silencioso": nenhum monitoramento por polling chega a ver a interface fora).
+    sysUpTime menor que o anterior = equipamento reiniciou: não conta como flap."""
+    topo = await db.bb_topo.find_one({"owner_id": owner}, {"_id": 0, "links": 1, "borders": 1})
+    if not topo:
+        return 0
+    targets = bbmod.poll_targets(topo)
+    devs = {d["id"]: d async for d in db.devices.find({"owner_id": owner, "id": {"$in": list(targets)}}, {"_id": 0})}
+    settings = await monitoring.get_settings(db)
+    st = (await db.bb_flapstate.find_one({"owner_id": owner}, {"_id": 0}) or {})
+    prev, prev_up = st.get("raw") or {}, st.get("uptime") or {}
+    raw, uptime, events = dict(prev), dict(prev_up), []
+    sem = asyncio.Semaphore(12)
+
+    async def one(did, idxs):
+        dev = devs.get(did)
+        if not dev:
+            return
+        async with sem:
+            try:
+                client = await _snmp_client(dev, settings)
+                oids = [snmp_service.SYS_UPTIME]
+                for i in idxs:
+                    oids += [f"{snmp_service.IF_OPER}.{i}", f"{bbmod.IF_LAST_CHANGE}.{i}"]
+                vals = await asyncio.wait_for(client.get(oids), timeout=30)
+            except Exception:
+                return
+        up = vals.get(snmp_service.SYS_UPTIME)
+        rebooted = isinstance(up, int) and isinstance(prev_up.get(did), int) and up < prev_up[did]
+        if isinstance(up, int):
+            uptime[did] = up
+        now = datetime.now(timezone.utc)
+        for i in idxs:
+            k = f"{did}:{i}"
+            op = vals.get(f"{snmp_service.IF_OPER}.{i}")
+            cur = {"oper": {1: "up", 2: "down"}.get(op, "unknown") if isinstance(op, int) else None, "lc": vals.get(f"{bbmod.IF_LAST_CHANGE}.{i}")}
+            p = prev.get(k)
+            raw[k] = cur
+            if rebooted or not p or not isinstance(p.get("lc"), int) or not isinstance(cur["lc"], int) or p["lc"] == cur["lc"]:
+                continue
+            events.append({"owner_id": owner, "key": k, "at": now, "oper": cur["oper"], "was": p.get("oper"),
+                           "silent": p.get("oper") == "up" and cur["oper"] == "up"})
+        if rebooted:
+            await db.bb_events.insert_one({"owner_id": owner, "at": now, "kind": "reboot", "link": None,
+                                           "text": f"{dev.get('name')} reiniciou (sysUpTime voltou)"})
+    await asyncio.gather(*[one(d, i) for d, i in targets.items()])
+    await db.bb_flapstate.update_one({"owner_id": owner}, {"$set": {"owner_id": owner, "raw": raw, "uptime": uptime,
+                                                                     "at": datetime.now(timezone.utc).isoformat()}}, upsert=True)
+    if events:
+        await db.bb_flaps.insert_many(events)
+    return len(events)
+
+
+_bb_flap_at: Dict[str, float] = {}
 
 
 async def _bb_loop():
@@ -5738,13 +5800,19 @@ async def _bb_loop():
                 if age > cfg["topo_hours"] * 3600 and owner not in _bb_running:
                     asyncio.create_task(_bb_discover(owner))
                     continue
+                if topo and time.monotonic() - _bb_flap_at.get(owner, 0) >= cfg["flap_sec"] - 5:
+                    _bb_flap_at[owner] = time.monotonic()
+                    try:
+                        await asyncio.wait_for(_bb_flap_poll(owner), timeout=50)
+                    except Exception as e:
+                        logger.warning(f"backbone flaps: {e}")
                 ld = await db.bb_load.find_one({"owner_id": owner}, {"_id": 0, "at": 1})
                 lage = (datetime.now(timezone.utc) - datetime.fromisoformat(ld["at"])).total_seconds() if ld else 1e9
                 if lage >= cfg["interval_min"] * 60 - 20 and owner not in _bb_running:
                     await _bb_poll(owner)
         except Exception as e:
             logger.warning(f"backbone: {e}")
-        await asyncio.sleep(30)
+        await asyncio.sleep(15)
 
 
 async def _bb_state(owner: str):
@@ -5753,28 +5821,48 @@ async def _bb_state(owner: str):
     return topo, ld
 
 
-async def _bb_flap_counts(owner: str, hours: float = 1) -> Dict[str, int]:
-    since = datetime.now(timezone.utc) - timedelta(hours=hours)
-    c: Dict[str, int] = {}
-    async for f in db.bb_flaps.find({"owner_id": owner, "at": {"$gte": since}}, {"_id": 0, "key": 1}):
-        c[f["key"]] = c.get(f["key"], 0) + 1
-    return c
+async def _bb_flap_counts(owner: str) -> Dict[str, dict]:
+    since = datetime.now(timezone.utc) - timedelta(days=7)
+    ev = [{"key": f["key"], "ts": f["at"].replace(tzinfo=timezone.utc).timestamp() if f["at"].tzinfo is None else f["at"].timestamp(),
+           "oper": f.get("oper"), "silent": f.get("silent")}
+          async for f in db.bb_flaps.find({"owner_id": owner, "at": {"$gte": since}}, {"_id": 0, "key": 1, "at": 1, "oper": 1, "silent": 1})]
+    return bbmod.flap_summary(ev, time.time())
 
 
 @api.get("/backbone/settings")
 async def bb_settings_get(user: dict = Depends(get_current_user)):
-    return {**await _bb_cfg(user["id"]), "roles_all": geoloc.ROLES + ["OUTRO"]}
+    counts: Dict[str, int] = {}
+    async for d in db.devices.find({"owner_id": user["id"]}, {"_id": 0, "tags": 1}):
+        for t in d.get("tags") or []:
+            counts[t] = counts.get(t, 0) + 1
+    cfg = await _bb_cfg(user["id"])
+    return {**cfg, "groups_all": sorted(counts.items(), key=lambda x: x[0].lower()),
+            "devices": len(await _bb_devices(user["id"], cfg))}
+
+
+@api.post("/backbone/settings/preview")
+async def bb_settings_preview(body: dict, user: dict = Depends(get_current_user)):
+    """Quantos e quais equipamentos o escopo pega, antes de salvar."""
+    cfg = {**await _bb_cfg(user["id"]), "tags": clean_op_tags(body.get("tags") or []),
+           "hosts": [str(x)[:120] for x in (body.get("hosts") or [])][:300], "exclude": [str(x)[:120] for x in (body.get("exclude") or [])][:300]}
+    devs = await _bb_devices(user["id"], cfg)
+    return {"count": len(devs), "names": sorted(d["name"] for d in devs.values())[:400]}
 
 
 @api.put("/backbone/settings")
 async def bb_settings_put(body: dict, user: dict = Depends(get_current_user)):
     _no_viewer(user)
     cur = await _bb_cfg(user["id"])
+    lines = lambda k: [str(x).strip()[:120] for x in (body.get(k) if body.get(k) is not None else cur[k]) if str(x).strip()][:300]  # noqa: E731
     upd = {"enabled": bool(body.get("enabled", cur["enabled"])),
-           "roles": [r for r in (body.get("roles") if body.get("roles") is not None else cur["roles"]) if r in geoloc.ROLES + ["OUTRO"]],
            "tags": clean_op_tags(body.get("tags") if body.get("tags") is not None else cur["tags"]),
+           "hosts": lines("hosts"), "exclude": lines("exclude"),
            "interval_min": max(1, min(int(body.get("interval_min") or cur["interval_min"]), 60)),
            "topo_hours": max(1, min(int(body.get("topo_hours") or cur["topo_hours"]), 48)),
+           "flap_sec": max(30, min(int(body.get("flap_sec") or cur["flap_sec"]), 600)),
+           "trunk_warn": max(5, min(float(body.get("trunk_warn") or cur["trunk_warn"]), 90)),
+           "trunk_crit": max(5, min(float(body.get("trunk_crit") or cur["trunk_crit"]), 100)),
+           "trunk_hot": max(10, min(float(body.get("trunk_hot") or cur["trunk_hot"]), 100)),
            "warn": max(10, min(float(body.get("warn") or cur["warn"]), 99)), "crit": max(10, min(float(body.get("crit") or cur["crit"]), 100))}
     if upd["warn"] >= upd["crit"]:
         raise HTTPException(status_code=400, detail="O limite de atenção tem que ser menor que o crítico")
@@ -5790,7 +5878,7 @@ async def bb_discover(user: dict = Depends(get_current_user)):
         return {"running": True, "since": _bb_running[user["id"]]}
     n = len(await _bb_devices(user["id"], await _bb_cfg(user["id"])))
     if not n:
-        raise HTTPException(status_code=400, detail="Nenhum equipamento no escopo: confira os papéis (P/PE/BORDA/SW/EDGE no hostname) ou as tags")
+        raise HTTPException(status_code=400, detail="Nenhum equipamento no escopo: escolha os grupos ou escreva os hostnames na engrenagem")
     asyncio.create_task(_bb_discover(user["id"]))
     return {"running": True, "devices": n}
 
@@ -5808,7 +5896,7 @@ async def bb_poll_now(user: dict = Depends(get_current_user)):
 
 
 @api.get("/backbone/view")
-async def bb_view(region: str = "", roles: str = "", user: dict = Depends(get_current_user)):
+async def bb_view(region: str = "", groups: str = "", user: dict = Depends(get_current_user)):
     owner = user["id"]
     cfg = await _bb_cfg(owner)
     topo, ld = await _bb_state(owner)
@@ -5820,14 +5908,21 @@ async def bb_view(region: str = "", roles: str = "", user: dict = Depends(get_cu
     links = [L for L in bbmod.apply_load(topo, ld.get("load") or {}) if L["a"] in dv and L["b"] in dv]
     brd = bbmod.border_load(topo, ld.get("load") or {})
     v = bbmod.view(links, brd, dv, await _bb_flap_counts(owner), cfg["warn"], cfg["crit"], region or None,
-                   [r for r in roles.split(",") if r] or None)
-    v["devices"] = {d: {"name": x["name"], "host": x["host"], "role": x["role"], "city": (x["place"] or {}).get("key")} for d, x in dv.items()}
+                   [g for g in groups.split(",") if g] or None, cfg["trunk_warn"], cfg["trunk_crit"], cfg["trunk_hot"])
+    v["border_kinds"] = bbmod.BORDER_LABEL
+    v["devices"] = {d: {"name": x["name"], "host": x["host"], "tags": x["tags"], "city": (x["place"] or {}).get("key")} for d, x in dv.items()}
     v["links"] = {L["id"]: {"a": L["a"], "b": L["b"], "pct": L["pct"], "a_if": L["a_if"], "b_if": L["b_if"], "cap": L.get("capacity_mbps"),
-                            "lag": len(L.get("members") or []), "ab_bps": L["ab_bps"], "ba_bps": L["ba_bps"]} for L in links}
+                            "lag": len(L.get("members") or []), "ab_bps": L["ab_bps"], "ba_bps": L["ba_bps"], "cap_suspect": L.get("cap_suspect")} for L in links}
     v.update({"topo_at": topo["at"], "load_at": ld.get("at"), "running": owner in _bb_running, "settings": cfg,
               "errors": [{"name": (devs.get(d) or {}).get("name", d), "error": e} for d, e in (topo.get("errors") or {}).items()][:50],
               "unplaced_tokens": bbmod.unplaced_tokens(v["unplaced"])})
     return v
+
+
+def _bb_iso(dt) -> str:
+    if isinstance(dt, datetime):
+        return (dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)).isoformat()
+    return str(dt)
 
 
 @api.get("/backbone/link/{lid}")
@@ -5842,15 +5937,15 @@ async def bb_link(lid: str, hours: int = 24, user: dict = Depends(get_current_us
     devs = {d["id"]: d async for d in db.devices.find({"owner_id": owner, "id": {"$in": [L["a"], L["b"]]}}, {"_id": 0, "id": 1, "name": 1, "host": 1})}
     dv = await _bb_devinfo(owner, devs)
     since = datetime.now(timezone.utc) - timedelta(hours=max(1, min(hours, 24 * 90)))
-    series = [{"at": s["at"].isoformat() if isinstance(s["at"], datetime) else s["at"], "ab": (s.get("l") or {}).get(lid, [None, None])[0],
+    series = [{"at": _bb_iso(s["at"]), "ab": (s.get("l") or {}).get(lid, [None, None])[0],
                "ba": (s.get("l") or {}).get(lid, [None, None])[1]}
               async for s in db.bb_series.find({"owner_id": owner, "at": {"$gte": since}, f"l.{lid}": {"$exists": True}},
                                                {"_id": 0, "at": 1, f"l.{lid}": 1}).sort("at", 1)]
-    flaps = [{"at": f["at"].isoformat(), "key": f["key"], "oper": f.get("oper")}
+    flaps = [{"at": _bb_iso(f["at"]), "key": f["key"], "oper": f.get("oper"), "silent": f.get("silent"), "was": f.get("was")}
              async for f in db.bb_flaps.find({"owner_id": owner, "key": {"$in": [f"{L['a']}:{L['a_idx']}", f"{L['b']}:{L['b_idx']}"] +
                                                                     [f"{L[L['members_side']]}:{m['idx']}" for m in L.get("members") or []]}},
                                              {"_id": 0}).sort("at", -1).limit(30)]
-    events = [{"at": e["at"].isoformat(), "kind": e["kind"], "text": e["text"]}
+    events = [{"at": _bb_iso(e["at"]), "kind": e["kind"], "text": e["text"]}
               async for e in db.bb_events.find({"owner_id": owner, "link": lid}, {"_id": 0}).sort("at", -1).limit(20)]
     return {"link": L, "a": dv.get(L["a"]), "b": dv.get(L["b"]), "series": series, "flaps": flaps, "events": events,
             "load_at": ld.get("at"), "thresholds": {"warn": cfg["warn"], "crit": cfg["crit"]}}
@@ -5859,7 +5954,7 @@ async def bb_link(lid: str, hours: int = 24, user: dict = Depends(get_current_us
 @api.get("/backbone/events")
 async def bb_events(hours: int = 24, user: dict = Depends(get_current_user)):
     since = datetime.now(timezone.utc) - timedelta(hours=max(1, min(hours, 24 * 90)))
-    return [{"at": e["at"].isoformat(), "kind": e["kind"], "text": e["text"], "link": e.get("link")}
+    return [{"at": _bb_iso(e["at"]), "kind": e["kind"], "text": e["text"], "link": e.get("link")}
             async for e in db.bb_events.find({"owner_id": user["id"], "at": {"$gte": since}}, {"_id": 0}).sort("at", -1).limit(500)]
 
 

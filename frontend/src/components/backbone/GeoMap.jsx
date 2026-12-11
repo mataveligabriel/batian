@@ -2,13 +2,20 @@ import React, { useEffect, useMemo, useRef, useState } from "react";
 import { GEO_Z, project, tileUrl } from "@/components/maps/geo";
 
 // Mapa do Brasil (tiles escuros) com cidades e ligações entre cidades, pan e zoom próprios (roda = zoom, arrastar = mover).
-const TILE = "https://basemaps.cartocdn.com/dark_all/{z}/{x}/{y}.png";
+// fundos sem chave de API (Esri e OpenStreetMap)
+const ESRI = "https://server.arcgisonline.com/ArcGIS/rest/services";
+export const BASEMAPS = {
+  satellite: { label: "Satélite", layers: [`${ESRI}/World_Imagery/MapServer/tile/{z}/{y}/{x}`, `${ESRI}/Reference/World_Boundaries_and_Places/MapServer/tile/{z}/{y}/{x}`], attr: "Imagens © Esri, Maxar · nomes © Esri", op: [0.85, 1] },
+  dark: { label: "Escuro", layers: [`${ESRI}/Canvas/World_Dark_Gray_Base/MapServer/tile/{z}/{y}/{x}`, `${ESRI}/Canvas/World_Dark_Gray_Reference/MapServer/tile/{z}/{y}/{x}`], attr: "© Esri", op: [1, 1] },
+  streets: { label: "Ruas", layers: ["https://tile.openstreetmap.org/{z}/{x}/{y}.png"], attr: "© colaboradores do OpenStreetMap", op: [0.9] },
+};
 const BR = { lat: -15.5, lon: -50, z: 4.4 };
 
 export const pctColor = (p, th = { warn: 75, crit: 90 }) =>
   p == null ? "#64748b" : p >= th.crit ? "#ef4444" : p >= th.warn ? "#f59e0b" : p >= 50 ? "#a3e635" : "#22c55e";
 
-export default function GeoMap({ cities, pairs, thresholds, selected, onCity, onPair, focus, initial }) {
+export default function GeoMap({ cities, pairs, thresholds, selected, onCity, onPair, focus, initial, base = "satellite" }) {
+  const bm = BASEMAPS[base] || BASEMAPS.satellite;
   const box = useRef(null);
   const [size, setSize] = useState({ w: 1200, h: 800 });
   const start = initial || BR;
@@ -39,10 +46,12 @@ export default function GeoMap({ cities, pairs, thresholds, selected, onCity, on
     const x0 = Math.floor((v.cx - size.w / 2 / k) / unit), x1 = Math.floor((v.cx + size.w / 2 / k) / unit);
     const y0 = Math.floor((v.cy - size.h / 2 / k) / unit), y1 = Math.floor((v.cy + size.h / 2 / k) / unit);
     const n = 2 ** tz, out = [];
-    for (let x = x0; x <= x1; x++) for (let y = Math.max(0, y0); y <= Math.min(n - 1, y1); y++)
-      out.push({ key: `${tz}/${x}/${y}`, url: tileUrl(TILE, tz, ((x % n) + n) % n, y), x: x * unit, y: y * unit, s: unit });
+    bm.layers.forEach((tpl, li) => {
+      for (let x = x0; x <= x1; x++) for (let y = Math.max(0, y0); y <= Math.min(n - 1, y1); y++)
+        out.push({ key: `${li}/${tz}/${x}/${y}`, url: tileUrl(tpl, tz, ((x % n) + n) % n, y), x: x * unit, y: y * unit, s: unit, op: bm.op[li] ?? 1 });
+    });
     return out;
-  }, [v, size, k]);
+  }, [v, size, k, bm]);
 
   const onWheel = (e) => {
     const r = box.current.getBoundingClientRect();
@@ -75,8 +84,8 @@ export default function GeoMap({ cities, pairs, thresholds, selected, onCity, on
   return (
     <div ref={box} className="absolute inset-0 overflow-hidden select-none bg-[#0b1018] cursor-grab active:cursor-grabbing"
       onPointerDown={down} onPointerMove={move} onPointerUp={up} onPointerLeave={up} data-testid="bb-map">
-      {tiles.map(t => <img key={t.key} src={t.url} alt="" draggable={false} className="absolute pointer-events-none opacity-80"
-        style={{ left: sx(t.x), top: sy(t.y), width: t.s * k + 0.5, height: t.s * k + 0.5 }} />)}
+      {tiles.map(t => <img key={t.key} src={t.url} alt="" draggable={false} className="absolute pointer-events-none"
+        style={{ left: sx(t.x), top: sy(t.y), width: t.s * k + 0.5, height: t.s * k + 0.5, opacity: t.op }} />)}
       <svg className="absolute inset-0" width={size.w} height={size.h}>
         {pairs.map(p => {
           const a = pos[p.a], b = pos[p.b];
@@ -111,7 +120,7 @@ export default function GeoMap({ cities, pairs, thresholds, selected, onCity, on
             </g>);
         })}
       </svg>
-      <div className="absolute bottom-1 right-2 text-[10px] text-slate-500 pointer-events-none">© OpenStreetMap · © CARTO · roda = zoom · arrastar = mover</div>
+      <div className="absolute bottom-1 right-2 text-[10px] text-slate-500 pointer-events-none">{bm.attr} · roda = zoom · arrastar = mover</div>
     </div>
   );
 }
