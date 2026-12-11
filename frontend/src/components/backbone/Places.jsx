@@ -19,7 +19,7 @@ export function CityPick({ value, onPick }) {
       <Input value={q} onChange={e => setQ(e.target.value)} placeholder="cidade…" className="h-8 bg-sunken border-line text-xs" />
       {opts.length > 0 && <div className="absolute z-20 mt-1 w-full max-h-48 overflow-y-auto rounded border border-line bg-surface shadow-lg">
         {opts.map((m, i) => <button key={i} onClick={() => { onPick(m); setQ(`${m.name}/${m.uf}`); setOpts([]); }}
-          className="block w-full text-left px-2 py-1 text-xs hover:bg-slate-800">{m.name} <span className="text-slate-500">{m.uf}</span></button>)}
+          className="block w-full text-left px-2 py-1 text-xs hover:bg-slate-800">{m.name} <span className="text-slate-500">{m.uf}</span>{m.custom ? <span className="text-sky-300"> · local criado</span> : null}</button>)}
       </div>}
     </div>);
 }

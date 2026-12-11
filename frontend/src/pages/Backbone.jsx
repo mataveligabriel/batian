@@ -57,6 +57,18 @@ export default function Backbone() {
   const [busy, setBusy] = useState(false);
   const [edit, setEdit] = useState(false);
   const [movingDev, setMovingDev] = useState(null);
+  const [split, setSplit] = useState(null);        // {dev, name}: separar o equipamento da cidade (distrito)
+  const doSplit = async (c) => {
+    const name = (split?.name || "").trim();
+    if (!name) { toast.error("Dê um nome ao local (ex.: Bom Jesus)"); return; }
+    const n = c.devices.indexOf(split.dev) + 1;
+    const ang = (n * 2.4) % (2 * Math.PI);           // espalha em volta da cidade para não ficar um em cima do outro
+    try {
+      await api.put("/backbone/device-place", { dev: split.dev, name, uf: c.uf, lat: c.lat + 0.03 * Math.sin(ang), lon: c.lon + 0.03 * Math.cos(ang) });
+      toast.success(`${name} separado de ${c.name} — com "Mover" ligado, arraste para o lugar exato`);
+      setSplit(null); setEdit(true); load();
+    } catch (e) { toast.error(formatApiError(e)); }
+  };
   const moveCity = async (c, lat, lon) => {
     try {
       await api.put("/backbone/city-pos", { key: c.key, lat, lon });
@@ -216,9 +228,15 @@ export default function Backbone() {
                       <div className="flex items-center gap-2">
                         <span className="text-slate-200 truncate flex-1">{v.devices[d]?.name}</span>
                         {v.devices[d]?.how === "manual" && <button onClick={() => placeDev(d, null)} className="text-[10px] text-slate-500 hover:text-slate-200">automático</button>}
-                        <button onClick={() => setMovingDev(movingDev === d ? null : d)} className="text-[10px] text-brand-soft hover:underline">mudar cidade</button>
+                        <button onClick={() => { setSplit(split?.dev === d ? null : { dev: d, name: "" }); setMovingDev(null); }} className="text-[10px] text-sky-300 hover:underline" title="Distrito/localidade: vira um ponto próprio perto da cidade">separar</button>
+                        <button onClick={() => { setMovingDev(movingDev === d ? null : d); setSplit(null); }} className="text-[10px] text-brand-soft hover:underline">mudar cidade</button>
                       </div>
                       {movingDev === d && <div className="mt-1"><CityPick onPick={(m) => placeDev(d, m)} /></div>}
+                      {split?.dev === d && <div className="mt-1 flex gap-1.5">
+                        <input autoFocus value={split.name} onChange={e => setSplit({ ...split, name: e.target.value })} onKeyDown={e => e.key === "Enter" && doSplit(c)}
+                          placeholder="nome do distrito/local (ex.: Bom Jesus)" className="flex-1 h-8 rounded border border-line bg-sunken px-2 text-xs" />
+                        <button onClick={() => doSplit(c)} className="h-8 px-3 rounded bg-sky-600 text-white text-xs">Separar</button>
+                      </div>}
                     </div>))}</div>}
                   {rows.map(L => (
                     <Row key={L.id} th={th} onClick={() => openLink(L.id)}
