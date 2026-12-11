@@ -3,10 +3,10 @@ import { useSearchParams } from "react-router-dom";
 import { api, formatApiError } from "@/lib/api";
 import { Button } from "@/components/ui/button";
 import { toast } from "sonner";
-import { Link2, Loader2, MapPin, Maximize, Radar, RefreshCw, Settings as Cog, X } from "lucide-react";
+import { Link2, Loader2, MapPin, Maximize, Move, Radar, RefreshCw, RotateCcw, Settings as Cog, X } from "lucide-react";
 import GeoMap, { BASEMAPS, pctColor } from "@/components/backbone/GeoMap";
 import LinkDetail from "@/components/backbone/LinkDetail";
-import Places from "@/components/backbone/Places";
+import Places, { CityPick } from "@/components/backbone/Places";
 import Settings from "@/components/backbone/Settings";
 import { ago, fmtBps, fmtMbps } from "@/components/backbone/util";
 import Alarms from "@/components/backbone/Alarms";
@@ -41,6 +41,23 @@ export default function Backbone() {
   const [q, setQ] = useState("");
   const [focus, setFocus] = useState(null);
   const [busy, setBusy] = useState(false);
+  const [edit, setEdit] = useState(false);
+  const [movingDev, setMovingDev] = useState(null);
+  const moveCity = async (c, lat, lon) => {
+    try {
+      await api.put("/backbone/city-pos", { key: c.key, lat, lon });
+      toast.success(`${c.name} movida`, { action: { label: "Desfazer", onClick: () => api.put("/backbone/city-pos", { key: c.key }).then(load) } });
+      load();
+    } catch (e) { toast.error(formatApiError(e)); load(); }
+  };
+  const resetCity = async (c) => { try { await api.put("/backbone/city-pos", { key: c.key }); load(); } catch (e) { toast.error(formatApiError(e)); } };
+  const placeDev = async (dev, m) => {
+    try {
+      await api.put("/backbone/device-place", m ? { dev, name: m.name, uf: m.uf, lat: m.lat, lon: m.lon } : { dev });
+      toast.success(m ? `Movido para ${m.name}/${m.uf}` : "Voltou para a cidade do hostname");
+      setMovingDev(null); load();
+    } catch (e) { toast.error(formatApiError(e)); }
+  };
   const root = useRef(null);
 
   const load = useCallback(() => api.get("/backbone/view", { params: { region, groups: groups.join(",") } })
@@ -86,7 +103,7 @@ export default function Backbone() {
   const openLink = (id) => setSide({ kind: "link", id });
   return (
     <div ref={root} className="relative h-[calc(100vh-56px)] w-full overflow-hidden bg-[#0b1018]" data-testid="backbone">
-      <GeoMap cities={v.cities} pairs={v.pairs} thresholds={th} focus={focus} base={base}
+      <GeoMap cities={v.cities} pairs={v.pairs} thresholds={th} focus={focus} base={base} editable={edit} onMove={moveCity}
         selected={side?.kind === "pair" ? side.id : side?.kind === "city" ? side.key : null}
         onCity={(c) => setSide({ kind: "city", key: c.key })} onPair={(p) => setSide(p.links.length === 1 ? { kind: "link", id: p.links[0], pair: p.id } : { kind: "pair", id: p.id })} />
 
@@ -103,6 +120,8 @@ export default function Backbone() {
         <div className="text-[11px] text-slate-400 mt-1"><span className={`inline-block w-2 h-2 rounded-full mr-1 ${v.load_at ? "bg-emerald-400" : "bg-slate-500"}`} />carga {ago(v.load_at)} · topologia {ago(v.topo_at)}{v.running ? " · redescobrindo…" : ""}</div>
         <div className="flex flex-wrap gap-1.5 mt-2">
           <Button size="sm" variant="outline" onClick={pollNow} disabled={busy} className="h-7 border-line bg-transparent text-xs">{busy ? <Loader2 className="w-3.5 h-3.5 mr-1 animate-spin" /> : <RefreshCw className="w-3.5 h-3.5 mr-1" />}Atualizar agora</Button>
+          <Button size="sm" variant={edit ? "default" : "outline"} onClick={() => setEdit(x => !x)} title="Arrastar as cidades no mapa"
+            className={`h-7 text-xs ${edit ? "bg-sky-600 hover:bg-sky-700 text-white" : "border-line bg-transparent"}`}><Move className="w-3.5 h-3.5 mr-1" />{edit ? "Concluir" : "Mover"}</Button>
           <Button size="sm" variant="outline" onClick={() => setSide({ kind: "places" })} className="h-7 border-line bg-transparent text-xs"><MapPin className="w-3.5 h-3.5 mr-1" />Localidades{v.unplaced.length ? ` (${v.unplaced.length})` : ""}</Button>
           <Button size="sm" variant="outline" onClick={() => setSide({ kind: "settings" })} className="h-7 border-line bg-transparent text-xs"><Cog className="w-3.5 h-3.5" /></Button>
           <Button size="sm" variant="outline" onClick={discover} disabled={v.running} title="Redescobrir a topologia agora" className="h-7 border-line bg-transparent text-xs"><Radar className="w-3.5 h-3.5" /></Button>
@@ -110,6 +129,9 @@ export default function Backbone() {
         {!!v.errors.length && <details className="mt-2 text-[11px] text-amber-300"><summary className="cursor-pointer">{v.errors.length} equipamento(s) sem leitura</summary>
           {v.errors.map((e, i) => <div key={i} className="text-slate-400 truncate" title={e.error}>{e.name}: {e.error}</div>)}</details>}
       </div>
+
+      {edit && <div className="absolute bottom-14 left-1/2 -translate-x-1/2 rounded-full bg-sky-600 text-white text-xs px-4 py-1.5 shadow-lg">
+        Arraste a cidade para o lugar certo e solte — fica salvo. Equipamento na cidade errada: clique na cidade e use "mudar cidade".</div>}
 
       {/* regiões e papéis */}
       <div className="absolute top-3 left-1/2 -translate-x-1/2 flex flex-col items-center gap-1.5 max-w-[50vw]">
@@ -153,7 +175,7 @@ export default function Backbone() {
       {side && (
         <div className={`${panel} absolute top-3 bottom-3 right-[22rem] w-[30rem] max-w-[calc(100vw-24rem)] overflow-hidden`}>
           {side.kind === "link" && <LinkDetail id={side.id} onClose={() => setSide(null)} />}
-          {side.kind === "places" && <Places tokens={v.unplaced_tokens} onClose={() => setSide(null)} onSaved={load} />}
+          {side.kind === "places" && <Places tokens={v.unplaced_tokens} unplaced={v.unplaced} onClose={() => setSide(null)} onSaved={load} />}
           {side.kind === "settings" && <Settings onClose={() => setSide(null)} onSaved={load} />}
           {(side.kind === "pair" || side.kind === "city") && (() => {
             const p = side.kind === "pair" ? v.pairs.find(x => x.id === side.id) : null;
@@ -168,7 +190,17 @@ export default function Backbone() {
                   <div className="text-[11px] text-slate-400">{p ? `${p.links.length} circuito(s) · ${fmtMbps(p.capacity_mbps)}` : `${c?.count} equipamento(s)`}</div></div>
                   <button onClick={() => setSide(null)} aria-label="Fechar" className="text-slate-400 hover:text-slate-100"><X className="w-5 h-5" /></button></div>
                 <div className="overflow-y-auto">
-                  {c && <div className="px-4 py-2 text-[11px] text-slate-400 border-b border-line">{c.devices.map(d => v.devices[d]?.name).join(" · ")}</div>}
+                  {c?.moved && <div className="px-4 py-1.5 text-[11px] text-sky-300 border-b border-line flex items-center gap-2">Posição ajustada à mão
+                    <button onClick={() => resetCity(c)} className="ml-auto flex items-center gap-1 text-slate-400 hover:text-slate-100"><RotateCcw className="w-3 h-3" />voltar à original</button></div>}
+                  {c && <div className="px-4 py-2 border-b border-line space-y-1">{c.devices.map(d => (
+                    <div key={d} className="text-[12px]">
+                      <div className="flex items-center gap-2">
+                        <span className="text-slate-200 truncate flex-1">{v.devices[d]?.name}</span>
+                        {v.devices[d]?.how === "manual" && <button onClick={() => placeDev(d, null)} className="text-[10px] text-slate-500 hover:text-slate-200">automático</button>}
+                        <button onClick={() => setMovingDev(movingDev === d ? null : d)} className="text-[10px] text-brand-soft hover:underline">mudar cidade</button>
+                      </div>
+                      {movingDev === d && <div className="mt-1"><CityPick onPick={(m) => placeDev(d, m)} /></div>}
+                    </div>))}</div>}
                   {rows.map(L => (
                     <Row key={L.id} th={th} onClick={() => openLink(L.id)}
                       r={{ pct: L.pct, label: `${v.devices[L.a]?.name} ${L.a_if} ↔ ${v.devices[L.b]?.name} ${L.b_if}`, ab_bps: L.ab_bps, ba_bps: L.ba_bps, capacity_mbps: L.cap, cap_suspect: L.cap_suspect }}

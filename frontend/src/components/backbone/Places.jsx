@@ -6,7 +6,7 @@ import { toast } from "sonner";
 import { Download, Loader2, Save, Trash2, X } from "lucide-react";
 
 // Siglas → cidade. Os tokens dos hostnames que não casaram aparecem aqui para atribuir uma cidade.
-function CityPick({ value, onPick }) {
+export function CityPick({ value, onPick }) {
   const [q, setQ] = useState(value || "");
   const [opts, setOpts] = useState([]);
   useEffect(() => {
@@ -24,7 +24,7 @@ function CityPick({ value, onPick }) {
     </div>);
 }
 
-export default function Places({ tokens, onClose, onSaved }) {
+export default function Places({ tokens, unplaced = [], onClose, onSaved }) {
   const [d, setD] = useState(null);
   const [form, setForm] = useState({ sigla: "", city: null, lat: "", lon: "" });
   const [busy, setBusy] = useState(false);
@@ -61,6 +61,17 @@ export default function Places({ tokens, onClose, onSaved }) {
               <span className="font-mono w-14 text-slate-100">{t.token}</span>
               <CityPick onPick={(m) => save(t.token, m)} />
               <span className="text-[10px] text-slate-500 w-40 truncate" title={t.examples.join(", ")}>{t.count} equip. · {t.examples[0]}</span>
+            </div>))}</div>
+        </div>}
+        {!!unplaced.length && <div>
+          <div className="text-xs uppercase tracking-wide text-amber-300 mb-1">Equipamentos sem cidade ({unplaced.length}) — ou escolha direto</div>
+          <div className="space-y-1.5 max-h-64 overflow-y-auto">{unplaced.slice(0, 200).map(u => (
+            <div key={u.id} className="flex items-center gap-2">
+              <span className="text-xs text-slate-200 w-44 truncate" title={u.name}>{u.name}</span>
+              <CityPick onPick={async (m) => {
+                try { await api.put("/backbone/device-place", { dev: u.id, name: m.name, uf: m.uf, lat: m.lat, lon: m.lon }); toast.success(`${u.name} → ${m.name}/${m.uf}`); onSaved(); }
+                catch (e) { toast.error(formatApiError(e)); }
+              }} />
             </div>))}</div>
         </div>}
         <div>

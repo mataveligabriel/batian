@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
-import { GEO_Z, project, tileUrl } from "@/components/maps/geo";
+import { GEO_Z, project, tileUrl, unproject } from "@/components/maps/geo";
 
 // Mapa do Brasil (tiles escuros) com cidades e ligações entre cidades, pan e zoom próprios (roda = zoom, arrastar = mover).
 // fundos sem chave de API (Esri e OpenStreetMap)
@@ -14,7 +14,9 @@ const BR = { lat: -15.5, lon: -50, z: 4.4 };
 export const pctColor = (p, th = { warn: 75, crit: 90 }) =>
   p == null ? "#64748b" : p >= th.crit ? "#ef4444" : p >= th.warn ? "#f59e0b" : p >= 50 ? "#a3e635" : "#22c55e";
 
-export default function GeoMap({ cities, pairs, thresholds, selected, onCity, onPair, focus, initial, base = "satellite" }) {
+export default function GeoMap({ cities, pairs, thresholds, selected, onCity, onPair, focus, initial, base = "satellite", editable = false, onMove }) {
+  const [ghost, setGhost] = useState({});           // cidade sendo arrastada: {key: {x, y}} em pixels de mundo
+  const nodeDrag = useRef(null);
   const bm = BASEMAPS[base] || BASEMAPS.satellite;
   const box = useRef(null);
   const [size, setSize] = useState({ w: 1200, h: 800 });
@@ -38,7 +40,9 @@ export default function GeoMap({ cities, pairs, thresholds, selected, onCity, on
   const k = 2 ** (v.z - GEO_Z);
   const sx = (x) => (x - v.cx) * k + size.w / 2;
   const sy = (y) => (y - v.cy) * k + size.h / 2;
-  const pos = useMemo(() => Object.fromEntries(cities.map(c => [c.key, project(c.lat, c.lon)])), [cities]);
+  const pos0 = useMemo(() => Object.fromEntries(cities.map(c => [c.key, project(c.lat, c.lon)])), [cities]);
+  const pos = useMemo(() => ({ ...pos0, ...ghost }), [pos0, ghost]);
+  useEffect(() => { setGhost({}); }, [cities]);
 
   const tiles = useMemo(() => {
     const tz = Math.max(2, Math.min(12, Math.round(v.z)));
@@ -71,13 +75,41 @@ export default function GeoMap({ cities, pairs, thresholds, selected, onCity, on
     return () => el.removeEventListener("wheel", h);
   });
   const down = (e) => { drag.current = { x: e.clientX, y: e.clientY, cx: v.cx, cy: v.cy, moved: false }; };
+  const worldAt = (e) => {
+    const r = box.current.getBoundingClientRect();
+    return { x: (e.clientX - r.left - size.w / 2) / k + v.cx, y: (e.clientY - r.top - size.h / 2) / k + v.cy };
+  };
+  const nodeDown = (c) => (e) => {
+    if (!editable) return;
+    e.stopPropagation();
+    e.currentTarget.ownerSVGElement?.parentElement?.setPointerCapture?.(e.pointerId);
+    nodeDrag.current = { c, x: e.clientX, y: e.clientY, moved: false };
+  };
   const move = (e) => {
+    const n = nodeDrag.current;
+    if (n) {
+      if (Math.abs(e.clientX - n.x) + Math.abs(e.clientY - n.y) > 3) n.moved = true;
+      if (n.moved) setGhost(g => ({ ...g, [n.c.key]: worldAt(e) }));
+      return;
+    }
     const d = drag.current;
     if (!d) return;
     if (Math.abs(e.clientX - d.x) + Math.abs(e.clientY - d.y) > 3) d.moved = true;
     setV(o => ({ ...o, cx: d.cx - (e.clientX - d.x) / k, cy: d.cy - (e.clientY - d.y) / k }));
   };
-  const up = () => { setTimeout(() => { drag.current = null; }, 0); };
+  const up = (e) => {
+    const n = nodeDrag.current;
+    if (n) {
+      nodeDrag.current = null;
+      if (n.moved && onMove) {
+        const w = worldAt(e);
+        const ll = unproject(w.x, w.y);
+        onMove(n.c, ll.lat, ll.lon);
+      } else if (!n.moved) onCity(n.c);
+      drag.current = { moved: true };
+    }
+    setTimeout(() => { drag.current = null; }, 0);
+  };
   const click = (fn) => (e) => { e.stopPropagation(); if (!drag.current?.moved) fn(); };
   const showNames = v.z >= 5.2;
 
@@ -110,10 +142,12 @@ export default function GeoMap({ cities, pairs, thresholds, selected, onCity, on
           const r = 8 + Math.min(10, Math.log2(c.count + 1) * 2.2);
           const hot = c.worst != null && c.worst >= thresholds.warn;
           return (
-            <g key={c.key} transform={`translate(${x},${y})`} onClick={click(() => onCity(c))} className="cursor-pointer">
+            <g key={c.key} transform={`translate(${x},${y})`} onClick={editable ? undefined : click(() => onCity(c))} onPointerDown={nodeDown(c)}
+              className={editable ? "cursor-move" : "cursor-pointer"}>
+              {editable && <circle r={r + 7} fill="none" stroke="#38bdf8" strokeDasharray="3 3" strokeWidth={1.5} />}
               <circle r={r + (on ? 4 : 0)} fill="#0f172a" stroke={col} strokeWidth={on ? 4 : 2.5} />
               <text textAnchor="middle" y={4} fontSize={r > 12 ? 11 : 10} fontWeight={700} fill="#e2e8f0">{c.count}</text>
-              {(showNames || hot || c.count >= 10) && <>
+              {(showNames || hot || c.count >= 10 || editable) && <>
                 <text x={r + 5} y={-2} fontSize={11} fontWeight={600} fill="#e2e8f0" stroke="#0b1018" strokeWidth={3} paintOrder="stroke">{c.name.toUpperCase()}</text>
                 {hot && <text x={r + 5} y={11} fontSize={10} fill={col} stroke="#0b1018" strokeWidth={3} paintOrder="stroke">pior {c.worst}% · {c.worst_label}</text>}
               </>}
