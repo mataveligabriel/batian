@@ -222,7 +222,7 @@ class Incidents:
         where = inc.get("device_name") or inc.get("host") or ""
         if kind == "open":
             title = f"{SEV_ICON[inc['severity']]} {'🛡 SOC · ' if inc['source'] == 'soc' else ''}#{inc['number']} {SEV_LABEL[inc['severity']].upper()} — {inc['title']}"
-            text = "\n".join(x for x in [where and f"📍 {where}", f"Origem: {SOURCES.get(inc['source'], inc['source'])}",
+            text = "\n".join(x for x in [where and f"📍 {where}", f"Origem: {inc.get('integration_name') or SOURCES.get(inc['source'], inc['source'])}",
                                          (inc.get("description") or "")[:600]] if x)
             buttons = [[{"text": "👀 Reconhecer", "callback_data": f"inc:ack:{inc['id']}"},
                         {"text": "✅ Resolver", "callback_data": f"inc:res:{inc['id']}"}]]
@@ -237,7 +237,7 @@ class Incidents:
                 pass
         try:
             await self.alert(self.db, title, text, push_url=f"{'/soc/incidents' if inc.get('source') == 'soc' else '/incidents'}?id={inc['id']}", push_tag=f"inc-{inc['id']}",
-                             buttons=buttons, device_id=inc.get("device_id"), kind="incident")
+                             buttons=buttons, device_id=inc.get("device_id"), kind="incident", tags=inc.get("tags") or None)
             if kind == "open":
                 await self.db.incidents.update_one({"id": inc["id"]}, {"$set": {"notified": True}})
         except Exception:
@@ -277,6 +277,8 @@ class Incidents:
                "host": ev.get("host", ""), "host_name": ev.get("host_name", ""),
                "device_id": (dev or {}).get("id"), "device_name": (dev or {}).get("name") or ev.get("host_name") or "",
                "owner_ids": owner_ids, "owners_exact": bool(ev.get("owners_exact")),
+               "tags": sorted(set(ev.get("tags") or [])), "integration_id": (ev.get("integration") or {}).get("id"),
+               "integration_name": (ev.get("integration") or {}).get("name"),
                "created_at": now, "updated_at": now, "last_seen": now, "count": 1,
                "ack_by": None, "ack_at": None, "assignee": None, "resolved_at": None, "resolved_by": None,
                "timeline": [{"at": now, "by": SOURCES.get(source, source), "type": "open", "text": "Aberto"}]}

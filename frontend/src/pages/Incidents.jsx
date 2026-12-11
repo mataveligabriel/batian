@@ -25,7 +25,7 @@ export const SEV = {
 const ST = { open: ["Aberto", "text-red-300"], ack: ["Reconhecido", "text-amber-300"], resolved: ["Resolvido", "text-emerald-300"] };
 const SRC = { zabbix: "Zabbix", librenms: "LibreNMS", generic: "Webhook", bastion: "BastiON", manual: "Manual", syslog: "Syslog", trap: "Trap SNMP", probe: "Sonda", bgp: "Monitor BGP", gpon: "GPON", compliance: "Conformidade", virt: "Virtualização" };
 export const KIND = { ti: "Threat intel", certbr: "Serviço exposto (CERT.br)", cmd: "Política de comandos", login: "Login suspeito", cve: "CVE de firmware", outro: "SOC" };
-const srcLabel = (r) => (r.source === "soc" ? KIND[r.kind] || "SOC" : SRC[r.source] || r.source);
+const srcLabel = (r) => (r.source === "soc" ? KIND[r.kind] || "SOC" : r.integration_name || SRC[r.source] || r.source);
 const GROUPS_SOC = [["", "sem agrupar"], ["device", "por equipamento/IP"], ["kind", "por tipo"], ["severity", "por severidade"], ["assignee", "por responsável"]];
 const GROUPS = [["", "sem agrupar"], ["tag", "por grupo do equipamento"], ["device", "por equipamento"], ["source", "por origem"], ["severity", "por severidade"], ["assignee", "por responsável"]];
 const SEV_ORDER = ["critical", "high", "medium", "low", "info"];
@@ -36,7 +36,7 @@ export function groupIncidents(rows, by) {
   for (const r of rows) {
     if (by === "tag") { const t = r.tags?.length ? r.tags : ["Sem grupo"]; t.forEach(x => add(`t:${x}`, x, r)); }
     else if (by === "device") add(`d:${r.device_id || r.device_name || r.host || "-"}`, r.device_name || r.host || "Sem equipamento", r);
-    else if (by === "source") add(`s:${r.source}`, SRC[r.source] || r.source, r);
+    else if (by === "source") add(`s:${r.integration_id || r.source}`, r.integration_name || SRC[r.source] || r.source, r);
     else if (by === "kind") add(`k:${r.kind || "outro"}`, KIND[r.kind] || "SOC", r);
     else if (by === "severity") add(`v:${r.severity}`, SEV[r.severity]?.label || r.severity, r);
     else add(`a:${r.assignee?.id || "-"}`, r.assignee?.name || "Sem responsável", r);

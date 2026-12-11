@@ -120,11 +120,14 @@ def matches(r: dict, dev: Optional[dict], kind: Optional[str], maps: Optional[Di
     return True
 
 
-async def targets(db, device_id: Optional[str], kind: Optional[str]) -> dict:
-    """{routes: [destinos que recebem], skip_main: bool}. Sem equipamento = só o chat principal."""
-    if not device_id:
+async def targets(db, device_id: Optional[str], kind: Optional[str], tags: Optional[List[str]] = None) -> dict:
+    """{routes: [destinos que recebem], skip_main: bool}. Sem equipamento e sem tags = só o chat principal.
+    tags: grupos do evento (ex.: a integração do Zabbix da HELP manda os alertas com a tag HELP)."""
+    if not device_id and not tags:
         return {"routes": [], "skip_main": False}
-    dev = await db.devices.find_one({"id": device_id}, {"_id": 0, "id": 1, "tags": 1})
+    dev = await db.devices.find_one({"id": device_id}, {"_id": 0, "id": 1, "tags": 1}) if device_id else None
+    if tags:
+        dev = {"id": (dev or {}).get("id"), "tags": sorted(set((dev or {}).get("tags") or []) | set(tags))}
     routes = [r async for r in db.alert_routes.find({"enabled": True}, {"_id": 0})]
     maps = await _avail_maps(db) if any(r.get("scope") == "maps" for r in routes) else None
     hit: List[dict] = [r for r in routes if matches(r, dev, kind, maps)]

@@ -58,13 +58,13 @@ def backup_command_for(dev: dict) -> str:
 
 
 async def send_alert(db, title: str, text: str, push_url: str = "/", push_tag: str = None, buttons: list = None,
-                     device_id: str = None, kind: str = None) -> dict:
+                     device_id: str = None, kind: str = None, tags: list = None) -> dict:
     """buttons: teclado inline do Telegram ([[{text, callback_data}]]), tratado pelo bot do assistente.
     device_id/kind: alerta de um equipamento — vai também para os grupos do Telegram que cobrem esse equipamento
     (e deixa de ir para o chat principal se algum deles for exclusivo)."""
     s = await get_settings(db)
     try:
-        tg = await alertroutes.targets(db, device_id, kind)
+        tg = await alertroutes.targets(db, device_id, kind, tags)
     except Exception as e:
         logger.warning(f"grupos de alerta: {e}")
         tg = {"routes": [], "skip_main": False}

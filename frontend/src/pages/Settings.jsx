@@ -14,6 +14,7 @@ import { AppearanceFields, useAppearanceEditor } from "@/components/AppearanceDi
 import { DEFAULT_THEME } from "@/lib/theme";
 import Automation from "@/pages/Automation";
 import SshKey from "@/pages/SshKey";
+import IncIntegrations from "@/components/IncIntegrations";
 
 const TABS = [
   { id: "aparencia", label: "Aparência", icon: Palette },
@@ -521,8 +522,13 @@ function IntegrationsTab() {
         <p className="text-[11px] text-slate-500 mt-2">Os botões do Telegram respondem para quem está liberado em Automação e alertas → Assistente IA (Telegram ID vinculado ao usuário).</p>
       </Section>
 
-      <Section icon={Plug} title="URLs de entrada" testid="inc-urls"
-               desc="Sem login: o token na URL é a senha. Não publique; se vazar, gere um novo.">
+      <Section icon={Plug} title="Integrações por grupo" testid="inc-group"
+               desc="Um Zabbix/LibreNMS por operação (ex.: Zabbix HELP, Zabbix NETDRP), cada um com a sua URL e as suas tags. Os incidentes entram com essas tags: aparecem para quem tem essas operações e vão para os grupos de alerta do Telegram dessas tags. Nas instruções abaixo, troque a URL geral pela URL da integração.">
+        <IncIntegrations />
+      </Section>
+
+      <Section icon={Plug} title="URLs de entrada (geral, sem grupo)" testid="inc-urls"
+               desc="Sem login: o token na URL é a senha. Não publique; se vazar, gere um novo. Incidentes por aqui seguem o dono do equipamento/rede, sem tag de grupo.">
         <div className="space-y-2">
           {[["Zabbix", "zabbix"], ["LibreNMS", "librenms"], ["Genérico (qualquer sistema)", "generic"]].map(([l, k]) => (
             <div key={k}><div className="text-xs text-slate-400 mb-1">{l}</div><CopyBox text={`${base}/${k}`} testid={`inc-url-${k}`} /></div>

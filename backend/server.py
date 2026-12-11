@@ -8124,7 +8124,7 @@ async def incidents_list(status: str = "active", severity: str = "", source: str
     out = []
     for r in rows:
         x = _inc_public(r)
-        x["tags"] = tags.get(r.get("device_id"), [])
+        x["tags"] = sorted(set(tags.get(r.get("device_id"), [])) | set(r.get("tags") or []))
         out.append(x)
     return out
 
@@ -8304,6 +8304,102 @@ async def incidents_hook(token: str, source: str, request: Request):
     if not isinstance(body, dict):
         raise HTTPException(status_code=400, detail="Mande um objeto JSON")
     r = await inc_center.ingest(source, incmod.parse_event(source, body))
+    inc = r["incident"] or {}
+    return {"ok": True, "action": r["action"], "number": inc.get("number"), "id": inc.get("id")}
+
+
+# ---------- Integrações por grupo (um Zabbix/LibreNMS por operação, com as tags dela) ----------
+INC_INT_SOURCES = ("zabbix", "librenms", "generic")
+
+
+def _int_public(i: dict) -> dict:
+    return {k: v for k, v in i.items() if k not in ("_id",)}
+
+
+@api.get("/incidents-integrations")
+async def inc_integrations_list(_: dict = Depends(require_admin)):
+    rows = [_int_public(i) async for i in db.inc_integrations.find({}, {"_id": 0}).sort("name", 1)]
+    counts: Dict[str, int] = {}
+    async for d in db.devices.find({}, {"_id": 0, "tags": 1}):
+        for t in d.get("tags") or []:
+            counts[t] = counts.get(t, 0) + 1
+    users = await db.users.find({"role": {"$ne": "viewer"}}, {"_id": 0, "id": 1, "name": 1, "email": 1, "op_tags": 1}).to_list(1000)
+    for i in rows:
+        tg = set(i.get("tags") or [])
+        i["users_seeing"] = sorted({u.get("name") or u["email"] for u in users if tg & set(u.get("op_tags") or [])} |
+                                   {u.get("name") or u["email"] for u in users if u["id"] in (i.get("user_ids") or [])})
+    return {"integrations": rows, "tags_all": sorted(counts.items(), key=lambda x: x[0].lower()),
+            "users": [{"id": u["id"], "name": u.get("name") or u["email"]} for u in users]}
+
+
+def _int_clean(body: dict, cur: Optional[dict] = None) -> dict:
+    cur = cur or {}
+    name = str(body.get("name", cur.get("name", "")) or "").strip()[:60]
+    src = body.get("source", cur.get("source", "zabbix"))
+    if not name:
+        raise HTTPException(status_code=400, detail="Dê um nome (ex.: Zabbix HELP)")
+    if src not in INC_INT_SOURCES:
+        raise HTTPException(status_code=400, detail="Origem inválida")
+    return {"name": name, "source": src, "tags": clean_op_tags(body.get("tags", cur.get("tags", []))),
+            "user_ids": [str(x) for x in (body.get("user_ids", cur.get("user_ids", [])) or [])][:100],
+            "enabled": bool(body.get("enabled", cur.get("enabled", True))),
+            "min_severity": body.get("min_severity", cur.get("min_severity", "")) if body.get("min_severity", cur.get("min_severity", "")) in ("",) + tuple(incmod.SEVERITIES) else ""}
+
+
+@api.post("/incidents-integrations")
+async def inc_integrations_create(body: dict, _: dict = Depends(require_admin)):
+    doc = {**_int_clean(body), "id": os.urandom(6).hex(), "token": os.urandom(18).hex(), "created_at": datetime.now(timezone.utc).isoformat(),
+           "last_at": None, "count": 0}
+    await db.inc_integrations.insert_one(dict(doc))
+    return doc
+
+
+@api.put("/incidents-integrations/{iid}")
+async def inc_integrations_update(iid: str, body: dict, _: dict = Depends(require_admin)):
+    cur = await db.inc_integrations.find_one({"id": iid}, {"_id": 0})
+    if not cur:
+        raise HTTPException(status_code=404, detail="Integração não encontrada")
+    upd = _int_clean(body, cur)
+    if body.get("rotate"):
+        upd["token"] = os.urandom(18).hex()
+    await db.inc_integrations.update_one({"id": iid}, {"$set": upd})
+    return {**cur, **upd}
+
+
+@api.delete("/incidents-integrations/{iid}")
+async def inc_integrations_delete(iid: str, _: dict = Depends(require_admin)):
+    r = await db.inc_integrations.delete_one({"id": iid})
+    return {"deleted": r.deleted_count}
+
+
+@api.post("/hooks/inc/{token}")
+async def incidents_hook_group(token: str, request: Request):
+    """Entrada de uma integração de grupo (sem login: o token é da integração). O incidente leva as tags dela:
+    vê quem tem essas operações (op_tags) e os usuários escolhidos; o Telegram segue os grupos de alerta dessas tags."""
+    if not token or len(token) < 20:
+        raise HTTPException(status_code=403, detail="Token inválido")
+    it = await db.inc_integrations.find_one({"token": token}, {"_id": 0})
+    if not it or not secrets_compare(token, it["token"]):
+        raise HTTPException(status_code=403, detail="Token inválido")
+    if not it.get("enabled", True):
+        return {"ok": True, "action": "disabled"}
+    try:
+        body = await request.json()
+    except Exception:
+        body = dict(await request.form())
+    if not isinstance(body, dict):
+        raise HTTPException(status_code=400, detail="Mande um objeto JSON")
+    src = it["source"]
+    ev = incmod.parse_event(src, body)
+    if ev["status"] != "ok" and it.get("min_severity") and incmod.sev_rank(ev["severity"]) < incmod.sev_rank(it["min_severity"]):
+        return {"ok": True, "action": "below_min_severity"}
+    ev["key"] = ev["key"].replace(f"{src}:", f"{src}@{it['id']}:", 1)       # dois Zabbix com o mesmo event_id não se misturam
+    tags = it.get("tags") or []
+    seers = [u["id"] async for u in db.users.find({"op_tags": {"$in": tags}}, {"_id": 0, "id": 1})] if tags else []
+    ev.update({"tags": tags, "integration": {"id": it["id"], "name": it["name"]},
+               "owner_ids": sorted(set(seers) | set(it.get("user_ids") or []))})
+    r = await inc_center.ingest(src, ev)
+    await db.inc_integrations.update_one({"id": it["id"]}, {"$set": {"last_at": datetime.now(timezone.utc).isoformat()}, "$inc": {"count": 1}})
     inc = r["incident"] or {}
     return {"ok": True, "action": r["action"], "number": inc.get("number"), "id": inc.get("id")}
 
@@ -21451,10 +21547,11 @@ async def _ops_build(p: dict, u: dict) -> dict:
         q = {"status": {"$in": ["open", "ack"]}, **(await _inc_scope(u))}
         rows = await db.incidents.find(q, {"_id": 0, "id": 1, "number": 1, "source": 1, "severity": 1, "title": 1, "status": 1,
                                            "device_id": 1, "device_name": 1, "host_name": 1, "created_at": 1, "muted": 1,
-                                           "maintenance": 1}).sort("created_at", -1).to_list(3000)
+                                           "maintenance": 1, "tags": 1, "integration_name": 1}).sort("created_at", -1).to_list(3000)
         if tag:
-            rows = [r for r in rows if r.get("device_id") in tag_dev_ids or (r.get("source") == "gpon" and r.get("device_id") in {o["id"] for o in olts})]
-        out["incidents"] = [{**r, "source_label": incmod.SOURCES.get(r.get("source"), r.get("source"))} for r in rows if not r.get("muted")]
+            rows = [r for r in rows if r.get("device_id") in tag_dev_ids or tag in (r.get("tags") or [])
+                    or (r.get("source") == "gpon" and r.get("device_id") in {o["id"] for o in olts})]
+        out["incidents"] = [{**r, "source_label": r.get("integration_name") or incmod.SOURCES.get(r.get("source"), r.get("source"))} for r in rows if not r.get("muted")]
     for w in ws:
         if w["type"] == "incidents" and w["opts"].get("avail") and maps:
             down = []
@@ -21506,7 +21603,9 @@ async def _ops_build(p: dict, u: dict) -> dict:
         ids = await _ops_device_ids(u, {**o, "source": "tags"}, "", None)
         key = {"olts": "olts", "pons": "pons", "bng": "bngs", "incidents": "incidents"}[w["type"]]
         field = "olt_id" if w["type"] == "pons" else "device_id" if w["type"] == "incidents" else "id"
-        out.setdefault(f"{key}_by", {})[w["id"]] = [x for x in out.get(key) or [] if x.get(field) in ids]
+        btags = set(o.get("tags") or [])
+        out.setdefault(f"{key}_by", {})[w["id"]] = [x for x in out.get(key) or [] if x.get(field) in ids
+                                                    or (w["type"] == "incidents" and btags & set(x.get("tags") or []))]   # incidente de integração de grupo
         if w["type"] == "incidents":
             out.setdefault("avail_down", {})[w["id"]] = [x for x in (out.get("avail_down") or {}).get(w["id"], []) if x.get("device_id") in ids]
         first_by.setdefault(key, w["id"])

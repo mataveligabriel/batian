@@ -1861,3 +1861,14 @@ Em **Configurações → Automação e alertas → Grupos de alerta do Telegram*
 - **Equipamento à mão**: botão **Equipamento** no resumo → busca qualquer equipamento do BastiON e põe no mapa (fora dos grupos ou que a descoberta não pegou), já numa cidade se quiser; as portas são lidas na hora por SNMP para poder ligar com **Enlace**. Todos os equipamentos do escopo aparecem no mapa, mesmo sem enlace ainda.
 - **Nome do mapa**: clique no título do resumo ("Backbone") para renomear.
 - **Distritos**: no painel da cidade, "separar" no equipamento → dá um nome ao local (ex.: Bom Jesus) e ele vira um ponto próprio perto da cidade, já com "Mover" ligado para arrastar ao lugar exato. O local criado aparece na busca de cidade ("local criado") para pôr outros equipamentos do mesmo distrito nele.
+
+## 109. Integrações por grupo (Zabbix/LibreNMS de cada operação)
+
+- Configurações → Integrações → **Integrações por grupo** → "Nova integração de grupo": nome (ex.: Zabbix HELP), sistema (Zabbix, LibreNMS ou genérico), **tags** (grupos de equipamentos) e, opcional, usuários que também veem e severidade mínima.
+- Cada integração tem a **sua URL** (`/api/hooks/inc/<token>`): no Zabbix, use ela no parâmetro `bastion_url` do tipo de mídia; no LibreNMS, na API URL do transporte. O resto das instruções é igual ao da URL geral.
+- O incidente entra com as **tags da integração** (além dos grupos do equipamento, se o host casar):
+  - **quem vê**: administradores, usuários cujas operações (op_tags) incluem essas tags e os usuários marcados na integração;
+  - **Telegram**: chat principal e os grupos de alerta (Automação → grupos do Telegram) de escopo "tags" que têm essas tags — o Zabbix da NETDRP só vai para o grupo da NETDRP;
+  - **painéis de operação**: o bloco de incidentes filtrado por tag mostra os da integração com essa tag;
+  - a origem aparece com o nome da integração (ex.: "Zabbix HELP") nos incidentes e no aviso.
+- Dois Zabbix com o mesmo event_id não se misturam (a chave do incidente leva a integração). "Testar" abre um incidente de teste com as tags; "Token novo" troca a URL. A URL geral continua valendo para quem não precisa separar.
