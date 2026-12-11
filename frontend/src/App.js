@@ -14,6 +14,7 @@ import LookingGlass from "@/pages/LookingGlass";
 import OltScript from "@/pages/OltScript";
 import Winbox from "@/pages/Winbox";
 import TrafficEng from "@/pages/TrafficEng";
+import Backbone from "@/pages/Backbone";
 import PublicLookingGlass from "@/pages/PublicLookingGlass";
 import TvMaps from "@/pages/TvMaps";
 import AvailPublic from "@/pages/AvailPublic";
@@ -127,6 +128,7 @@ function App() {
             <Route path="/olt-script" element={<OltScript />} />
             <Route path="/winbox" element={<Winbox />} />
             <Route path="/te" element={<TrafficEng />} />
+            <Route path="/backbone" element={<Backbone />} />
             <Route path="/rpki" element={<Rpki />} />
             <Route path="/rdp" element={<Rdp />} />
             <Route path="/agents" element={<Agents />} />

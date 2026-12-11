@@ -137,6 +137,7 @@ _MOD_RULES = [
     ("*", r"/api/maps-tv(/.*)?", ("maps",)),
     ("*", r"/api/kmz(/.*)?", ("maps",)),
     ("*", r"/api/te(/.*)?", ("te",)),
+    ("*", r"/api/backbone(/.*)?", ("te",)),
     ("*", r"/api/(monitor|optics)(/.*)?", ("maps", "dashboards")),
     ("*", r"/api/dashboards(/.*)?", ("dashboards",)),
     ("*", r"/api/flow(/.*)?", ("flow",)),

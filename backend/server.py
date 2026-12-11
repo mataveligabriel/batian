@@ -282,6 +282,7 @@ async def startup():
     _bg_tasks.append(asyncio.create_task(_gpon_loop()))
     _bg_tasks.append(asyncio.create_task(_cam_bg_loop()))
     _bg_tasks.append(asyncio.create_task(_bng_stats_loop()))
+    _bg_tasks.append(asyncio.create_task(_bb_loop()))
     _bg_tasks.append(asyncio.create_task(_siem_loop()))
     _bg_tasks.append(asyncio.create_task(_ti_loop()))
     _bg_tasks.append(asyncio.create_task(_cert_loop()))
@@ -5558,6 +5559,378 @@ async def mon_remove(body: MonRemoveIn, user: dict = Depends(get_current_user)):
     return {"removed": n, "devices": len(whole)}
 
 
+# ----- backbone geográfico (mapa do Brasil por cidade, carga contínua, alarmes) -----
+import backbone as bbmod
+import geoloc
+
+BB_DEFAULTS = {"enabled": False, "roles": ["P", "PE", "BORDA", "SW", "EDGE"], "tags": [], "interval_min": 5, "topo_hours": 6,
+               "warn": 75, "crit": 90}
+_bb_running: Dict[str, str] = {}
+
+
+async def _bb_cfg(owner: str) -> dict:
+    s = await db.bb_settings.find_one({"owner_id": owner}, {"_id": 0}) or {}
+    return {**BB_DEFAULTS, **{k: v for k, v in s.items() if k in BB_DEFAULTS}}
+
+
+async def _bb_devices(owner: str, cfg: dict) -> Dict[str, dict]:
+    roles, tags = set(cfg["roles"] or []), set(cfg["tags"] or [])
+    out = {}
+    async for d in db.devices.find({"owner_id": owner}, {"_id": 0}):
+        if (roles and geoloc.role(d.get("name") or "") in roles) or (tags and tags & set(d.get("tags") or [])):
+            out[d["id"]] = d
+    return out
+
+
+async def _bb_places(owner: str) -> List[dict]:
+    rows = await db.geo_places.find({"owner_id": owner}, {"_id": 0}).to_list(5000)
+    if not rows and not await db.config.find_one({"key": f"geo_seeded:{owner}"}):
+        rows = [{**p, "owner_id": owner} for p in geoloc.seed_places()]
+        await db.geo_places.insert_many([dict(r) for r in rows])
+        await db.config.update_one({"key": f"geo_seeded:{owner}"}, {"$set": {"key": f"geo_seeded:{owner}"}}, upsert=True)
+        rows = [{k: v for k, v in r.items() if k != "_id"} for r in rows]
+    return rows
+
+
+_bb_mun_cache: Dict[str, Any] = {"t": 0, "rows": []}
+
+
+async def _bb_municipios() -> List[dict]:
+    if time.monotonic() - _bb_mun_cache["t"] > 600:
+        _bb_mun_cache["rows"] = await db.geo_municipios.find({}, {"_id": 0}).to_list(7000)
+        _bb_mun_cache["t"] = time.monotonic()
+    return _bb_mun_cache["rows"]
+
+
+async def _bb_devinfo(owner: str, devs: Dict[str, dict]) -> Dict[str, dict]:
+    places = await _bb_places(owner)
+    by_sigla = {p["sigla"]: p for p in places if p.get("sigla")}
+    by_name = geoloc.name_index(places, await _bb_municipios())
+    return bbmod.devinfo(devs, by_sigla, by_name)
+
+
+async def _bb_discover(owner: str):
+    """Topologia: SNMP completo de cada equipamento do backbone (interfaces, IPs, OSPF, BGP, LLDP, ifStack)."""
+    if owner in _bb_running:
+        return
+    _bb_running[owner] = datetime.now(timezone.utc).isoformat()
+    try:
+        cfg = await _bb_cfg(owner)
+        devs = await _bb_devices(owner, cfg)
+        settings = await monitoring.get_settings(db)
+        sem = asyncio.Semaphore(6)
+        data, lldp, stacks = {}, {}, {}
+
+        async def one(did, dev):
+            async with sem:
+                try:
+                    client = await _snmp_client(dev, settings)
+                    d = await asyncio.wait_for(netanalysis.collect_device(client, sample_sec=1), timeout=150)
+                    try:
+                        lldp[did] = await asyncio.wait_for(topodisc.collect_lldp(client), timeout=60)
+                    except Exception:
+                        lldp[did] = []
+                    try:
+                        stacks[did] = bbmod.parse_stack(await asyncio.wait_for(client.walk(bbmod.IF_STACK_STATUS), timeout=60))
+                    except Exception:
+                        stacks[did] = {}
+                    data[did] = d
+                except asyncio.TimeoutError:
+                    data[did] = {"ok": False, "error": "SNMP demorou demais"}
+                except Exception as e:
+                    data[did] = {"ok": False, "error": str(e)[:200]}
+        await asyncio.gather(*[one(i, d) for i, d in devs.items()])
+        topo = bbmod.build_topology(devs, data, lldp, stacks)
+        now = datetime.now(timezone.utc)
+        old = await db.bb_topo.find_one({"owner_id": owner}, {"_id": 0, "links": 1})
+        if old:
+            dv = await _bb_devinfo(owner, devs)
+            was = {L["id"]: L for L in old.get("links") or []}
+            new = {L["id"]: L for L in topo["links"]}
+            ev = [{"owner_id": owner, "at": now, "kind": "link_new", "link": i, "text": f"enlace novo: {dv.get(L['a'], {}).get('name', '?')} {L['a_if']} ↔ {dv.get(L['b'], {}).get('name', '?')} {L['b_if']}"}
+                  for i, L in new.items() if i not in was]
+            ev += [{"owner_id": owner, "at": now, "kind": "link_gone", "link": i, "text": f"enlace sumiu da topologia: {L['a_if']} ↔ {L['b_if']}"}
+                   for i, L in was.items() if i not in new]
+            for i, L in new.items():
+                o = was.get(i)
+                if o and (o.get("cost_a"), o.get("cost_b")) != (L.get("cost_a"), L.get("cost_b")):
+                    ev.append({"owner_id": owner, "at": now, "kind": "cost", "link": i,
+                               "text": f"custo OSPF {L['a_if']} ↔ {L['b_if']}: {o.get('cost_a')}/{o.get('cost_b')} → {L.get('cost_a')}/{L.get('cost_b')}"})
+            if ev and len(was):
+                await db.bb_events.insert_many(ev[:500])
+        await db.bb_topo.update_one({"owner_id": owner}, {"$set": {"owner_id": owner, "at": now.isoformat(), "devices": list(devs),
+                                                                    "ok": sum(1 for v in data.values() if v.get("ok")), **topo}}, upsert=True)
+        await _bb_poll(owner)
+    except Exception as e:
+        logger.warning(f"backbone topologia: {e}")
+    finally:
+        _bb_running.pop(owner, None)
+
+
+async def _bb_poll(owner: str) -> dict:
+    """Carga: só os contadores das interfaces dos enlaces, membros de LAG e bordas; taxa = diferença p/ a leitura anterior."""
+    topo = await db.bb_topo.find_one({"owner_id": owner}, {"_id": 0})
+    if not topo:
+        return {}
+    targets = bbmod.poll_targets(topo)
+    devs = {d["id"]: d async for d in db.devices.find({"owner_id": owner, "id": {"$in": list(targets)}}, {"_id": 0})}
+    settings = await monitoring.get_settings(db)
+    prev_doc = await db.bb_load.find_one({"owner_id": owner}, {"_id": 0, "raw": 1}) or {}
+    prev = prev_doc.get("raw") or {}
+    raw, load, flaps = {}, {}, []
+    sem = asyncio.Semaphore(10)
+
+    async def one(did, idxs):
+        dev = devs.get(did)
+        if not dev:
+            return
+        async with sem:
+            try:
+                client = await _snmp_client(dev, settings)
+                oids = []
+                for i in idxs:
+                    oids += [f"{snmp_service.IF_HC_IN}.{i}", f"{snmp_service.IF_HC_OUT}.{i}", f"{snmp_service.IF_OPER}.{i}", f"{bbmod.IF_LAST_CHANGE}.{i}"]
+                vals = await asyncio.wait_for(client.get(oids), timeout=40)
+            except Exception:
+                return
+            t = time.time()
+            for i in idxs:
+                k = f"{did}:{i}"
+                op = vals.get(f"{snmp_service.IF_OPER}.{i}")
+                cur = {"t": t, "in": vals.get(f"{snmp_service.IF_HC_IN}.{i}"), "out": vals.get(f"{snmp_service.IF_HC_OUT}.{i}"),
+                       "oper": {1: "up", 2: "down"}.get(op, "unknown") if isinstance(op, int) else None,
+                       "lc": vals.get(f"{bbmod.IF_LAST_CHANGE}.{i}")}
+                raw[k] = cur
+                p = prev.get(k)
+                load[k] = bbmod.rate(p, cur)
+                if p and isinstance(p.get("lc"), int) and isinstance(cur["lc"], int) and p["lc"] != cur["lc"]:
+                    flaps.append({"owner_id": owner, "key": k, "at": datetime.now(timezone.utc), "oper": cur["oper"], "was": p.get("oper")})
+    await asyncio.gather(*[one(d, i) for d, i in targets.items()])
+    now = datetime.now(timezone.utc)
+    await db.bb_load.update_one({"owner_id": owner}, {"$set": {"owner_id": owner, "at": now.isoformat(), "raw": raw, "load": load}}, upsert=True)
+    if flaps:
+        await db.bb_flaps.insert_many(flaps)
+    links = bbmod.apply_load(topo, load)
+    pts = {L["id"]: [L["ab_pct"], L["ba_pct"]] for L in links if L["ab_pct"] is not None or L["ba_pct"] is not None}
+    if pts:
+        await db.bb_series.insert_one({"owner_id": owner, "at": now, "l": pts})
+    return load
+
+
+async def _bb_loop():
+    await asyncio.sleep(60)
+    try:
+        await db.bb_series.create_index([("owner_id", 1), ("at", -1)])
+        await db.bb_series.create_index("at", expireAfterSeconds=90 * 86400)
+        await db.bb_flaps.create_index([("owner_id", 1), ("at", -1)])
+        await db.bb_flaps.create_index("at", expireAfterSeconds=7 * 86400)
+        await db.bb_events.create_index([("owner_id", 1), ("at", -1)])
+        await db.bb_events.create_index("at", expireAfterSeconds=90 * 86400)
+    except Exception:
+        pass
+    while True:
+        try:
+            async for s in db.bb_settings.find({"enabled": True}, {"_id": 0, "owner_id": 1}):
+                owner = s["owner_id"]
+                cfg = await _bb_cfg(owner)
+                topo = await db.bb_topo.find_one({"owner_id": owner}, {"_id": 0, "at": 1})
+                age = (datetime.now(timezone.utc) - datetime.fromisoformat(topo["at"])).total_seconds() if topo else 1e9
+                if age > cfg["topo_hours"] * 3600 and owner not in _bb_running:
+                    asyncio.create_task(_bb_discover(owner))
+                    continue
+                ld = await db.bb_load.find_one({"owner_id": owner}, {"_id": 0, "at": 1})
+                lage = (datetime.now(timezone.utc) - datetime.fromisoformat(ld["at"])).total_seconds() if ld else 1e9
+                if lage >= cfg["interval_min"] * 60 - 20 and owner not in _bb_running:
+                    await _bb_poll(owner)
+        except Exception as e:
+            logger.warning(f"backbone: {e}")
+        await asyncio.sleep(30)
+
+
+async def _bb_state(owner: str):
+    topo = await db.bb_topo.find_one({"owner_id": owner}, {"_id": 0})
+    ld = await db.bb_load.find_one({"owner_id": owner}, {"_id": 0, "load": 1, "at": 1}) or {}
+    return topo, ld
+
+
+async def _bb_flap_counts(owner: str, hours: float = 1) -> Dict[str, int]:
+    since = datetime.now(timezone.utc) - timedelta(hours=hours)
+    c: Dict[str, int] = {}
+    async for f in db.bb_flaps.find({"owner_id": owner, "at": {"$gte": since}}, {"_id": 0, "key": 1}):
+        c[f["key"]] = c.get(f["key"], 0) + 1
+    return c
+
+
+@api.get("/backbone/settings")
+async def bb_settings_get(user: dict = Depends(get_current_user)):
+    return {**await _bb_cfg(user["id"]), "roles_all": geoloc.ROLES + ["OUTRO"]}
+
+
+@api.put("/backbone/settings")
+async def bb_settings_put(body: dict, user: dict = Depends(get_current_user)):
+    _no_viewer(user)
+    cur = await _bb_cfg(user["id"])
+    upd = {"enabled": bool(body.get("enabled", cur["enabled"])),
+           "roles": [r for r in (body.get("roles") if body.get("roles") is not None else cur["roles"]) if r in geoloc.ROLES + ["OUTRO"]],
+           "tags": clean_op_tags(body.get("tags") if body.get("tags") is not None else cur["tags"]),
+           "interval_min": max(1, min(int(body.get("interval_min") or cur["interval_min"]), 60)),
+           "topo_hours": max(1, min(int(body.get("topo_hours") or cur["topo_hours"]), 48)),
+           "warn": max(10, min(float(body.get("warn") or cur["warn"]), 99)), "crit": max(10, min(float(body.get("crit") or cur["crit"]), 100))}
+    if upd["warn"] >= upd["crit"]:
+        raise HTTPException(status_code=400, detail="O limite de atenção tem que ser menor que o crítico")
+    await db.bb_settings.update_one({"owner_id": user["id"]}, {"$set": {**upd, "owner_id": user["id"]}}, upsert=True)
+    n = len(await _bb_devices(user["id"], upd))
+    return {**upd, "devices": n}
+
+
+@api.post("/backbone/discover")
+async def bb_discover(user: dict = Depends(get_current_user)):
+    _no_viewer(user)
+    if user["id"] in _bb_running:
+        return {"running": True, "since": _bb_running[user["id"]]}
+    n = len(await _bb_devices(user["id"], await _bb_cfg(user["id"])))
+    if not n:
+        raise HTTPException(status_code=400, detail="Nenhum equipamento no escopo: confira os papéis (P/PE/BORDA/SW/EDGE no hostname) ou as tags")
+    asyncio.create_task(_bb_discover(user["id"]))
+    return {"running": True, "devices": n}
+
+
+@api.post("/backbone/poll")
+async def bb_poll_now(user: dict = Depends(get_current_user)):
+    _no_viewer(user)
+    if not await db.bb_topo.find_one({"owner_id": user["id"]}, {"_id": 1}):
+        raise HTTPException(status_code=400, detail="Ainda não há topologia: clique em Descobrir topologia")
+    try:
+        load = await asyncio.wait_for(_bb_poll(user["id"]), timeout=90)
+    except asyncio.TimeoutError:
+        raise HTTPException(status_code=504, detail="A leitura demorou mais de 90 s — continua no próximo ciclo")
+    return {"read": len(load)}
+
+
+@api.get("/backbone/view")
+async def bb_view(region: str = "", roles: str = "", user: dict = Depends(get_current_user)):
+    owner = user["id"]
+    cfg = await _bb_cfg(owner)
+    topo, ld = await _bb_state(owner)
+    if not topo:
+        return {"empty": True, "settings": cfg, "running": owner in _bb_running}
+    devs = {d["id"]: d async for d in db.devices.find({"owner_id": owner, "id": {"$in": topo.get("devices") or []}},
+                                                       {"_id": 0, "id": 1, "name": 1, "host": 1, "tags": 1})}
+    dv = await _bb_devinfo(owner, devs)
+    links = [L for L in bbmod.apply_load(topo, ld.get("load") or {}) if L["a"] in dv and L["b"] in dv]
+    brd = bbmod.border_load(topo, ld.get("load") or {})
+    v = bbmod.view(links, brd, dv, await _bb_flap_counts(owner), cfg["warn"], cfg["crit"], region or None,
+                   [r for r in roles.split(",") if r] or None)
+    v["devices"] = {d: {"name": x["name"], "host": x["host"], "role": x["role"], "city": (x["place"] or {}).get("key")} for d, x in dv.items()}
+    v["links"] = {L["id"]: {"a": L["a"], "b": L["b"], "pct": L["pct"], "a_if": L["a_if"], "b_if": L["b_if"], "cap": L.get("capacity_mbps"),
+                            "lag": len(L.get("members") or []), "ab_bps": L["ab_bps"], "ba_bps": L["ba_bps"]} for L in links}
+    v.update({"topo_at": topo["at"], "load_at": ld.get("at"), "running": owner in _bb_running, "settings": cfg,
+              "errors": [{"name": (devs.get(d) or {}).get("name", d), "error": e} for d, e in (topo.get("errors") or {}).items()][:50],
+              "unplaced_tokens": bbmod.unplaced_tokens(v["unplaced"])})
+    return v
+
+
+@api.get("/backbone/link/{lid}")
+async def bb_link(lid: str, hours: int = 24, user: dict = Depends(get_current_user)):
+    owner = user["id"]
+    topo, ld = await _bb_state(owner)
+    L0 = next((L for L in (topo or {}).get("links") or [] if L["id"] == lid), None)
+    if not L0:
+        raise HTTPException(status_code=404, detail="Enlace não encontrado na topologia atual")
+    L = bbmod.apply_load({"links": [L0]}, ld.get("load") or {})[0]
+    cfg = await _bb_cfg(owner)
+    devs = {d["id"]: d async for d in db.devices.find({"owner_id": owner, "id": {"$in": [L["a"], L["b"]]}}, {"_id": 0, "id": 1, "name": 1, "host": 1})}
+    dv = await _bb_devinfo(owner, devs)
+    since = datetime.now(timezone.utc) - timedelta(hours=max(1, min(hours, 24 * 90)))
+    series = [{"at": s["at"].isoformat() if isinstance(s["at"], datetime) else s["at"], "ab": (s.get("l") or {}).get(lid, [None, None])[0],
+               "ba": (s.get("l") or {}).get(lid, [None, None])[1]}
+              async for s in db.bb_series.find({"owner_id": owner, "at": {"$gte": since}, f"l.{lid}": {"$exists": True}},
+                                               {"_id": 0, "at": 1, f"l.{lid}": 1}).sort("at", 1)]
+    flaps = [{"at": f["at"].isoformat(), "key": f["key"], "oper": f.get("oper")}
+             async for f in db.bb_flaps.find({"owner_id": owner, "key": {"$in": [f"{L['a']}:{L['a_idx']}", f"{L['b']}:{L['b_idx']}"] +
+                                                                    [f"{L[L['members_side']]}:{m['idx']}" for m in L.get("members") or []]}},
+                                             {"_id": 0}).sort("at", -1).limit(30)]
+    events = [{"at": e["at"].isoformat(), "kind": e["kind"], "text": e["text"]}
+              async for e in db.bb_events.find({"owner_id": owner, "link": lid}, {"_id": 0}).sort("at", -1).limit(20)]
+    return {"link": L, "a": dv.get(L["a"]), "b": dv.get(L["b"]), "series": series, "flaps": flaps, "events": events,
+            "load_at": ld.get("at"), "thresholds": {"warn": cfg["warn"], "crit": cfg["crit"]}}
+
+
+@api.get("/backbone/events")
+async def bb_events(hours: int = 24, user: dict = Depends(get_current_user)):
+    since = datetime.now(timezone.utc) - timedelta(hours=max(1, min(hours, 24 * 90)))
+    return [{"at": e["at"].isoformat(), "kind": e["kind"], "text": e["text"], "link": e.get("link")}
+            async for e in db.bb_events.find({"owner_id": user["id"], "at": {"$gte": since}}, {"_id": 0}).sort("at", -1).limit(500)]
+
+
+@api.get("/backbone/places")
+async def bb_places(user: dict = Depends(get_current_user)):
+    return {"places": sorted(await _bb_places(user["id"]), key=lambda p: p.get("sigla") or ""),
+            "municipios": await db.geo_municipios.count_documents({})}
+
+
+@api.put("/backbone/places")
+async def bb_place_put(body: dict, user: dict = Depends(get_current_user)):
+    _no_viewer(user)
+    try:
+        p = geoloc.clean_place(body)
+    except geoloc.GeoError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    await _bb_places(user["id"])
+    await db.geo_places.update_one({"owner_id": user["id"], "sigla": p["sigla"]}, {"$set": {**p, "owner_id": user["id"], "source": "manual"}}, upsert=True)
+    return p
+
+
+@api.delete("/backbone/places/{sigla}")
+async def bb_place_del(sigla: str, user: dict = Depends(get_current_user)):
+    _no_viewer(user)
+    r = await db.geo_places.delete_one({"owner_id": user["id"], "sigla": geoloc.norm(sigla)})
+    return {"deleted": r.deleted_count}
+
+
+@api.get("/backbone/municipios")
+async def bb_mun_search(q: str = "", user: dict = Depends(get_current_user)):
+    k = geoloc.norm(q)
+    if len(k) < 2:
+        return []
+    rows = [m for m in await _bb_municipios() if geoloc.norm(m["name"]).startswith(k)]
+    rows += [m for m in await _bb_municipios() if k in geoloc.norm(m["name"]) and m not in rows]
+    if not rows:
+        rows = [{"name": n, "uf": u, "lat": la, "lon": lo} for n, u, la, lo in geoloc.CAPITALS if k in geoloc.norm(n)]
+    return rows[:20]
+
+
+async def _bb_mun_save(rows: List[dict]) -> int:
+    await db.geo_municipios.delete_many({})
+    await db.geo_municipios.insert_many([dict(r) for r in rows])
+    _bb_mun_cache["t"] = 0
+    return len(rows)
+
+
+@api.post("/backbone/municipios/download")
+async def bb_mun_download(user: dict = Depends(require_admin)):
+    """Baixa a lista pública de municípios com coordenadas (IBGE, via GitHub kelvins/municipios-brasileiros)."""
+    try:
+        async with httpx.AsyncClient(timeout=60, follow_redirects=True) as c:
+            r = await c.get(geoloc.MUNICIPIOS_URL)
+            r.raise_for_status()
+        rows = geoloc.parse_municipios(r.text)
+    except geoloc.GeoError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except Exception as e:
+        raise HTTPException(status_code=502, detail=f"Não consegui baixar a lista ({type(e).__name__}). Se o servidor não tem internet, importe o CSV.")
+    return {"municipios": await _bb_mun_save(rows)}
+
+
+@api.post("/backbone/municipios/import")
+async def bb_mun_import(body: dict, user: dict = Depends(require_admin)):
+    try:
+        rows = geoloc.parse_municipios(str(body.get("csv") or ""))
+    except geoloc.GeoError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    return {"municipios": await _bb_mun_save(rows)}
+
+
 # ----- grupos de alerta do Telegram (além do chat principal) -----
 @api.get("/alert-routes")
 async def alert_routes_list(_: dict = Depends(require_admin)):
@@ -5587,6 +5960,42 @@ async def alert_routes_update(rid: str, body: dict, _: dict = Depends(require_ad
         raise HTTPException(status_code=400, detail=str(e))
     await db.alert_routes.update_one({"id": rid}, {"$set": upd})
     return alertroutes.public({**cur, **upd})
+
+
+@api.post("/alert-routes/preview")
+async def alert_routes_preview(body: dict, _: dict = Depends(require_admin)):
+    """Quais equipamentos mandariam alerta para esse grupo e por quê (tag, mapa › submapa…), antes de salvar."""
+    try:
+        r = alertroutes.clean({**body, "chat_id": body.get("chat_id") or "-1000000000000", "name": body.get("name") or "prévia",
+                               "bot": "default"})
+    except alertroutes.RouteError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    devs = await db.devices.find({}, {"_id": 0, "id": 1, "name": 1, "host": 1, "tags": 1}).to_list(50000)
+    why: Dict[str, str] = {}
+    if r["scope"] == "maps":
+        mp = {m["id"]: m async for m in db.avail_maps.find({}, {"_id": 0, "id": 1, "name": 1, "nodes": 1, "links": 1})}
+        why = alertroutes.map_devices_why(r["map_ids"], mp, {k: v.get("name", "?") for k, v in mp.items()}, r["submaps"])
+    out, by_tag = [], {}
+    for d in devs:
+        tags = d.get("tags") or []
+        if set(tags) & set(r["exclude_tags"]):
+            continue
+        if r["scope"] == "tags":
+            hit = [t for t in tags if t in r["tags"]]
+            reason = f"tag {', '.join(hit)}" if hit else ""
+        elif r["scope"] == "devices":
+            reason = "escolhido" if d["id"] in r["device_ids"] else ""
+        elif r["scope"] == "maps":
+            reason = why.get(d["id"], "")
+        else:
+            reason = "todos"
+        if not reason:
+            continue
+        out.append({"id": d["id"], "name": d["name"], "host": d.get("host", ""), "tags": tags, "why": reason})
+        for t in tags or ["(sem tag)"]:
+            by_tag[t] = by_tag.get(t, 0) + 1
+    out.sort(key=lambda x: x["name"].lower())
+    return {"count": len(out), "by_tag": sorted(by_tag.items(), key=lambda x: -x[1]), "devices": out[:300]}
 
 
 @api.delete("/alert-routes/{rid}")

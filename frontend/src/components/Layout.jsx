@@ -63,6 +63,7 @@ const MENU = [
   { group: "routing", icon: Waves, label: "Tráfego e rotas", items: [
     { to: "/flow", icon: Waves, label: "Análise de Flow", testid: "nav-flow" },
     { to: "/te", icon: Waypoints, label: "Eng. de tráfego", testid: "nav-te" },
+    { to: "/backbone", icon: Globe, label: "Backbone geográfico", testid: "nav-backbone" },
     { to: "/bgp-doc", icon: BookMarked, label: "Documentação BGP", testid: "nav-bgpdoc" },
     { to: "/lg", icon: Telescope, label: "Looking Glass", testid: "nav-lg" },
     { to: "/rpki", icon: FileBadge, label: "RPKI", testid: "nav-rpki" },
