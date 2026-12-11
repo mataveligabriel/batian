@@ -6125,21 +6125,27 @@ async def bb_devices_remove(did: str, user: dict = Depends(get_current_user)):
 
 @api.get("/backbone/manual-links")
 async def bb_manual_list(user: dict = Depends(get_current_user)):
-    """Enlaces criados à mão + os equipamentos já lidos (com interfaces) para o formulário."""
+    """Enlaces criados à mão + os equipamentos do mapa (as portas vêm por /backbone/device/{id}/ports)."""
     rows = [m async for m in db.bb_manual_links.find({"owner_id": user["id"]}, {"_id": 0, "owner_id": 0})]
-    di = {d["dev"]: d async for d in db.bb_ifaces.find({"owner_id": user["id"]}, {"_id": 0})}
-    names = {d["id"]: d["name"] async for d in db.devices.find({"owner_id": user["id"], "id": {"$in": list(di)}}, {"_id": 0, "id": 1, "name": 1})}
-    devices = []
-    for did, d in di.items():
-        if did not in names:
-            continue
-        stack = d.get("stack") or {}
-        devices.append({"id": did, "name": names[did], "ifaces": sorted([{"idx": int(i), "name": v[0], "speed": v[1], "lag": len(stack.get(i) or []) > 1}
-                                                                           for i, v in (d.get("ifaces") or {}).items()], key=lambda x: (not x["lag"], x["name"]))})
-    devices.sort(key=lambda x: x["name"].lower())
+    topo = await _bb_topo(user["id"], {"_id": 0, "devices": 1, "links": 1}) or {}
+    ids = set(topo.get("devices") or []) | set(await _bb_devices(user["id"], await _bb_cfg(user["id"])))
+    names = {d["id"]: d["name"] async for d in db.devices.find({"owner_id": user["id"], "id": {"$in": list(ids)}}, {"_id": 0, "id": 1, "name": 1})}
     for m in rows:
         m["a_name"], m["b_name"] = names.get(m["a"], "?"), names.get(m["b"], "?")
+    devices = sorted([{"id": i, "name": n} for i, n in names.items()], key=lambda x: x["name"].lower())
     return {"links": rows, "devices": devices}
+
+
+@api.get("/backbone/device/{did}/ports")
+async def bb_device_ports(did: str, user: dict = Depends(get_current_user)):
+    """Portas físicas/LAG de um equipamento (guardadas na descoberta ou lidas agora por SNMP)."""
+    d = await _bb_ifaces_of(user["id"], did)
+    stack = d.get("stack") or {}
+    ports = sorted([{"idx": int(i), "name": v[0], "speed": v[1], "lag": len(stack.get(i) or []) > 1} for i, v in (d.get("ifaces") or {}).items()],
+                   key=lambda x: (not x["lag"], x["name"]))
+    if not ports:
+        raise HTTPException(status_code=502, detail="Não consegui ler as portas desse equipamento por SNMP")
+    return ports
 
 
 @api.post("/backbone/manual-links")
@@ -6267,7 +6273,17 @@ async def bb_mun_search(q: str = "", user: dict = Depends(get_current_user)):
     k = geoloc.norm(q)
     if len(k) < 2:
         return []
-    rows = [m for m in await _bb_municipios() if geoloc.norm(m["name"]).startswith(k)]
+    # locais criados à mão (distritos separados da cidade) primeiro, já na posição ajustada
+    pos = {x["key"]: x async for x in db.geo_city_pos.find({"owner_id": user["id"]}, {"_id": 0})}
+    seen, own = set(), []
+    async for x in db.geo_dev_place.find({"owner_id": user["id"]}, {"_id": 0, "name": 1, "uf": 1, "lat": 1, "lon": 1}):
+        key = f"{x['uf']}:{geoloc.norm(x['name'])}"
+        if key in seen or k not in geoloc.norm(x["name"]):
+            continue
+        seen.add(key)
+        p = pos.get(key) or {}
+        own.append({"name": x["name"], "uf": x["uf"], "lat": p.get("lat", x["lat"]), "lon": p.get("lon", x["lon"]), "custom": True})
+    rows = own + [m for m in await _bb_municipios() if geoloc.norm(m["name"]).startswith(k)]
     rows += [m for m in await _bb_municipios() if k in geoloc.norm(m["name"]) and m not in rows]
     if not rows:
         rows = [{"name": n, "uf": u, "lat": la, "lon": lo} for n, u, la, lo in geoloc.CAPITALS if k in geoloc.norm(n)]

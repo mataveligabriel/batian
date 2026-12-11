@@ -20,11 +20,23 @@ function DevPick({ devices, value, onChange, placeholder }) {
 }
 
 function IfPick({ dev, value, onChange, optional }) {
+  const [ports, setPorts] = useState(null);
+  const [err, setErr] = useState("");
+  useEffect(() => {
+    setPorts(null); setErr("");
+    if (!dev) return undefined;
+    let alive = true;
+    api.get(`/backbone/device/${dev}/ports`).then(r => alive && setPorts(r.data)).catch(e => alive && (setErr(formatApiError(e)), setPorts([])));
+    return () => { alive = false; };
+  }, [dev]);
   return (
-    <select value={value} onChange={e => onChange(e.target.value)} className="w-full h-8 rounded border border-line bg-sunken text-xs px-1" disabled={!dev}>
-      <option value="">{optional ? "porta do lado B (opcional)" : "porta do lado A"}</option>
-      {(dev?.ifaces || []).map(i => <option key={i.idx} value={i.idx}>{i.name}{i.lag ? " (LAG)" : ""} · {fmtMbps(i.speed)}</option>)}
-    </select>);
+    <div>
+      <select value={value} onChange={e => onChange(e.target.value)} className="w-full h-8 rounded border border-line bg-sunken text-xs px-1" disabled={!dev || !ports}>
+        <option value="">{!dev ? "escolha o equipamento" : !ports ? "lendo as portas…" : optional ? "porta do lado B (opcional)" : "porta do lado A"}</option>
+        {(ports || []).map(i => <option key={i.idx} value={i.idx}>{i.name}{i.lag ? " (LAG)" : ""} · {fmtMbps(i.speed)}</option>)}
+      </select>
+      {err && <div className="text-[10px] text-red-300 mt-0.5">{err}</div>}
+    </div>);
 }
 
 export default function ManualLinks({ onClose, onSaved }) {
@@ -32,7 +44,6 @@ export default function ManualLinks({ onClose, onSaved }) {
   const [f, setF] = useState({ a: "", a_idx: "", b: "", b_idx: "", name: "", capacity_mbps: "" });
   const load = () => api.get("/backbone/manual-links").then(r => setD(r.data)).catch(e => toast.error(formatApiError(e)));
   useEffect(() => { load(); }, []);
-  const byId = useMemo(() => Object.fromEntries((d?.devices || []).map(x => [x.id, x])), [d]);
   const set = (p) => setF(s => ({ ...s, ...p }));
   const create = async () => {
     try {
@@ -48,14 +59,14 @@ export default function ManualLinks({ onClose, onSaved }) {
         <button onClick={onClose} aria-label="Fechar" className="text-slate-400 hover:text-slate-100"><X className="w-5 h-5" /></button></div>
       <div className="overflow-y-auto p-4 space-y-4 text-sm">
         <p className="text-[12px] text-slate-400">Para o que a descoberta não acha (rádio, L2 sem LLDP, transporte de terceiro). O tráfego é medido na porta do lado A (se for LAG, nos membros); a porta do lado B é opcional.</p>
-        {!d ? <div className="text-xs text-slate-500">carregando…</div> : !d.devices.length ? <div className="text-xs text-amber-300">Rode a descoberta da topologia primeiro: só equipamentos já lidos aparecem aqui.</div> : <>
+        {!d ? <div className="text-xs text-slate-500">carregando…</div> : !d.devices.length ? <div className="text-xs text-amber-300">Nenhum equipamento no mapa ainda: escolha os grupos na engrenagem ou use "Equipamento".</div> : <>
           <div className="grid grid-cols-2 gap-3">
             <div className="space-y-1.5"><div className="text-xs text-slate-400">Lado A</div>
               <DevPick devices={d.devices} value={f.a} onChange={(a) => set({ a, a_idx: "" })} placeholder="buscar equipamento…" />
-              <IfPick dev={byId[f.a]} value={f.a_idx} onChange={(a_idx) => set({ a_idx })} /></div>
+              <IfPick dev={f.a} value={f.a_idx} onChange={(a_idx) => set({ a_idx })} /></div>
             <div className="space-y-1.5"><div className="text-xs text-slate-400">Lado B</div>
               <DevPick devices={d.devices.filter(x => x.id !== f.a)} value={f.b} onChange={(b) => set({ b, b_idx: "" })} placeholder="buscar equipamento…" />
-              <IfPick dev={byId[f.b]} value={f.b_idx} onChange={(b_idx) => set({ b_idx })} optional /></div>
+              <IfPick dev={f.b} value={f.b_idx} onChange={(b_idx) => set({ b_idx })} optional /></div>
           </div>
           <div className="grid grid-cols-2 gap-3">
             <label className="text-xs text-slate-400 space-y-1">Nome (opcional)<Input value={f.name} onChange={e => set({ name: e.target.value })} placeholder="rádio PTP, fibra de terceiro…" className="h-8 bg-sunken border-line text-xs" /></label>
