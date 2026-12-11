@@ -38,6 +38,7 @@ def clean(b: dict, existing: Optional[dict] = None) -> dict:
            "tags": sorted({str(t).strip() for t in (b.get("tags") or []) if str(t).strip()})[:100],
            "device_ids": list(dict.fromkeys(str(d) for d in (b.get("device_ids") or [])))[:2000],
            "kinds": [k for k in (b.get("kinds") or []) if k in KINDS],
+           "exclude_tags": sorted({str(t).strip() for t in (b.get("exclude_tags") or []) if str(t).strip()})[:100],
            "exclusive": bool(b.get("exclusive")), "thread_id": None}
     th = str(b.get("thread_id") or "").strip()
     if th:
@@ -108,6 +109,8 @@ def matches(r: dict, dev: Optional[dict], kind: Optional[str], maps: Optional[Di
         return False
     if r.get("kinds") and kind not in r["kinds"]:
         return False
+    if set(dev.get("tags") or []) & set(r.get("exclude_tags") or []):
+        return False                       # "nunca destes grupos": ex.: grupo da NETDRP sem nada com a tag HELP
     if r.get("scope") == "tags":
         return bool(set(dev.get("tags") or []) & set(r.get("tags") or []))
     if r.get("scope") == "devices":
@@ -148,6 +151,28 @@ async def send(client, r: dict, main_token: str, title: str, text: str, buttons:
         return f"HTTP {resp.status_code}: {desc[:150]}"
     except Exception as e:
         return f"erro: {e.__class__.__name__}"
+
+
+def map_devices_why(map_ids, maps: Dict[str, dict], names: Dict[str, str], submaps: bool = True) -> Dict[str, str]:
+    """Igual a map_devices, mas diz por qual caminho de mapas cada equipamento entrou (para a prévia da tela)."""
+    out: Dict[str, str] = {}
+    seen = set()
+    todo = [(m, names.get(m, "?")) for m in map_ids if m in maps]
+    while todo:
+        mid, path = todo.pop(0)
+        if mid in seen:
+            continue
+        seen.add(mid)
+        m = maps[mid]
+        for n in m.get("nodes", []):
+            if n.get("kind") == "device" and n.get("device_id"):
+                out.setdefault(n["device_id"], path)
+            elif submaps and n.get("kind") == "submap" and n.get("map_id") in maps:
+                todo.append((n["map_id"], f"{path} › {names.get(n['map_id'], '?')}"))
+        for l in m.get("links", []):
+            if (l.get("snmp") or {}).get("device_id"):
+                out.setdefault(l["snmp"]["device_id"], f"{path} (interface de uma linha)")
+    return out
 
 
 def new_id() -> str:

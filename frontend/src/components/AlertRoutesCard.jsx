@@ -7,7 +7,7 @@ import { Input } from "@/components/ui/input";
 import { toast } from "sonner";
 import { Loader2, Pencil, Plus, Save, Search, Send, Trash2, Users, X } from "lucide-react";
 
-const BLANK = { name: "", bot: "default", token: "", chat_id: "", thread_id: "", scope: "tags", tags: [], device_ids: [], map_ids: [], submaps: true, kinds: [], exclusive: false, enabled: true };
+const BLANK = { name: "", bot: "default", token: "", chat_id: "", thread_id: "", scope: "tags", tags: [], device_ids: [], map_ids: [], submaps: true, kinds: [], exclude_tags: [], exclusive: false, enabled: true };
 const inp = "bg-sunken border-line font-mono h-9";
 const pill = (on) => `px-2 py-1 rounded border text-[11px] ${on ? "border-brand bg-brand/20 text-slate-100" : "border-line text-slate-400 hover:border-line2"}`;
 
@@ -31,6 +31,15 @@ function Form({ init, meta, devices, maps, onClose, onSaved }) {
     } catch (e) { toast.error(formatApiError(e)); }
   };
   const [mq, setMq] = useState("");
+  // prévia: de quais equipamentos este grupo vai receber alerta, e por quê (tag, mapa › submapa…)
+  const [pv, setPv] = useState(null);
+  const [pvOpen, setPvOpen] = useState(false);
+  const pvKey = JSON.stringify([f.scope, f.tags, f.device_ids, f.map_ids, f.submaps, f.exclude_tags]);
+  useEffect(() => {
+    let alive = true;
+    const t = setTimeout(() => api.post("/alert-routes/preview", f).then(r => alive && setPv(r.data)).catch(() => alive && setPv(null)), 400);
+    return () => { alive = false; clearTimeout(t); };
+  }, [pvKey]); // eslint-disable-line react-hooks/exhaustive-deps
   const byId = useMemo(() => Object.fromEntries(maps.map(m => [m.id, m])), [maps]);
   const pathOf = (m) => { const p = (m.parents || []).map(x => byId[x]?.name).filter(Boolean); return p.length ? `em ${p.slice(0, 2).join(", ")}` : "mapa principal"; };
   const mapList = useMemo(() => {
@@ -108,6 +117,21 @@ function Form({ init, meta, devices, maps, onClose, onSaved }) {
           <div className="text-[10px] text-slate-500 mt-1">{f.device_ids.length} selecionado(s)</div>
         </div>}
       </div>
+      {f.scope !== "devices" && <div data-testid="route-exclude">
+        <div className="text-xs text-slate-400 mb-1">Nunca mandar de equipamentos com estas tags <span className="text-slate-500">(ex.: no grupo da NETDRP, marque HELP)</span></div>
+        <div className="flex flex-wrap gap-1">{(meta.tags || []).map(t => <button key={t} onClick={() => flip("exclude_tags", t)} className={`px-2 py-1 rounded border text-[11px] ${f.exclude_tags.includes(t) ? "border-red-500/60 bg-red-500/15 text-red-200" : "border-line text-slate-400 hover:border-line2"}`}>{f.exclude_tags.includes(t) ? "✕ " : ""}{t}</button>)}</div>
+      </div>}
+      {pv && <div className="rounded border border-line bg-sunken/60 p-2 text-xs" data-testid="route-preview">
+        <div className="flex flex-wrap items-center gap-2">
+          <span className="text-slate-200">Vai receber alertas de <b>{pv.count}</b> equipamento(s)</span>
+          {pv.by_tag.slice(0, 8).map(([t, n]) => <span key={t} className="rounded border border-line px-1.5 py-0.5 text-slate-400">{t} {n}</span>)}
+          <button onClick={() => setPvOpen(v => !v)} className="ml-auto text-brand-soft hover:underline">{pvOpen ? "fechar" : "ver quais e por quê"}</button>
+        </div>
+        {pvOpen && <div className="max-h-56 overflow-y-auto mt-2 divide-y divide-line/60">{pv.devices.map(d => (
+          <div key={d.id} className="flex items-center gap-2 py-1"><span className="text-slate-100 truncate">{d.name}</span><span className="text-slate-500 truncate">{(d.tags || []).join(", ")}</span>
+            <span className="ml-auto text-slate-400 truncate max-w-[50%]" title={d.why}>{d.why}</span></div>))}
+          {pv.count > pv.devices.length && <div className="py-1 text-slate-500">… e mais {pv.count - pv.devices.length}</div>}</div>}
+      </div>}
       <div>
         <div className="text-xs text-slate-400 mb-1">Tipos de alerta <span className="text-slate-500">(nenhum marcado = todos)</span></div>
         <div className="flex flex-wrap gap-1">{Object.entries(meta.kinds || {}).map(([k, l]) => <button key={k} onClick={() => flip("kinds", k)} className={pill(f.kinds.includes(k))}>{l}</button>)}</div>
@@ -153,7 +177,7 @@ export function AlertRoutesCard() {
   const del = async (r) => { if (!window.confirm(`Apagar o grupo de alerta "${r.name}"?`)) return; try { await api.delete(`/alert-routes/${r.id}`); load(); } catch (e) { toast.error(formatApiError(e)); } };
   const scopeText = (r) => r.scope === "all" ? "todos os equipamentos" : r.scope === "tags" ? `grupos: ${r.tags.join(", ")}`
     : r.scope === "maps" ? `mapa(s): ${(r.map_ids || []).slice(0, 3).map(i => maps.find(m => m.id === i)?.name || "?").join(", ")}${(r.map_ids || []).length > 3 ? "…" : ""}${r.submaps === false ? " (sem submapas)" : " e submapas"}`
-    : `${r.device_ids.length} equipamento(s): ${r.device_ids.slice(0, 4).map(i => devices.find(d => d.id === i)?.name || "?").join(", ")}${r.device_ids.length > 4 ? "…" : ""}`;
+    : `${r.device_ids.length} equipamento(s): ${r.device_ids.slice(0, 4).map(i => devices.find(d => d.id === i)?.name || "?").join(", ")}${r.device_ids.length > 4 ? "…" : ""}` + ((r.exclude_tags || []).length ? ` · nunca: ${r.exclude_tags.join(", ")}` : "");
   return (
     <Card className="bg-surface border-line mt-6 p-5" data-testid="alert-routes">
       <div className="flex flex-wrap items-center gap-2 mb-1">
