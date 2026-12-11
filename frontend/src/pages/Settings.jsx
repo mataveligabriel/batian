@@ -453,8 +453,9 @@ function DomainTab() {
   );
 }
 
-const ZABBIX_SCRIPT = `var p = JSON.parse(value), url = p.bastion_url;
-delete p.bastion_url;
+const ZABBIX_SCRIPT = `var p = JSON.parse(value), url = p.bastion_url || p.URL;
+if (!url) { throw 'Falta o parâmetro bastion_url com a URL do BastiON'; }
+delete p.bastion_url; delete p.URL;
 var req = new HttpRequest();
 req.addHeader('Content-Type: application/json');
 var resp = req.post(url, JSON.stringify(p));

@@ -8372,6 +8372,12 @@ async def inc_integrations_delete(iid: str, _: dict = Depends(require_admin)):
     return {"deleted": r.deleted_count}
 
 
+@api.post("/hooks/inc/{token}/{suffix}")
+async def incidents_hook_group_suffix(token: str, suffix: str, request: Request):
+    """Mesma entrada com /zabbix, /librenms… no fim (quem copiou o formato da URL geral): o sistema vem da integração."""
+    return await incidents_hook_group(token, request)
+
+
 @api.post("/hooks/inc/{token}")
 async def incidents_hook_group(token: str, request: Request):
     """Entrada de uma integração de grupo (sem login: o token é da integração). O incidente leva as tags dela:
