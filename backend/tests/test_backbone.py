@@ -256,3 +256,9 @@ def test_fill_cli_costs():
     links = [{"a": "d1", "b": "d2", "a_idx": 10, "b_idx": 20, "net": "172.25.45.0/30", "cost_a": None, "cost_b": 5}]
     assert bb.fill_cli_costs(links, data, {"d1": {"172.25.45.1": 100}}) == 1
     assert links[0]["cost_a"] == 100 and links[0]["cost_b"] == 5 and links[0]["cost_src"] == "CLI"
+
+
+def test_isolated_device_shows_as_city():
+    dv = bb.devinfo({"d9": {"name": "SW-CBA-09"}}, {p["sigla"]: p for p in g.seed_places()}, {})
+    v = bb.view([], [], dv, {})
+    assert [c["name"] for c in v["cities"]] == ["Cuiabá"] and v["kpis"]["links"] == 0

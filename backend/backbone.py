@@ -536,7 +536,9 @@ def view(links: List[dict], brd: List[dict], dv: Dict[str, dict], flaps: Dict[st
     sel = [L for L in base if not region or region in (reg(L["a"]), reg(L["b"]))]
 
     cities: Dict[str, dict] = {}
-    for d in {L[s] for L in sel for s in ("a", "b")}:
+    # todos os equipamentos do escopo aparecem (também os que ainda não têm enlace), filtrados por grupo/região
+    alone = {d for d in dv if keep_dev(d) and (not region or reg(d) == region)}
+    for d in {L[s] for L in sel for s in ("a", "b")} | alone:
         x = dv[d]
         p = x["place"]
         if not p:
@@ -645,7 +647,7 @@ def view(links: List[dict], brd: List[dict], dv: Dict[str, dict], flaps: Dict[st
         sum(max(L["ab_bps"] or 0, L["ba_bps"] or 0) for L in sel)
     ps = [L for L in sel if L["pct"] is not None]
     worst = max(ps, key=lambda L: L["pct"]) if ps else None
-    devs_in = {L[s] for L in base for s in ("a", "b")}
+    devs_in = {L[s] for L in base for s in ("a", "b")} | {d for d in dv if keep_dev(d)}
     unplaced = sorted([{"id": d, "name": dv[d]["name"], "role": dv[d]["role"], "cand": dv[d]["cand"]} for d in devs_in
                        if not dv[d]["place"]], key=lambda x: x["name"])
     group_count = defaultdict(int)

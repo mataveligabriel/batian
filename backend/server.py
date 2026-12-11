@@ -5563,7 +5563,7 @@ async def mon_remove(body: MonRemoveIn, user: dict = Depends(get_current_user)):
 import backbone as bbmod
 import geoloc
 
-BB_DEFAULTS = {"enabled": False, "tags": [], "hosts": [], "exclude": [], "interval_min": 5, "topo_hours": 6, "flap_sec": 60,
+BB_DEFAULTS = {"enabled": False, "title": "Backbone", "tags": [], "hosts": [], "exclude": [], "interval_min": 5, "topo_hours": 6, "flap_sec": 60,
                "trunk_warn": 20, "trunk_crit": 40, "trunk_hot": 50,
                "warn": 75, "crit": 90}
 _bb_running: Dict[str, str] = {}
@@ -5585,9 +5585,10 @@ async def _bb_devices(owner: str, cfg: dict) -> Dict[str, dict]:
     """Escopo: equipamentos dos grupos escolhidos + hostnames/IPs avulsos (com curinga), menos os excluídos."""
     tags = set(cfg["tags"] or [])
     inc, exc = _bb_pat(cfg.get("hosts") or []), _bb_pat(cfg.get("exclude") or [])
+    extra = {x["dev"] async for x in db.bb_extra.find({"owner_id": owner}, {"_id": 0, "dev": 1})}
     out = {}
     async for d in db.devices.find({"owner_id": owner}, {"_id": 0}):
-        if ((tags and tags & set(d.get("tags") or [])) or inc(d)) and not exc(d):
+        if d["id"] in extra or (((tags and tags & set(d.get("tags") or [])) or inc(d)) and not exc(d)):
             out[d["id"]] = d
     return out
 
@@ -5722,6 +5723,9 @@ async def _bb_topo(owner: str, proj: Optional[dict] = None) -> Optional[dict]:
     ov = {o["link"]: o async for o in db.bb_overrides.find({"owner_id": owner}, {"_id": 0})}
     manual = [m async for m in db.bb_manual_links.find({"owner_id": owner}, {"_id": 0})]
     hidden = {h["link"] async for h in db.bb_hidden.find({"owner_id": owner}, {"_id": 0, "link": 1})}
+    extra = [x["dev"] async for x in db.bb_extra.find({"owner_id": owner}, {"_id": 0, "dev": 1})]
+    if extra:
+        topo = {**topo, "devices": list(dict.fromkeys(list(topo.get("devices") or []) + extra))}
     if not ov and not manual and not hidden:
         return topo
     devs = {L[o["side"]] for L in topo.get("links") or [] for o in [ov.get(L["id"])] if o} | {m[k] for m in manual for k in ("a", "b")}
@@ -5911,6 +5915,7 @@ async def bb_settings_put(body: dict, user: dict = Depends(get_current_user)):
     cur = await _bb_cfg(user["id"])
     lines = lambda k: [str(x).strip()[:120] for x in (body.get(k) if body.get(k) is not None else cur[k]) if str(x).strip()][:300]  # noqa: E731
     upd = {"enabled": bool(body.get("enabled", cur["enabled"])),
+           "title": (str(body.get("title") or "").strip()[:60] or cur["title"]),
            "tags": clean_op_tags(body.get("tags") if body.get("tags") is not None else cur["tags"]),
            "hosts": lines("hosts"), "exclude": lines("exclude"),
            "interval_min": max(1, min(int(body.get("interval_min") or cur["interval_min"]), 60)),
@@ -6070,6 +6075,52 @@ async def bb_link_port_set(lid: str, body: dict, user: dict = Depends(get_curren
 async def bb_diag(user: dict = Depends(get_current_user)):
     t = await db.bb_topo.find_one({"owner_id": user["id"]}, {"_id": 0, "diag": 1, "at": 1})
     return {"at": (t or {}).get("at"), "rows": (t or {}).get("diag") or []}
+
+
+@api.get("/backbone/devices")
+async def bb_devices_list(q: str = "", extra_only: bool = False, user: dict = Depends(get_current_user)):
+    """Para "adicionar equipamento": busca entre todos os equipamentos do BastiON (marca os que já estão no mapa)."""
+    cfg = await _bb_cfg(user["id"])
+    inmap = set(await _bb_devices(user["id"], cfg))
+    extra = {x["dev"] async for x in db.bb_extra.find({"owner_id": user["id"]}, {"_id": 0, "dev": 1})}
+    k = q.strip().lower()
+    out = []
+    async for d in db.devices.find({"owner_id": user["id"]}, {"_id": 0, "id": 1, "name": 1, "host": 1, "device_type": 1, "tags": 1}).sort("name", 1):
+        if k and k not in f"{d['name']} {d.get('host', '')}".lower():
+            continue
+        if extra_only and d["id"] not in extra:
+            continue
+        out.append({**d, "in_map": d["id"] in inmap, "extra": d["id"] in extra})
+        if len(out) >= 60:
+            break
+    return {"devices": out, "extra": len(extra)}
+
+
+@api.post("/backbone/devices")
+async def bb_devices_add(body: dict, user: dict = Depends(get_current_user)):
+    """Põe um equipamento no mapa (mesmo fora dos grupos), opcionalmente já numa cidade; lê as portas na hora."""
+    _no_viewer(user)
+    did = str(body.get("dev") or "")
+    dev = await db.devices.find_one({"owner_id": user["id"], "id": did}, {"_id": 0, "id": 1, "name": 1})
+    if not dev:
+        raise HTTPException(status_code=404, detail="Equipamento não encontrado")
+    await db.bb_extra.update_one({"owner_id": user["id"], "dev": did}, {"$set": {"owner_id": user["id"], "dev": did}}, upsert=True)
+    if body.get("name") and body.get("uf"):
+        try:
+            p = geoloc.clean_place({**body, "sigla": "MAN"})
+            await db.geo_dev_place.update_one({"owner_id": user["id"], "dev": did},
+                                              {"$set": {"owner_id": user["id"], "dev": did, "name": p["name"], "uf": p["uf"], "lat": p["lat"], "lon": p["lon"]}}, upsert=True)
+        except geoloc.GeoError as e:
+            raise HTTPException(status_code=400, detail=str(e))
+    c = await _bb_ifaces_of(user["id"], did)
+    return {"ok": True, "name": dev["name"], "ports": len(c.get("ifaces") or {})}
+
+
+@api.delete("/backbone/devices/{did}")
+async def bb_devices_remove(did: str, user: dict = Depends(get_current_user)):
+    _no_viewer(user)
+    r = await db.bb_extra.delete_one({"owner_id": user["id"], "dev": did})
+    return {"removed": r.deleted_count}
 
 
 @api.get("/backbone/manual-links")

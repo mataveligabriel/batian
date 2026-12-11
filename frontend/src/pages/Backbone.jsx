@@ -3,17 +3,29 @@ import { useSearchParams } from "react-router-dom";
 import { api, formatApiError } from "@/lib/api";
 import { Button } from "@/components/ui/button";
 import { toast } from "sonner";
-import { Cable, Link2, Loader2, MapPin, Maximize, Move, Radar, RefreshCw, RotateCcw, Settings as Cog, X } from "lucide-react";
+import { Cable, Link2, Loader2, MapPin, Maximize, Move, Pencil, Plus, Radar, RefreshCw, RotateCcw, Settings as Cog, X } from "lucide-react";
 import GeoMap, { BASEMAPS, pctColor } from "@/components/backbone/GeoMap";
 import LinkDetail from "@/components/backbone/LinkDetail";
 import Places, { CityPick } from "@/components/backbone/Places";
 import Settings from "@/components/backbone/Settings";
 import ManualLinks from "@/components/backbone/ManualLinks";
 import Diag from "@/components/backbone/Diag";
+import AddDevice from "@/components/backbone/AddDevice";
 import { ago, fmtBps, fmtMbps } from "@/components/backbone/util";
 import Alarms from "@/components/backbone/Alarms";
 
 const panel = "rounded-lg border border-line bg-surface/90 backdrop-blur shadow-xl";
+
+function Title({ value, onSave }) {
+  const [ed, setEd] = useState(null);
+  if (ed === null) return (
+    <button onClick={() => setEd(value)} title="Clique para renomear" className="group flex items-center gap-1.5 font-semibold text-slate-100 text-left">
+      {value}<Pencil className="w-3 h-3 text-slate-500 opacity-0 group-hover:opacity-100" /></button>);
+  const done = (save) => { if (save && ed.trim() && ed.trim() !== value) onSave(ed.trim()); setEd(null); };
+  return <input autoFocus value={ed} maxLength={60} onChange={e => setEd(e.target.value)} onBlur={() => done(true)}
+    onKeyDown={e => { if (e.key === "Enter") done(true); if (e.key === "Escape") done(false); }}
+    className="w-full h-7 rounded border border-brand bg-sunken px-2 text-sm font-semibold text-slate-100" aria-label="Nome do mapa" />;
+}
 
 function Row({ r, th, onClick, right }) {
   return (
@@ -111,7 +123,7 @@ export default function Backbone() {
 
       {/* resumo */}
       <div className={`${panel} absolute top-3 left-3 w-72 p-3`}>
-        <div className="font-semibold text-slate-100">Backbone</div>
+        <Title value={v.settings.title || "Backbone"} onSave={async (title) => { try { await api.put("/backbone/settings", { title }); load(); } catch (e) { toast.error(formatApiError(e)); } }} />
         <div className="grid grid-cols-3 gap-1.5 mt-2">
           {[[fmtBps(k.traffic_bps), `tráfego (${k.traffic_src})`], [k.links, "enlaces"], [k.worst_pct != null ? `${k.worst_pct}%` : "—", "pior enlace"]].map(([a, b], i) => (
             <div key={i} className="rounded border border-line bg-sunken/60 px-2 py-1.5"><div className="font-mono text-sm font-semibold" style={i === 2 ? { color: pctColor(k.worst_pct, th) } : {}}>{a}</div><div className="text-[9px] text-slate-500 truncate">{b}</div></div>))}
@@ -124,6 +136,7 @@ export default function Backbone() {
           <Button size="sm" variant="outline" onClick={pollNow} disabled={busy} className="h-7 border-line bg-transparent text-xs">{busy ? <Loader2 className="w-3.5 h-3.5 mr-1 animate-spin" /> : <RefreshCw className="w-3.5 h-3.5 mr-1" />}Atualizar agora</Button>
           <Button size="sm" variant={edit ? "default" : "outline"} onClick={() => setEdit(x => !x)} title="Arrastar as cidades no mapa"
             className={`h-7 text-xs ${edit ? "bg-sky-600 hover:bg-sky-700 text-white" : "border-line bg-transparent"}`}><Move className="w-3.5 h-3.5 mr-1" />{edit ? "Concluir" : "Mover"}</Button>
+          <Button size="sm" variant="outline" onClick={() => setSide({ kind: "adddev" })} title="Colocar no mapa um equipamento que não entrou sozinho" className="h-7 border-line bg-transparent text-xs"><Plus className="w-3.5 h-3.5 mr-1" />Equipamento</Button>
           <Button size="sm" variant="outline" onClick={() => setSide({ kind: "manual" })} title="Criar enlace que a descoberta não achou" className="h-7 border-line bg-transparent text-xs"><Cable className="w-3.5 h-3.5 mr-1" />Enlace</Button>
           <Button size="sm" variant="outline" onClick={() => setSide({ kind: "places" })} className="h-7 border-line bg-transparent text-xs"><MapPin className="w-3.5 h-3.5 mr-1" />Localidades{v.unplaced.length ? ` (${v.unplaced.length})` : ""}</Button>
           <Button size="sm" variant="outline" onClick={() => setSide({ kind: "settings" })} className="h-7 border-line bg-transparent text-xs"><Cog className="w-3.5 h-3.5" /></Button>
@@ -179,6 +192,7 @@ export default function Backbone() {
         <div className={`${panel} absolute top-3 bottom-3 right-[22rem] w-[30rem] max-w-[calc(100vw-24rem)] overflow-hidden`}>
           {side.kind === "link" && <LinkDetail id={side.id} onClose={() => setSide(null)} onChanged={() => { setSide(null); load(); }} />}
           {side.kind === "diag" && <Diag onClose={() => setSide(null)} />}
+          {side.kind === "adddev" && <AddDevice onClose={() => setSide(null)} onSaved={load} />}
           {side.kind === "manual" && <ManualLinks onClose={() => setSide(null)} onSaved={load} />}
           {side.kind === "places" && <Places tokens={v.unplaced_tokens} unplaced={v.unplaced} onClose={() => setSide(null)} onSaved={load} />}
           {side.kind === "settings" && <Settings onClose={() => setSide(null)} onSaved={load} />}
