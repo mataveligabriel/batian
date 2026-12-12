@@ -68,26 +68,61 @@ function Settings({ onClose }) {
   );
 }
 
+function CgnatLookup({ tag }) {
+  const [ip, setIp] = useState("");
+  const [r, setR] = useState(null);
+  const [busy, setBusy] = useState(false);
+  const go = async (e) => {
+    e?.preventDefault();
+    if (!/^\d+\.\d+\.\d+\.\d+$/.test(ip.trim())) { toast.error("Digite o IP do cliente (100.64.x.x)"); return; }
+    setBusy(true); setR(null);
+    try { setR((await api.post("/accessnet/cgnat/publics", { ip: ip.trim(), tag })).data); } catch (er) { toast.error(formatApiError(er)); } finally { setBusy(false); }
+  };
+  return (
+    <div className="space-y-2" data-testid="cgnat-lookup">
+      <form onSubmit={go} className="flex gap-2 items-center">
+        <span className="text-xs text-slate-400">IP público de um cliente CGNAT:</span>
+        <Input value={ip} onChange={e => setIp(e.target.value)} placeholder="100.64.x.x" className="h-8 w-44 bg-sunken border-line font-mono text-xs" />
+        <Button type="submit" size="sm" disabled={busy} className="h-8 bg-brand hover:bg-brand-strong">{busy ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : "Consultar"}</Button>
+      </form>
+      {r && <div className="space-y-1.5">{r.items.map((it, k) => (
+        <div key={k} className="rounded border border-line p-2 text-xs">
+          <div className="flex gap-2 items-baseline"><span className="text-slate-400">{it.cgnat}</span>
+            {it.error ? <span className="text-amber-300">{it.error}</span>
+              : it.found ? <span className="text-slate-100">usa <b className="font-mono text-sky-200">{it.nat_ips.join(", ")}</b> {it.mode === "fixed" ? "(NAT fixo)" : `(LSN${it.pool ? ` · pool ${it.pool}` : ""}${it.sessions != null ? ` · ${it.sessions} sessões` : ""}${it.dests ? ` · ${it.dests} destinos` : ""})`}</span>
+              : <span className="text-slate-500">{r.ip} não está nesse CGNAT agora</span>}</div>
+          {!!it.port_ranges?.length && <div className="text-slate-400 font-mono mt-0.5">portas: {it.port_ranges.join(" · ")}</div>}
+          {it.raw && <div className="mt-1"><Raw title="saída do A10" text={it.raw} /></div>}
+        </div>))}</div>}
+    </div>);
+}
+
 function CgnatPools({ tag }) {
   const [d, setD] = useState(null);
   const [busy, setBusy] = useState(false);
   const load = async () => { setBusy(true); try { setD((await api.get("/accessnet/cgnat/pools", { params: { tag } })).data); } catch (e) { toast.error(formatApiError(e)); } finally { setBusy(false); } };
   return (
-    <div className="rounded-lg border border-line bg-surface p-3 space-y-2 max-w-5xl" data-testid="cgnat-pools">
+    <div className="rounded-lg border border-line bg-surface p-3 space-y-3 max-w-5xl" data-testid="cgnat-pools">
       <div className="flex items-center gap-2">
         <div className="text-sm font-semibold text-slate-100 flex items-center gap-2"><Network className="w-4 h-4 text-brand-soft" />Pools do CGNAT</div>
         <Button size="sm" variant="outline" onClick={load} disabled={busy} className="ml-auto h-8 border-line text-slate-200">{busy ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <RefreshCw className="w-3.5 h-3.5" />}<span className="ml-1">{d ? "Atualizar" : "Consultar"}</span></Button>
       </div>
+      <CgnatLookup tag={tag} />
       {!d && !busy && <div className="text-xs text-slate-500">Uso de cada pool público, clientes por IP e IPs que podem faltar porta se todos usarem o máximo.</div>}
       {d?.items?.map((it, i) => (
-        <div key={i} className="space-y-2">
+        <div key={i} className="space-y-2 border-t border-line pt-2">
           <div className="text-xs text-slate-400">{it.cgnat}{it.error ? <span className="text-amber-300"> · {it.error}</span> : ""}</div>
-          {it.pools && <table className="w-full text-xs"><thead><tr className="text-slate-500 text-left"><th className="font-normal py-1">Pool</th><th className="font-normal">IPs</th><th className="font-normal">Clientes</th><th className="font-normal">Clientes/IP</th><th className="font-normal">Portas em uso</th><th className="font-normal">Bloco</th><th className="font-normal">Máx/cliente</th></tr></thead>
+          {!!it.pools?.length && <table className="w-full text-xs"><thead><tr className="text-slate-500 text-left"><th className="font-normal py-1">Pool</th><th className="font-normal">IPs</th><th className="font-normal">Clientes</th><th className="font-normal">Clientes/IP</th><th className="font-normal">Portas em uso</th><th className="font-normal">Bloco</th><th className="font-normal">Máx/cliente</th></tr></thead>
             <tbody>{it.pools.map(p => (
               <tr key={p.name} className="border-t border-line/60 text-slate-200"><td className="py-1 font-mono">{p.name}</td><td>{p.used_ips}/{p.ips}{p.free_ips ? ` (${p.free_ips} livres)` : ""}</td><td>{p.users}</td>
                 <td>{p.users_per_ip}</td><td className={p.ports_used_pct >= 80 ? "text-red-300" : p.ports_used_pct >= 60 ? "text-amber-300" : ""}>{p.ports_used_pct != null ? `${p.ports_used_pct}%` : "—"}</td>
                 <td>{p.batch || "—"}</td><td>{p.max_per_user || "—"}</td></tr>))}</tbody></table>}
+          {!it.pools?.length && !!it.config_pools?.length && <table className="w-full text-xs"><thead><tr className="text-slate-500 text-left"><th className="font-normal py-1">Pool (configuração)</th><th className="font-normal">Faixa pública</th><th className="font-normal">Bloco</th></tr></thead>
+            <tbody>{it.config_pools.map(p => <tr key={p.name} className="border-t border-line/60 text-slate-200"><td className="py-1 font-mono">{p.name}</td><td className="font-mono">{p.prefix}</td><td>{p.batch || "—"}</td></tr>)}</tbody></table>}
+          {!!it.fixed?.length && <table className="w-full text-xs"><thead><tr className="text-slate-500 text-left"><th className="font-normal py-1">NAT fixo: clientes (inside)</th><th className="font-normal">IPs públicos</th><th className="font-normal">Portas/cliente</th><th className="font-normal">Clientes/IP</th></tr></thead>
+            <tbody>{it.fixed.map((f, k) => <tr key={k} className="border-t border-line/60 text-slate-200"><td className="py-1 font-mono">{f.inside}{f.inside_count ? ` (${f.inside_count})` : ""}</td><td className="font-mono">{f.nat}{f.nat_count ? ` (${f.nat_count})` : ""}</td><td>{f.ports_per_user || "—"}</td><td>{f.users_per_ip || "—"}</td></tr>)}</tbody></table>}
           {it.overbooked_ips?.length > 0 && <div className="text-xs text-amber-200">IPs com clientes demais se todos pegarem o máximo de portas: {it.overbooked_ips.slice(0, 10).map(x => `${x.ip} (${x.users} clientes, ${x.worst_pct}%)`).join(", ")}{it.overbooked_ips.length > 10 ? "…" : ""}</div>}
+          {it.raw && <div className="text-xs text-amber-300">O BastiON não reconheceu os pools nessa saída do A10 — abra abaixo e me mande para eu ajustar a leitura.<div className="mt-1"><Raw title="saída do A10" text={it.raw} /></div></div>}
         </div>))}
     </div>
   );

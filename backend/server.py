@@ -17699,6 +17699,13 @@ async def _a10_cfg(dev: dict) -> dict:
     return cfg
 
 
+def _group_ports(ss: List[dict]) -> Dict[str, List[int]]:
+    g: Dict[str, List[int]] = {}
+    for x in ss:
+        g.setdefault(x["nat_ip"], []).append(x["nat_port"])
+    return g
+
+
 async def _cgnat_lookup(user: dict, ip: str, tag: str = "") -> dict:
     """Acha o cliente (IP 100.64/10) nos CGNATs cadastrados e analisa portas, sessões e destinos."""
     cfg = await _access_cfg()
@@ -17718,14 +17725,50 @@ async def _cgnat_lookup(user: dict, ip: str, tag: str = "") -> dict:
     hit = next(((d, q[0]) for d, q, _ in res if q), None)
     errors = [{"cgnat": d["name"], "error": e} for d, _, e in res if e]
     if not hit:
+        # sem cota de LSN: procura as sessões do IP direto (show session | include) e, depois, o NAT fixo
+        for d in devs:
+            try:
+                so = (await asyncio.wait_for(_a10_run(d, [f"show session | include {ip}"], timeout=120), 150))[0]
+            except Exception:
+                continue
+            ss = cgnmod.sessions_of(so, ip)
+            if ss:
+                st = cgnmod.client_stats([], ss, None)
+                return {"configured": True, "found": True, "mode": "sessions", "cgnat": d["name"], "cgnat_id": d["id"], "ip": ip,
+                        "quota": {"nat_ip": st["nat_ips"][0] if st["nat_ips"] else "", "sessions": len(ss), "pool": ""}, "pool": "",
+                        "batch": None, "limit": {}, "stats": {**st, "port_ranges": [f"{k}: {min(v)}-{max(v)}" for k, v in
+                                                                                     _group_ports(ss).items()]},
+                        "findings": cgnmod.diagnose_client({"sessions": len(ss), "tcp_alloc": 0, "udp_alloc": 0}, st, {}, None), "sessions": ss[:800], "raw": so.strip()[-6000:]}
+        # NAT fixo (determinístico): o cliente não tem cota de LSN, mas o mapeamento existe
+        for d in devs:
+            try:
+                fo = (await asyncio.wait_for(_a10_run(d, [f"show cgnv6 fixed-nat inside-user {ip}"]), 60))[0]
+            except Exception:
+                continue
+            if re.search(r"(invalid|unrecognized|% )", fo[:300], re.I):
+                continue
+            pubs = cgnmod.public_ips(fo, ip)
+            if pubs:
+                nat_ips = [x["ip"] for x in pubs]
+                return {"configured": True, "found": True, "mode": "fixed", "cgnat": d["name"], "cgnat_id": d["id"], "ip": ip,
+                        "quota": {"nat_ip": nat_ips[0], "sessions": None, "pool": "NAT fixo"}, "pool": "NAT fixo", "batch": None, "limit": {},
+                        "stats": {"nat_ips": nat_ips, "port_ranges": cgnmod.port_ranges(fo), "blocks": len(cgnmod.port_ranges(fo))},
+                        "findings": [], "sessions": [], "raw": fo.strip()[-4000:]}
         return {"configured": True, "found": False, "ip": ip, "errors": errors, "cgnats": [d["name"] for d in devs]}
     dev, q = hit
     c = await _a10_cfg(dev)
     fc_out, ss_out = await asyncio.wait_for(_a10_run(dev, [f"show cgnv6 lsn full-cone-sessions inside-user {ip}",
                                                            f"show session ipv4 source-v4-addr {ip}"], timeout=120), 180)
+    if not cgnmod.parse_sessions(ss_out):        # versão sem o filtro source-v4-addr: o mesmo pelo include
+        try:
+            alt = (await asyncio.wait_for(_a10_run(dev, [f"show session | include {ip}"], timeout=120), 150))[0]
+            if cgnmod.sessions_of(alt, ip):
+                ss_out = alt
+        except Exception:
+            pass
     lid = c["lids"].get(q["lid"]) or {}
     batch = (c["pools"].get(q["pool"]) or {}).get("batch")
-    st = cgnmod.client_stats(cgnmod.parse_fullcone(fc_out), cgnmod.parse_sessions(ss_out), batch)
+    st = cgnmod.client_stats(cgnmod.parse_fullcone(fc_out), cgnmod.sessions_of(ss_out, ip) or cgnmod.parse_sessions(ss_out), batch)
     findings = cgnmod.diagnose_client(q, st, lid, batch)
     now = datetime.now(timezone.utc).isoformat()
     await db.sessions.insert_one({"id": os.urandom(8).hex(), "user_id": user["id"], "user_email": user.get("email"), "device_id": dev["id"],
@@ -17736,6 +17779,56 @@ async def _cgnat_lookup(user: dict, ip: str, tag: str = "") -> dict:
             "sessions": cgnmod.parse_sessions(ss_out)[:800],
             "limit": lid.get("quota") or {}, "batch": batch, "pool": q["pool"],
             "raw": (fc_out.strip()[:4000] + "\n…\n\n" + ss_out.strip()[-4000:]).strip()}
+
+
+@api.post("/accessnet/cgnat/publics")
+async def access_cgnat_publics(body: dict, user: dict = Depends(get_current_user)):
+    """IP de CGNAT (100.64/10) → IP(s) público(s) e portas que ele usa agora, em cada CGNAT (LSN ou NAT fixo)."""
+    _no_viewer(user)
+    ip = str(body.get("ip") or "").strip()
+    if not re.fullmatch(r"\d+\.\d+\.\d+\.\d+", ip):
+        raise HTTPException(400, "IP inválido")
+    cfg = await _access_cfg()
+    devs = await _access_devs(user, cfg["cgnats"], body.get("tag") or "")
+    if not devs:
+        raise HTTPException(400, "Nenhum CGNAT cadastrado (BNGs e CGNATs)")
+    cmds = [f"show cgnv6 lsn user-quota-sessions inside-user {ip}", f"show cgnv6 lsn full-cone-sessions inside-user {ip}",
+            f"show cgnv6 fixed-nat inside-user {ip}", f"show session | include {ip}"]
+
+    async def one(dev):
+        try:
+            outs = await asyncio.wait_for(_a10_run(dev, cmds, timeout=90), 150)
+        except Exception as e:
+            return {"cgnat": dev["name"], "error": f"{type(e).__name__}: {str(e)[:150]}"}
+        q = cgnmod.parse_quota(outs[0])
+        fc = cgnmod.parse_fullcone(outs[1])
+        from collections import Counter
+        nat = Counter()
+        for x in q:
+            nat[x["nat_ip"]] += 1
+        for x in fc:
+            nat[x["nat_ip"]] += 1
+        ss = cgnmod.sessions_of(outs[3], ip)
+        for x in ss:
+            nat[x["nat_ip"]] += 1
+        mode = "lsn" if nat else ""
+        fixed_txt = outs[2] if not re.search(r"(invalid|unrecognized|error|% )", outs[2][:300], re.I) else ""
+        if not nat and fixed_txt:
+            for x in cgnmod.public_ips(fixed_txt, ip):
+                nat[x["ip"]] += x["count"]
+            mode = "fixed" if nat else ""
+        if mode == "fixed":
+            ports = cgnmod.port_ranges(fixed_txt)
+        else:                                   # LSN: faixa de portas em uso em cada IP público
+            by_ip: Dict[str, List[int]] = {}
+            for x in fc + ss:
+                by_ip.setdefault(x["nat_ip"], []).append(x["nat_port"])
+            ports = [f"{k}: {min(v)}-{max(v)}" for k, v in by_ip.items()]
+        return {"cgnat": dev["name"], "found": bool(nat), "mode": mode, "nat_ips": [k for k, _ in nat.most_common()],
+                "sessions": q[0]["sessions"] if q else (len(ss) or None), "pool": q[0]["pool"] if q else None, "port_ranges": ports,
+                "mappings": len(fc), "dests": len({x["dst"] for x in ss}), "raw": "\n\n".join(f"$ {c}\n{o.strip()[-2500:]}" for c, o in zip(cmds, outs))}
+    res = await asyncio.gather(*[one(d) for d in devs])
+    return {"ip": ip, "items": res, "found": any(r.get("found") for r in res)}
 
 
 @api.get("/accessnet/cgnat/pools")
@@ -17750,7 +17843,13 @@ async def access_cgnat_pools(tag: str = "", user: dict = Depends(get_current_use
             st_out, cfg_out = await asyncio.wait_for(_a10_run(dev, ["show cgnv6 nat pool statistics", "show running-config cgnv6"], timeout=120), 200)
             c = cgnmod.parse_config(cfg_out)
             _cgn_cache[dev["id"]] = (time.time(), c)
-            out.append({"cgnat": dev["name"], **cgnmod.pool_overview(cgnmod.parse_pool_stats(st_out), c), "logging": c["logging"]})
+            ov = cgnmod.pool_overview(cgnmod.parse_pool_stats(st_out), c)
+            fixed = cgnmod.parse_fixed_config(cfg_out)
+            item = {"cgnat": dev["name"], **ov, "fixed": fixed, "logging": c["logging"],
+                    "config_pools": [{"name": k, **v} for k, v in c["pools"].items()]}
+            if not ov["pools"] and not fixed:      # formato que o BastiON ainda não lê: mostra a saída para ajustar
+                item["raw"] = (f"$ show cgnv6 nat pool statistics\n{st_out.strip()[-3000:]}\n\n$ show running-config cgnv6\n{cfg_out.strip()[:5000]}").strip()
+            out.append(item)
         except Exception as e:
             out.append({"cgnat": dev["name"], "error": f"{type(e).__name__}: {str(e)[:150]}"})
     return {"items": out}

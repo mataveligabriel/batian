@@ -4,6 +4,7 @@ Comandos (ACOS 6.x):
 - show cgnv6 lsn user-quota-sessions inside-user <IP>   -> portas alocadas (blocos) e sessões do cliente
 - show cgnv6 lsn full-cone-sessions inside-user <IP>    -> mapeamentos IP interno:porta -> IP público:porta
 - show session ipv4 source-v4-addr <IP>                 -> sessões abertas (destinos)
+- show session | include <IP>                           -> o mesmo, em versões sem o filtro source-v4-addr
 - show cgnv6 nat pool statistics                        -> uso dos pools e de cada IP público
 - show running-config cgnv6                             -> pools, tamanho do bloco, limite por cliente
 """
@@ -90,7 +91,7 @@ def parse_sessions(text: str) -> List[dict]:
     out = []
     for m in re.finditer(r"^(Tcp|Udp|Icmp|\w+)\s+(\d+\.\d+\.\d+\.\d+):(\d+)\s+(\d+\.\d+\.\d+\.\d+):(\d+)\s+\S+\s+(\d+\.\d+\.\d+\.\d+):(\d+)\s+(\d+)\s+\d+\s+(\S+)\s+(\S+)",
                          text or "", re.M):
-        out.append({"proto": m.group(1).upper(), "src_port": int(m.group(3)), "dst": m.group(4), "dport": int(m.group(5)),
+        out.append({"proto": m.group(1).upper(), "src": m.group(2), "src_port": int(m.group(3)), "dst": m.group(4), "dport": int(m.group(5)),
                     "nat_ip": m.group(6), "nat_port": int(m.group(7)), "age": int(m.group(8)), "flags": m.group(9), "type": m.group(10)})
     return out
 
@@ -205,3 +206,71 @@ def pool_overview(ps: dict, cfg: dict) -> dict:
         out_pools.append({**p, "batch": batch, "max_per_user": max_user or None, "ports_used_pct": round(100 * used / cap, 1) if cap else None,
                           "users_per_ip": round(p["users"] / max(1, p["used_ips"]), 1), "worst_ip_pct": round(100 * worst) if worst else None})
     return {"pools": out_pools, "overbooked_ips": sorted(hot, key=lambda x: -x["worst_pct"])[:20]}
+
+
+# ----- NAT fixo (determinístico) e leitura genérica dos IPs públicos -----
+_IP = r"\d+\.\d+\.\d+\.\d+"
+_INTERNAL = [ipaddress.ip_network(n) for n in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10", "127.0.0.0/8", "169.254.0.0/16", "0.0.0.0/8")]
+
+
+def _internal(ip: str) -> bool:
+    try:
+        a = ipaddress.ip_address(ip)
+    except ValueError:
+        return True
+    return any(a in n for n in _INTERNAL) or a.is_multicast or ip.startswith("255.")
+
+
+def parse_fixed_config(text: str) -> List[dict]:
+    """`cgnv6 fixed-nat inside <ini> <fim> netmask /x nat <ini> <fim> netmask /y ... ports-per-user N` (ACOS)."""
+    out = []
+    for ln in (text or "").splitlines():
+        if not re.match(r"^\s*cgnv6 fixed-nat inside", ln):
+            continue
+        ips = re.findall(_IP, ln)
+        ins = [i for i in ips if _internal(i)]
+        nat = [i for i in ips if i not in ins]
+        ppu = re.search(r"ports-per-user (\d+)", ln)
+        out.append({"inside": "–".join(ins[:2]) if ins else "", "nat": "–".join(nat[:2]) if nat else "",
+                    "nat_count": _range_len(nat[:2]), "inside_count": _range_len(ins[:2]),
+                    "ports_per_user": int(ppu.group(1)) if ppu else None,
+                    "users_per_ip": (PORTS_PER_IP // int(ppu.group(1))) if ppu and int(ppu.group(1)) else None})
+    return out
+
+
+def _range_len(pair: List[str]) -> Optional[int]:
+    try:
+        if len(pair) == 2:
+            return int(ipaddress.ip_address(pair[1])) - int(ipaddress.ip_address(pair[0])) + 1
+        return 1 if pair else None
+    except ValueError:
+        return None
+
+
+def public_ips(text: str, inside: str = "") -> List[dict]:
+    """IPs públicos que aparecem numa saída do A10 (qualquer comando), com quantas vezes: o mais frequente é o do cliente."""
+    c = Counter()
+    for ip in re.findall(r"(?<![\d.])(" + _IP + r")(?![\d.])", text or ""):
+        try:
+            a = ipaddress.ip_address(ip)
+        except ValueError:
+            continue
+        if ip == inside or _internal(ip) or str(a).startswith("255."):
+            continue
+        c[ip] += 1
+    return [{"ip": ip, "count": n} for ip, n in c.most_common(20)]
+
+
+def port_ranges(text: str) -> List[str]:
+    """Faixas de porta (ex.: 'Port range: 1024-2023' ou '1024 - 2023') na saída do NAT fixo."""
+    out = []
+    for a, b in re.findall(r"(?<!\d)(\d{3,5})\s*[-~]\s*(\d{3,5})(?!\d)", text or ""):
+        if 0 < int(a) < int(b) <= 65535:
+            out.append(f"{a}-{b}")
+    return list(dict.fromkeys(out))[:20]
+
+
+
+def sessions_of(text: str, ip: str) -> List[dict]:
+    """Sessões em que o cliente é a origem (o `show session | include <ip>` também traz linhas onde ele é destino)."""
+    return [x for x in parse_sessions(text) if x.get("src") == ip]

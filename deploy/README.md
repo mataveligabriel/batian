@@ -1879,3 +1879,10 @@ Em **Configurações → Automação e alertas → Grupos de alerta do Telegram*
 - Login exato (ou um resultado só) abre direto, como antes. Nada encontrado e o texto parece login: consulta o PPPoE exato no BNG.
 - De onde vêm os nomes: ONUs (nome, descrição, serial, PPPoE) e um **índice de logins dos BNGs** — a cada 30 min o BastiON lê a lista de PPPoE de cada BNG (Huawei `display access-user user-type pppoe`, Juniper `show subscribers client-type pppoe`, MikroTik `/ppp active print terse`) e guarda login/IP/MAC; quem desconecta continua no índice por 60 dias (aparece como "PPPoE fora"). "atualizar índice" no rodapé da lista força a leitura.
 - Vários termos ("emerson rodrigues") precisam aparecer todos no login (casa emersonrodrigues e emerson.rodrigues).
+
+## 111. CGNAT: IP público de um cliente e NAT fixo
+
+- Ficha do cliente → Pools do CGNAT → **"IP público de um cliente CGNAT"**: digite o 100.64.x.x e o BastiON consulta cada A10 (`show cgnv6 lsn user-quota-sessions inside-user`, `full-cone-sessions` e `show cgnv6 fixed-nat inside-user`) e mostra o(s) IP(s) público(s), o modo (LSN ou NAT fixo), o pool, as sessões e as faixas de porta; a saída do A10 fica num "ver" logo abaixo.
+- **NAT fixo (determinístico)**: a configuração `cgnv6 fixed-nat inside … nat … ports-per-user N` aparece na tabela (faixa interna → faixa pública, portas por cliente, clientes por IP) e a Ficha do cliente acha o IP público pelo `fixed-nat inside-user` quando o cliente não tem cota de LSN.
+- Quando a saída do A10 não é reconhecida (pools vazios), o card mostra a saída crua para ajustar a leitura.
+- **`show session | include <IP>`**: a consulta do IP público e a Ficha do cliente também leem as sessões desse jeito (o mesmo que se faz no A10 à mão). Ficam só as linhas em que o IP é a origem; o "Reverse Dest" de cada sessão é o IP:porta público. Serve quando o A10 não tem o `source-v4-addr` ou quando o cliente não tem cota de LSN.

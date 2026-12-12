@@ -43,3 +43,21 @@ def test_pools():
     p = next(x for x in ov["pools"] if x["name"] == "LSN1-LID1")
     assert p["max_per_user"] == 2048 and p["users_per_ip"] > 20
     assert C.is_cgn_ip("100.69.0.1") and not C.is_cgn_ip("198.51.100.1")
+
+
+def test_fixed_nat_and_public_ips():
+    import cgnat as c
+    f = c.parse_fixed_config("cgnv6 fixed-nat inside 100.64.0.1 100.64.3.254 netmask /22 nat 198.51.100.1 198.51.100.15 netmask /28 ports-per-user 2000")
+    assert f[0]["nat"] == "198.51.100.1–198.51.100.15" and f[0]["users_per_ip"] == 32
+    out = "Inside Address 100.64.1.5 NAT Address 198.51.100.3 Port Range 10024 - 12023"
+    assert c.public_ips(out, "100.64.1.5") == [{"ip": "198.51.100.3", "count": 1}]
+    assert c.port_ranges(out) == ["10024-12023"]
+
+
+def test_sessions_of_include():
+    import cgnat as c
+    txt = """Tcp  100.64.0.7:42136         199.232.234.13:443        199.232.234.13:443        198.51.100.90:48634      0     1    NFe0f0r0          LSN
+Udp  100.64.9.9:5000          100.64.0.7:123            100.64.0.7:123            198.51.100.91:4000       60    1    NFe0f0r0          LSN
+"""
+    s = c.sessions_of(txt, "100.64.0.7")
+    assert len(s) == 1 and s[0]["nat_ip"] == "198.51.100.90" and s[0]["dst"] == "199.232.234.13"
