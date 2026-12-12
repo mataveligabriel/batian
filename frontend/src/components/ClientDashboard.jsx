@@ -303,7 +303,10 @@ export function ClientDashboard({ r, onRefresh, busy, initialTab = "resumo" }) {
               <Ring value={cg.stats.by_proto.TCP || 0} max={cg.limit.tcp} label="Portas TCP" sub={`${cg.stats.by_proto.TCP || 0} de ${cg.limit.tcp || "?"}`} />
               <Ring value={cg.stats.by_proto.UDP || 0} max={cg.limit.udp} label="Portas UDP" sub={`${cg.stats.by_proto.UDP || 0} de ${cg.limit.udp || "?"}`} />
               <KV rows={[["IP público", cg.stats.nat_ips.join(", ") || cg.quota.nat_ip, true], ["Sessões", cg.quota.sessions], ["Blocos", `${cg.stats.blocks}${cg.batch && cg.limit.tcp ? ` de ${Math.floor(cg.limit.tcp / cg.batch)}` : ""}`]]} />
-            </div> : <div className="text-sm text-slate-400">{!r.cgnat.configured ? "Cliente em CGNAT, mas nenhum CGNAT cadastrado." : `Sem sessões do ${r.cgnat.ip} nos CGNATs agora.`}</div>}
+            </div> : <div className="text-sm text-slate-400 space-y-1">{!r.cgnat.configured ? "Cliente em CGNAT, mas nenhum CGNAT cadastrado." : <>
+              <div>Sem sessões do {r.cgnat.ip} nos CGNATs consultados: <b className="text-slate-200">{(r.cgnat.cgnats || []).join(", ") || "—"}</b>.</div>
+              {(r.cgnat.errors || []).map((e, i) => <div key={i} className="text-xs text-amber-300">{e.cgnat}: {e.error}</div>)}
+              <div className="text-xs text-slate-500">Se o A10 deste cliente não está nessa lista, cadastre-o em "BNGs e CGNATs" (e confira a aba/grupo selecionado lá em cima).</div></>}</div>}
           </Card>}
           {o && <Card title="Quedas da ONU" icon={Zap} className={cg || r.cgnat ? "lg:col-span-3" : "lg:col-span-2"} testid="client-drops">
             <DropsChart history={r.history} />
