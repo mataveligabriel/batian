@@ -22064,6 +22064,10 @@ async def _ops_build(p: dict, u: dict) -> dict:
     maps = await _avail_all_maps() if need("devices", "incidents", "avail_down") else {}
     allowed = _avail_allowed(u, maps) if maps else None
 
+    def avail_map_ids(sel: List[str]) -> set:
+        roots = [m for m in (sel or []) if m in maps and (allowed is None or m in allowed)]
+        return set(roots) | {x for r in roots for x in availmap.descendants(r, maps)} if roots else set(maps if allowed is None else allowed)
+
     def avail_ids(sel: List[str]) -> set:
         roots = [m for m in (sel or []) if m in maps and (allowed is None or m in allowed)]
         ids = set(roots) | {x for r in roots for x in availmap.descendants(r, maps)} if roots else set(maps if allowed is None else allowed)
@@ -22166,6 +22170,26 @@ async def _ops_build(p: dict, u: dict) -> dict:
                     down.append({"id": f"avail:{did}", "source": "avail", "source_label": "Disponibilidade", "severity": "high",
                                  "title": f"{(dn.get(did) or {}).get('name', did)} sem resposta ao ping", "device_id": did,
                                  "device_name": (dn.get(did) or {}).get("name", ""), "created_at": s.get("since"), "status": "open"})
+            # enlaces (ligações com interface SNMP) DOWN nos mesmos mapas
+            sel_maps = avail_map_ids(w["opts"].get("avail_maps"))
+            lk = {}
+            for mid in sel_maps:
+                for l in maps.get(mid, {}).get("links") or []:
+                    if l.get("snmp") and l["snmp"].get("device_id") and l["snmp"].get("if_index") is not None:
+                        lk.setdefault(availmap.if_key(l["snmp"]), (mid, l))
+            if lk:
+                ifst = {x["key"]: x async for x in db.avail_ifs.find({"key": {"$in": list(lk)}}, {"_id": 0})}
+                ldn = {d["id"]: d["name"] async for d in db.devices.find({"id": {"$in": list({v[1]["snmp"]["device_id"] for v in lk.values()})}},
+                                                                         {"_id": 0, "id": 1, "name": 1})}
+                nm = lambda mid, nid: next((n.get("label") or ldn.get(n.get("device_id")) or "?" for n in maps[mid]["nodes"] if n["id"] == nid), "?")  # noqa: E731
+                for k, (mid, l) in lk.items():
+                    st0 = ifst.get(k) or {}
+                    if availmap.link_state(st0) != "down" or st0.get("admin") == "down" or l["snmp"]["device_id"] not in ldn:
+                        continue
+                    down.append({"id": f"availif:{k}", "source": "avail", "source_label": "Disponibilidade", "severity": "high",
+                                 "title": f"enlace {nm(mid, l.get('from'))} ↔ {nm(mid, l.get('to'))} DOWN · {l['snmp'].get('if_name') or ''}".strip(),
+                                 "device_id": l["snmp"]["device_id"], "device_name": ldn.get(l["snmp"]["device_id"], ""),
+                                 "created_at": st0.get("since"), "status": "open", "link": True})
             out.setdefault("avail_down", {})[w["id"]] = down
 
     # equipamentos (blocos)
@@ -22242,7 +22266,8 @@ async def _ops_build(p: dict, u: dict) -> dict:
         btags = set(o.get("tags") or [])
         out.setdefault(f"{key}_by", {})[w["id"]] = [x for x in out.get(key) or [] if x.get(field) in ids
                                                     or (w["type"] == "incidents" and btags & set(x.get("tags") or []))]   # incidente de integração de grupo
-        if w["type"] == "incidents":
+        if w["type"] == "incidents" and not o.get("avail_maps"):
+            # mapas escolhidos no bloco já são o filtro do que está fora no mapa; sem mapa escolhido, vale o filtro de equipamentos
             out.setdefault("avail_down", {})[w["id"]] = [x for x in (out.get("avail_down") or {}).get(w["id"], []) if x.get("device_id") in ids]
         first_by.setdefault(key, w["id"])
     pick = lambda key: (out.get(f"{key}_by") or {}).get(first_by.get(key), out.get(key) or []) if key in first_by else (out.get(key) or [])   # noqa: E731
