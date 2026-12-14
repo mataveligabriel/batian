@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useState } from "react";
-import { Server, AlertTriangle, Radio, Users, Zap, WifiOff, ArrowDown, Network, Activity, Clock } from "lucide-react";
+import { Server, AlertTriangle, Radio, Users, Zap, WifiOff, ArrowDown, Network, Activity, Clock, LayoutGrid } from "lucide-react";
 import { TrafficWidget } from "@/components/dash/TrafficWidget";
+import { WidgetBody } from "@/components/dash/WidgetBody";
 import { fmtBps } from "@/lib/netfmt";
 
 // Painel de operação: desenha os blocos com os dados que o servidor já juntou (BastiON logado ou link público).
@@ -53,7 +54,7 @@ function Kpi({ accent, icon: I, label, value, of, sub, children }) {
 
 function Kpis({ w, d }) {
   const k = d.kpis || {}, items = w.opts.items || [];
-  const tr = (d.traffic_now || {})[w.id];
+  const trs = (d.traffic_list || {})[w.id] || [];
   const cards = {
     devices: k.devices && <Kpi accent="bg-emerald-400" icon={Server} label="Equipamentos online" value={n(k.devices.online)} of={`de ${n(k.devices.total)}`} sub="ping e SNMP respondendo" />,
     incidents: k.incidents && <Kpi accent="bg-red-500" icon={AlertTriangle} label="Problemas ativos" value={n(k.incidents.total)}
@@ -63,10 +64,11 @@ function Kpis({ w, d }) {
     pons: k.pons && <Kpi accent={k.pons.mass ? "bg-red-500" : "bg-emerald-400"} icon={Zap} label="PONs com queda" value={n(k.pons.mass)}
       sub={k.pons.mass ? `${k.pons.fibra} rompimento · ${k.pons.energia} energia` : "nenhuma queda em massa"} />,
     avail_down: k.avail_down && <Kpi accent={k.avail_down.down ? "bg-red-500" : "bg-emerald-400"} icon={WifiOff} label="Fora no mapa" value={n(k.avail_down.down)} of={`de ${n(k.avail_down.total)}`} sub="mapa de disponibilidade (ping)" />,
-    traffic: tr && <Kpi accent="bg-violet-400" icon={ArrowDown} label={w.opts.traffic?.label || "Tráfego"} value={tr.live ? fmtBps(tr.live.in_bps) : "—"}
-      sub={tr.missing ? "gráfico do dashboard não encontrado" : tr.live ? `saída ${fmtBps(tr.live.out_bps)}${tr.title ? ` · ${tr.title}` : ""}` : "sem leitura agora"} />,
+    traffic: trs.length ? trs.map((tr, i) => (
+      <Kpi key={`tr${i}`} accent="bg-violet-400" icon={ArrowDown} label={tr.label || tr.title || "Tráfego"} value={tr.live ? fmtBps(tr.live.in_bps) : "—"}
+        sub={tr.missing ? "gráfico do dashboard não encontrado" : tr.live ? `saída ${fmtBps(tr.live.out_bps)}${tr.label && tr.title ? ` · ${tr.title}` : ""}` : "sem leitura agora"} />)) : null,
   };
-  const shown = items.map(i => cards[i]).filter(Boolean);
+  const shown = items.flatMap(i => (Array.isArray(cards[i]) ? cards[i] : [cards[i]])).filter(Boolean);
   return (
     <div className={`col-span-12 ${W[w.w] || W[12]} grid gap-3`} style={{ gridTemplateColumns: `repeat(auto-fit, minmax(13rem, 1fr))` }} data-testid="ops-kpis">
       {shown.map((c, i) => <React.Fragment key={i}>{c}</React.Fragment>)}
@@ -120,8 +122,15 @@ const CAUSE = { fibra: "text-red-300 border-red-500/50 bg-red-500/10", energia: 
 function Pons({ w, d }) {
   const list = mine(d, "pons", w).filter(p => !w.opts.only_alarms || p.mass);
   const mass = list.filter(p => p.mass).length;
+  const oltIds = new Set(mine(d, "olts", w).map(o => o.id));
+  const stale = (d.gpon_stale || []).filter(x => !oltIds.size || oltIds.has(x.olt_id));
   return (
     <Block w={w} icon={Zap} title="PONs com queda" right={`${mass ? `${mass} em queda em massa` : "nenhuma queda em massa"} · últimas ${w.opts.max_hours || 72} h`} testid="ops-pons">
+      {stale.map(x => (
+        <div key={x.olt_id} className="mb-2 rounded border border-amber-500/40 bg-amber-500/10 px-2 py-1.5 text-[12px] text-amber-200" data-testid="ops-pons-stale">
+          <b>{x.olt}</b>: a leitura da OLT está parada{x.state_at ? ` há ${dur(x.state_at)}` : ""} — as quedas dela saíram da lista porque não dá para saber se normalizaram{x.onus ? ` (${x.onus} ONU(s) estavam fora)` : ""}.
+          {x.error ? <span className="block text-amber-300/80">último erro: {x.error}</span> : null}
+        </div>))}
       {!list.length ? <Empty ok>Nenhuma PON com queda nas últimas {w.opts.max_hours || 72} h.</Empty> :
         <div className="overflow-auto max-h-[26rem]"><table className="w-full text-sm">
           <thead className="text-[11px] uppercase text-slate-500 text-left sticky top-0 bg-surface"><tr><th className="font-normal py-1.5">OLT</th><th className="font-normal">PON</th><th className="font-normal" title={`ONUs que caíram nas últimas ${w.opts.max_hours || 72} h`}>Fora ({w.opts.max_hours || 72}h)</th><th className="font-normal">Motivo</th><th className="font-normal text-right">Desde</th></tr></thead>
@@ -206,6 +215,46 @@ function Traffic({ w, d, fetcher }) {
   );
 }
 
+// Dashboards inteiros: todos os gráficos de cada dashboard escolhido, lado a lado (como no Painel NOC)
+function Dashboards({ w, d, dashFetcher, isPublic }) {
+  const blocks = (d.dash_blocks || {})[w.id] || [];
+  const minutes = w.opts.minutes || 1440;
+  const cols = w.opts.cols;
+  const grid = cols ? { gridTemplateColumns: `repeat(${cols}, minmax(0, 1fr))` } : { gridTemplateColumns: "repeat(auto-fill, minmax(min(100%, 24rem), 1fr))" };
+  return (
+    <Block w={w} icon={LayoutGrid} title={w.title || (blocks.length === 1 ? blocks[0].name : "Dashboards")} testid="ops-dashboards">
+      {!blocks.length && <Empty>Nenhum dashboard escolhido.</Empty>}
+      <div className="space-y-4">
+        {blocks.map(b => b.missing ? <Empty key={b.id}>Um dashboard escolhido não existe mais (ou não está mais compartilhado).</Empty> : (
+          <div key={b.id}>
+            {blocks.length > 1 && <div className="text-xs font-semibold uppercase tracking-wide text-slate-400 mb-2">{b.group ? `${b.group} · ` : ""}{b.name}</div>}
+            {!b.widgets.length && <Empty>Dashboard sem gráficos.</Empty>}
+            <div className="grid gap-3" style={grid}>
+              {b.widgets.map(g => (
+                <div key={g.id} className="rounded-md border border-line bg-panel p-3 min-w-0">
+                  <div className="flex items-start gap-2 mb-1.5">
+                    <div className="min-w-0 flex-1"><div className="text-sm font-semibold text-slate-100 truncate">{g.title}</div>
+                      <div className="text-[11px] font-mono text-slate-500 truncate">{g.sub}</div></div>
+                    {g.live && <div className="text-right text-[11px] font-mono tabular-nums shrink-0"><div className="text-emerald-300">↓ {fmtRate(g.live.in_bps)}</div><div className="text-sky-300">↑ {fmtRate(g.live.out_bps)}</div></div>}
+                  </div>
+                  {g.type === "optics"
+                    ? (isPublic ? <Empty>Gráfico óptico: abra no BastiON.</Empty>
+                      : <WidgetBody w={{ ...g, title: g.title }} minutes={Math.max(minutes, 360)} height={160} readOnly />)
+                    : <TrafficWidget widget={{ id: `${w.id}-${b.id}-${g.id}`, type: "traffic" }} minutes={minutes} height={160} fetcher={(m) => dashFetcher(w.id, b.id, g.id, m)} />}
+                </div>))}
+            </div>
+          </div>))}
+      </div>
+    </Block>
+  );
+}
+
+const fmtRate = (v) => {
+  if (v == null) return "—";
+  const u = [["G", 1e9], ["M", 1e6], ["K", 1e3]].find(([, x]) => Math.abs(v) >= x);
+  return u ? `${(v / u[1]).toFixed(1)} ${u[0]}bps` : `${Math.round(v)} bps`;
+};
+
 function Empty({ children, ok }) {
   return <div className={`text-sm py-6 text-center ${ok ? "text-emerald-300" : "text-slate-500"}`}>{children}</div>;
 }
@@ -232,13 +281,13 @@ export function OpsHeader({ panel, at, children }) {
   );
 }
 
-export function OpsGrid({ data, fetcher }) {
+export function OpsGrid({ data, fetcher, dashFetcher, isPublic = false }) {
   const ws = data.panel.widgets || [];
   return (
     <div className="grid grid-cols-12 gap-4 items-start" data-testid="ops-grid">
       {ws.map(w => {
-        const C = { kpis: Kpis, bng: Bng, olts: Olts, pons: Pons, incidents: Incidents, devices: Devices, traffic: Traffic }[w.type];
-        return C ? <C key={w.id} w={w} d={data} fetcher={fetcher} /> : null;
+        const C = { kpis: Kpis, bng: Bng, olts: Olts, pons: Pons, incidents: Incidents, devices: Devices, traffic: Traffic, dashboards: Dashboards }[w.type];
+        return C ? <C key={w.id} w={w} d={data} fetcher={fetcher} dashFetcher={dashFetcher} isPublic={isPublic} /> : null;
       })}
       {!ws.length && <div className="col-span-12 text-center text-slate-500 py-16">Painel vazio. Clique em Editar para colocar os blocos.</div>}
     </div>

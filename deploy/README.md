@@ -1886,3 +1886,9 @@ Em **Configurações → Automação e alertas → Grupos de alerta do Telegram*
 - **NAT fixo (determinístico)**: a configuração `cgnv6 fixed-nat inside … nat … ports-per-user N` aparece na tabela (faixa interna → faixa pública, portas por cliente, clientes por IP) e a Ficha do cliente acha o IP público pelo `fixed-nat inside-user` quando o cliente não tem cota de LSN.
 - Quando a saída do A10 não é reconhecida (pools vazios), o card mostra a saída crua para ajustar a leitura.
 - **`show session | include <IP>`**: a consulta do IP público e a Ficha do cliente também leem as sessões desse jeito (o mesmo que se faz no A10 à mão). Ficam só as linhas em que o IP é a origem; o "Reverse Dest" de cada sessão é o IP:porta público. Serve quando o A10 não tem o `source-v4-addr` ou quando o cliente não tem cota de LSN.
+
+## 112. Painéis: PONs com queda sem leitura recente
+
+- O bloco "PONs com queda" (e o indicador) só conta ONU cuja leitura da OLT é recente (até 3× o intervalo de estado do GPON, mínimo 1 h). Se a leitura de uma OLT parou, as quedas dela saem da lista — não dá para saber se normalizaram — e o bloco mostra o aviso "a leitura da OLT está parada há X" com o último erro da coleta. Arrumando o acesso à OLT, a próxima leitura atualiza tudo.
+- **Bloco "Dashboards inteiros"** (painéis de operação): escolha um ou mais dashboards e o bloco mostra **todos os gráficos de cada um**, lado a lado como no Painel NOC, com o valor atual (↓/↑) no canto de cada gráfico. Opções: período (1 h a 7 dias) e gráficos por linha (automático ou 1–4). Funciona também no link público (TV); gráfico óptico só aparece logado.
+- **Indicadores de tráfego**: no bloco Indicadores, "Tráfego (de um dashboard)" aceita **vários gráficos** ("Adicionar gráfico"): cada um vira um número grande (download atual, upload embaixo), com nome próprio ou o nome do gráfico. Painéis antigos com um gráfico só continuam iguais.

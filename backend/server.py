@@ -21598,6 +21598,28 @@ async def ops_traffic(pid: str, wid: str, minutes: int = 1440, user: dict = Depe
     return await _ops_traffic_series(user, w["opts"]["dashboard_id"], w["opts"]["widget_id"], minutes)
 
 
+def _ops_dash_ok(p: dict, wid: str, dash_id: str) -> bool:
+    w = next((x for x in p.get("widgets") or [] if x["id"] == wid and x["type"] == "dashboards"), None)
+    return bool(w and dash_id in (w["opts"].get("dashboard_ids") or []))
+
+
+@api.get("/ops-panels/{pid}/dash/{wid}/{dash_id}/{gid}")
+async def ops_dash_series(pid: str, wid: str, dash_id: str, gid: str, minutes: int = 1440, user: dict = Depends(get_current_user)):
+    _no_viewer(user)
+    p = await _ops_for(user, pid)
+    if not _ops_dash_ok(p, wid, dash_id):
+        raise HTTPException(404, "Gráfico não encontrado")
+    return await _ops_traffic_series(user, dash_id, gid, minutes)
+
+
+@api.get("/public/ops/{token}/dash/{wid}/{dash_id}/{gid}")
+async def ops_public_dash_series(token: str, wid: str, dash_id: str, gid: str, request: Request, minutes: int = 1440):
+    p, u = await _ops_public(token, request)
+    if not _ops_dash_ok(p, wid, dash_id):
+        raise HTTPException(404, "Gráfico não encontrado")
+    return await _ops_traffic_series(u, dash_id, gid, minutes)
+
+
 @api.get("/public/ops/{token}")
 async def ops_public_data(token: str, request: Request):
     p, u = await _ops_public(token, request)
@@ -21726,9 +21748,19 @@ async def _ops_build(p: dict, u: dict) -> dict:
         # só o que caiu na janela (padrão 72 h): ONU fora há dias (cliente cancelado, ONU desligada) não é incidente
         hours = max([w["opts"].get("max_hours") or 72 for w in ws if w["type"] == "pons"] or [72])
         cut = (now - timedelta(hours=hours)).isoformat()
+        # ONU com estado velho (a leitura da OLT parou): não dá para saber se voltou — fica fora da lista e a OLT é avisada
+        gcfg = await _gpon_cfg()
+        stale_cut = (now - timedelta(minutes=max(60, 3 * int(gcfg.get("state_interval_min") or 15)))).isoformat()
         recent: Dict[tuple, dict] = {}
+        stale: Dict[str, dict] = {}
         async for o in db.gpon_onus.find({"olt_id": {"$in": ids}, "off": True, "down_since": {"$gte": cut}},
-                                          {"_id": 0, "olt_id": 1, "slot": 1, "pon": 1, "phase": 1, "down_since": 1}):
+                                          {"_id": 0, "olt_id": 1, "slot": 1, "pon": 1, "phase": 1, "down_since": 1, "state_at": 1}):
+            if str(o.get("state_at") or "") < stale_cut:
+                sx = stale.setdefault(o["olt_id"], {"olt_id": o["olt_id"], "olt": names.get(o["olt_id"], "?"), "onus": 0, "state_at": o.get("state_at"),
+                                                   "error": (st.get(o["olt_id"]) or {}).get("error", ""), "read_at": (st.get(o["olt_id"]) or {}).get("at")})
+                sx["onus"] += 1
+                sx["state_at"] = min(str(sx["state_at"] or ""), str(o.get("state_at") or "")) or None
+                continue
             r = recent.setdefault((o["olt_id"], o["slot"], o["pon"]), {"n": 0, "los": 0, "dg": 0, "first": o["down_since"], "last": o["down_since"]})
             r["n"] += 1
             k = accessdiag.cause_kind(o.get("phase") or "")
@@ -21736,6 +21768,11 @@ async def _ops_build(p: dict, u: dict) -> dict:
             r["dg"] += k == "energia"
             r["first"], r["last"] = min(r["first"], o["down_since"]), max(r["last"], o["down_since"])
         for x in allp:
+            if str(x.get("at") or "") < stale_cut:          # PON sem leitura recente: a queda em massa pode já ter normalizado
+                if x.get("mass_open") or x.get("offline"):
+                    stale.setdefault(x["olt_id"], {"olt_id": x["olt_id"], "olt": names.get(x["olt_id"], "?"), "onus": 0, "state_at": x.get("at"),
+                                                   "error": (st.get(x["olt_id"]) or {}).get("error", ""), "read_at": (st.get(x["olt_id"]) or {}).get("at")})
+                continue
             r = recent.get((x["olt_id"], x["slot"], x["pon"])) or {}
             mo = x.get("mass_open") or {}
             mass = bool(mo) and str(mo.get("at") or "") >= cut
@@ -21750,6 +21787,7 @@ async def _ops_build(p: dict, u: dict) -> dict:
         pons.sort(key=lambda x: (not x["mass"], -(x["offline"] or 0)))
         olts.sort(key=lambda x: x["name"].lower())
     out["olts"], out["pons"] = olts, pons[:200]
+    out["gpon_stale"] = list(stale.values()) if need("olts", "pons", "onus") else []
 
     # BNG
     bngs = []
@@ -21813,11 +21851,46 @@ async def _ops_build(p: dict, u: dict) -> dict:
 
     # tráfego: valor atual para indicadores; série vem por bloco
     for w in ws:
-        ref = (w["opts"].get("traffic") if w["type"] == "kpis" else w["opts"] if w["type"] == "traffic" else None)
+        if w["type"] == "kpis":
+            refs = w["opts"].get("traffics") or ([w["opts"]["traffic"]] if w["opts"].get("traffic") else [])
+            lst = []
+            for ref in refs:
+                if not ref.get("dashboard_id"):
+                    continue
+                dw = await _ops_dash_widget(u, ref["dashboard_id"], ref["widget_id"])
+                lst.append({"live": _ops_live_traffic(dw) if dw else None, "label": ref.get("label") or "",
+                            "title": (dw or {}).get("title") or (dw or {}).get("if_name") or "", "missing": not dw})
+            out.setdefault("traffic_list", {})[w["id"]] = lst
+            continue
+        ref = w["opts"] if w["type"] == "traffic" else None
         if ref and ref.get("dashboard_id"):
             dw = await _ops_dash_widget(u, ref["dashboard_id"], ref["widget_id"])
             out.setdefault("traffic_now", {})[w["id"]] = {"live": _ops_live_traffic(dw) if dw else None,
                                                            "title": (dw or {}).get("title") or (dw or {}).get("if_name") or "", "missing": not dw}
+
+    # dashboards inteiros: a lista de gráficos de cada um (a série de cada gráfico vem por pedido, como no bloco de tráfego)
+    for w in ws:
+        if w["type"] != "dashboards":
+            continue
+        blocks = []
+        dev_names: Dict[str, str] = {}
+        for did in w["opts"].get("dashboard_ids") or []:
+            dd = await db.dashboards.find_one({"id": did}, {"_id": 0})
+            if not dd or (dd.get("owner_id") != u["id"] and did not in (u.get("view_dashboards") or [])):
+                blocks.append({"id": did, "missing": True})
+                continue
+            need_ids = [x.get("device_id") for x in dd.get("widgets") or [] if x.get("device_id") and x["device_id"] not in dev_names]
+            if need_ids:
+                dev_names.update({x["id"]: x["name"] async for x in db.devices.find({"id": {"$in": need_ids}}, {"_id": 0, "id": 1, "name": 1})})
+            blocks.append({"id": did, "name": dd.get("name"), "group": dd.get("group"),
+                           "widgets": [{"id": x["id"], "type": x.get("type"), "title": x.get("title") or x.get("if_name") or "",
+                                        "sub": (f"soma de {len(x.get('sources') or [])} interface(s)" if x.get("type") == "aggregate"
+                                                else f"{dev_names.get(x.get('device_id'), '?')} · {x.get('if_name') or ''}"),
+                                        "live": _ops_live_traffic(x) if x.get("type") != "optics" else None,
+                                        "device_id": x.get("device_id"), "if_index": x.get("if_index"), "if_name": x.get("if_name"),
+                                        "rx_warn_dbm": x.get("rx_warn_dbm"), "rx_crit_dbm": x.get("rx_crit_dbm")}
+                                       for x in dd.get("widgets") or []]})
+        out.setdefault("dash_blocks", {})[w["id"]] = blocks
 
     # filtro de equipamentos por bloco (OLTs, PONs, BNG, incidentes): só o que foi escolhido no bloco
     first_by: Dict[str, str] = {}
