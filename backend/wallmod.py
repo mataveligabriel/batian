@@ -6,11 +6,16 @@
 Funções puras daqui são testáveis sem rede.
 """
 import time
-from collections import deque
+from collections import deque  # noqa: F401  (usado também pelo server)
 from typing import Dict, List, Optional, Tuple
 
 INTERVAL = 10
 KEEP = 1080
+
+
+def hist_step(window_min: int) -> int:
+    """Passo do histórico (coleta normal) na tela: 1 min até 3 h; acima, ~300 pontos (6 h = 1 min… 24 h = 5 min)."""
+    return 60 if window_min <= 180 else max(60, (window_min * 60 // 300) // 60 * 60)
 WATCH_SEC = 180
 WRAP64 = 2 ** 64
 
@@ -25,7 +30,7 @@ def clean_wall(body: dict, widget_ids: List[str], old: Optional[dict] = None) ->
         window = int(body.get("window_min", old.get("window_min", 120)) or 120)
     except (TypeError, ValueError):
         window = 120
-    window = window if window in (5, 15, 30, 60, 120, 180) else 120
+    window = window if window in (5, 15, 30, 60, 120, 180, 360, 720, 1440) else 120
     order = [w for w in (body.get("order") or old.get("order") or []) if w in widget_ids]
     order += [w for w in widget_ids if w not in order]
     tiles = {}

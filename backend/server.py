@@ -7821,6 +7821,18 @@ _wall = wallmod.Store()
 
 async def _wall_loop():
     await asyncio.sleep(20)
+    try:
+        await db.wall_samples.create_index("at", expireAfterSeconds=3 * 3600 + 600)
+        await db.wall_samples.create_index([("dev", 1), ("idx", 1), ("t", 1)])
+        cut = time.time() - wallmod.KEEP * wallmod.INTERVAL
+        n = 0
+        async for r in db.wall_samples.find({"t": {"$gte": cut}}, {"_id": 0}).sort("t", 1):     # volta a memória depois de reiniciar
+            _wall.pts.setdefault((r["dev"], r["idx"]), wallmod.deque(maxlen=wallmod.KEEP)).append((r["t"], r.get("i"), r.get("o")))
+            n += 1
+        if n:
+            logger.info(f"tela de gráficos: {n} pontos de 10 s recuperados")
+    except Exception as e:
+        logger.warning(f"tela de gráficos (recuperar pontos): {e}")
     while True:
         t0 = time.monotonic()
         try:
@@ -7858,7 +7870,15 @@ async def _wall_loop():
                         op = r.get("oper")
                         _wall.feed(did, i, t, r.get("in_octets"), r.get("out_octets"), op if op in ("up", "down") else None,
                                    lc.get(i) if isinstance(lc.get(i), int) else None)
+                before = {k: (v[-1][0] if v else 0) for k, v in _wall.pts.items()}
                 await asyncio.gather(*[one(d, i) for d, i in want.items()])
+                docs = [{"dev": k[0], "idx": k[1], "t": v[-1][0], "i": v[-1][1], "o": v[-1][2], "at": datetime.now(timezone.utc)}
+                        for k, v in _wall.pts.items() if v and v[-1][0] != before.get(k)]
+                if docs:
+                    try:
+                        await db.wall_samples.insert_many(docs, ordered=False)
+                    except Exception:
+                        pass
                 _wall.last_tick = time.time()
                 _wall.last_count = sum(len(i) for i in want.values())
         except Exception as e:
@@ -7897,25 +7917,33 @@ async def _wall_data(d: dict, since: float, hist: bool) -> dict:
              "sub": f"soma de {len(srcs)} interfaces" if w.get("type") == "aggregate" else f"{names.get(w.get('device_id'), '?')} · {w.get('if_name') or ''}",
              "error": next((_wall.errors[s["device_id"]] for s in srcs if s["device_id"] in _wall.errors), None)}
         if hist:
-            # minuto a minuto do coletor normal, para a tela não abrir vazia
+            # coleta normal (minuto a minuto até 3 h; em janelas maiores, média de alguns minutos), para a tela não abrir vazia
+            step = wallmod.hist_step(wall["window_min"])
             cut = datetime.now(timezone.utc) - timedelta(seconds=win)
             acc: Dict[int, list] = {}
             for s in srcs:
+                per: Dict[int, list] = {}        # minuto -> [soma in, soma out, leituras] desta interface
                 async for r in db.if_samples.find({"device_id": s["device_id"], "if_index": s["if_index"], "ts": {"$gt": cut}},
                                                   {"_id": 0, "ts": 1, "in_bps": 1, "out_bps": 1}).sort("ts", 1):
                     ts = r["ts"] if isinstance(r["ts"], datetime) else datetime.fromisoformat(str(r["ts"]))
                     if ts.tzinfo is None:
                         ts = ts.replace(tzinfo=timezone.utc)
-                    k0 = int(ts.timestamp()) // 60 * 60
+                    k0 = int(ts.timestamp()) // step * step
                     vi, vo = r.get("in_bps"), r.get("out_bps")
                     if s.get("invert"):
                         vi, vo = vo, vi
-                    b = acc.setdefault(k0, [0, 0])
+                    b = per.setdefault(k0, [0, 0, 0])
                     b[0] += vi or 0
                     b[1] += vo or 0
-            t["hist"] = [(k0, v[0], v[1]) for k0, v in sorted(acc.items())]
+                    b[2] += 1
+                for k0, b in per.items():
+                    a0 = acc.setdefault(k0, [0, 0])
+                    a0[0] += b[0] / b[2]
+                    a0[1] += b[1] / b[2]
+            t["hist"] = [(k0, round(v[0]), round(v[1])) for k0, v in sorted(acc.items())]
         tiles[w["id"]] = t
-    return {"now": now, "interval": wallmod.INTERVAL, "tiles": tiles, "last_tick": _wall.last_tick, "count": _wall.last_count}
+    return {"now": now, "interval": wallmod.INTERVAL, "tiles": tiles, "last_tick": _wall.last_tick, "count": _wall.last_count,
+            "hist_step": wallmod.hist_step(wall["window_min"])}
 
 
 @api.get("/dashboards/{dash_id}/wall")
