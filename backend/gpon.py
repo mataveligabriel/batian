@@ -95,5 +95,15 @@ def recovered(now_off: int, total: int, newly_off_at_event: int, cfg: dict) -> b
     return total > 0 and (now_off < max(3, newly_off_at_event * 0.2)) and 100.0 * now_off / total < cfg["mass_pct"] / 2
 
 
+def recovered_since(onus: list, event_at: str, newly_off_at_event: int, cfg: dict, total: int) -> bool:
+    """Voltou ao normal: das ONUs que caíram a partir da queda em massa, sobraram poucas fora (até 2 ou 20% das que caíram).
+    ONU que já estava fora antes (cliente cancelado, ONU desligada há dias) não segura o incidente aberto."""
+    if total <= 0:
+        return False
+    cut = str(event_at or "")[:16]                 # tolera alguns segundos de diferença no horário da queda (minuto)
+    still = sum(1 for o in onus if o.get("off") and str(o.get("down_since") or "")[:16] >= cut)
+    return still <= max(2, int(newly_off_at_event * 0.2))
+
+
 def search_terms(q: str) -> str:
     return re.sub(r"[\s:-]", "", q or "").upper()

@@ -17507,7 +17507,8 @@ async def _gpon_cycle(olt_id: str, cfg: dict, power: bool):
             if mass and not ev_open:
                 cls = await _gpon_classify(dev, hw, fh or tp, plat, sl, pt, onus, sm)
                 upd["mass_open"] = {"at": nowi, "newly": newly.get((sl, pt), 0), "offline": sm["offline"], "cause": cls}
-            elif ev_open and gponmod.recovered(sm["offline"], sm["total"], ev_open.get("newly", 0), cfg):
+            elif ev_open and (gponmod.recovered(sm["offline"], sm["total"], ev_open.get("newly", 0), cfg)
+                              or gponmod.recovered_since(onus, ev_open.get("at"), ev_open.get("newly", 0) or ev_open.get("offline", 0), cfg, sm["total"])):
                 upd["mass_open"] = None
             # ONU com defeito (rogue): só uma ONU de pé e todas as outras que caíram em LOS/LOFi (queda de energia não conta)
             flaps = [tuple(x) for x in (oldp.get("flaps") or []) if now.timestamp() - x[0] <= 7200]
@@ -17554,6 +17555,13 @@ async def _gpon_cycle(olt_id: str, cfg: dict, power: bool):
             elif power and not degraded and oldp.get("degraded"):
                 await inc_center.ingest("gpon", {"key": f"gpon:rx:{pkey}", "status": "ok", "severity": "high", "title": ""})
         await db.gpon_pons.delete_many({"olt_id": olt_id, "key": {"$nin": [f"{olt_id}|{a}/{b}" for a, b in pons]}})
+        # incidente de queda em massa que ficou aberto sem a queda estar aberta na PON (PON sumiu, evento perdido): fecha
+        if cfg.get("alert", True):
+            open_mass = {p["key"] async for p in db.gpon_pons.find({"olt_id": olt_id, "mass_open": {"$ne": None}}, {"_id": 0, "key": 1})}
+            async for inc in db.incidents.find({"status": {"$in": ["open", "ack"]}, "key": {"$regex": f"^gpon:mass:{re.escape(olt_id)}\\|"}},
+                                               {"_id": 0, "key": 1}):
+                if inc["key"][len("gpon:mass:"):] not in open_mass:
+                    await inc_center.ingest("gpon", {"key": inc["key"], "status": "ok", "severity": "critical", "title": ""})
         await db.config.update_one({"key": "gpon_status"}, {"$set": {st_key: {"at": nowi, "error": "", "onus": len(rows), "pons": len(pons),
                                                                              "platform": plat, "power_at": nowi if power else None,
                                                                              "inventory": len(inv)}}}, upsert=True)

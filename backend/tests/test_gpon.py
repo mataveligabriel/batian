@@ -39,3 +39,15 @@ def test_power_and_summary():
     cfg = gpon.DEFAULTS
     assert gpon.mass_event(0, 10, 20, 10, cfg) and not gpon.mass_event(0, 2, 20, 2, cfg)
     assert gpon.recovered(1, 20, 10, cfg) and not gpon.recovered(8, 20, 10, cfg)
+
+
+def test_recovered_since_ignores_old_offline():
+    import gpon as g
+    at = "2026-12-12T16:18:05+00:00"
+    old = [{"off": True, "down_since": "2026-12-01T10:00:00+00:00"} for _ in range(20)]          # clientes fora há dias
+    back = [{"off": False, "down_since": None} for _ in range(60)]
+    still = [{"off": True, "down_since": "2026-12-12T16:18:05+00:00"}]
+    cfg = {"mass_min": 8, "mass_pct": 50}
+    assert g.recovered_since(old + back + still, at, 61, cfg, 126)
+    assert not g.recovered(21, 126, 61, cfg)            # a regra antiga ficava presa pelos 20 antigos
+    assert not g.recovered_since(old + [{"off": True, "down_since": at}] * 30, at, 61, cfg, 126)

@@ -1911,3 +1911,9 @@ Em **Configurações → Automação e alertas → Grupos de alerta do Telegram*
 - Tela de gráficos: os pontos de 10 s também ficam no banco por 3 h (coleção wall_samples, com expiração) — depois de atualizar/reiniciar o BastiON a tela volta com eles. Correção: o trecho tracejado (1 min) mostrava o **dobro** do tráfego (somava as 2 leituras do minuto em vez de tirar a média) e caía pela metade no último minuto.
 - Tela de gráficos: janelas de **6 h, 12 h e 24 h** além de 5 min–3 h. Acima de 3 h o trecho fora da coleta rápida vem da coleta normal em médias de alguns minutos (12 h = 2 min, 24 h = 4 min) e a coleta rápida (10 s) continua no fim.
 - Tela de gráficos — **grade que cabe na tela**: em Editar grade, "colunas" (horizontal) e "linhas na tela" (vertical, 1–12). Com linhas escolhidas, a altura se ajusta sozinha à tela (e à tela cheia) para caber colunas × linhas sem rolar; gráfico de largura/altura maior ocupa mais células. Se houver mais gráficos que a grade, eles viram **páginas** (bolinhas e ‹ › no topo) e podem **trocar sozinhas** (10 s a 2 min) — bom para TV. "livre (rolar)" mantém a altura fixa por linha e a página rola.
+
+## 115. Quedas em massa de PON fecham sozinhas
+
+- Antes, a queda em massa só fechava quando a PON inteira ficava com menos de 3 ONUs fora — PON com clientes cancelados/ONUs desligadas há dias nunca chegava lá e o incidente ficava aberto. Agora fecha quando **as ONUs que caíram na queda** voltaram (sobram até 2 ou 20% delas); ONU que já estava fora antes não segura o incidente. A regra antiga continua valendo também.
+- A cada leitura da OLT, incidente de queda em massa aberto sem a queda estar aberta na PON (PON removida, evento perdido) é fechado.
+- Os que estão abertos hoje fecham na próxima leitura da OLT (até o intervalo de estado do GPON) — desde que a OLT esteja sendo lida (OLT com leitura parada não fecha: o painel avisa).
