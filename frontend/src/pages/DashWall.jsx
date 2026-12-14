@@ -209,9 +209,44 @@ export default function DashWall({ token }) {
   const wall = draft || cfg?.wall;
   const t = THEMES[wall?.theme] || THEMES.dark;
   const byId = useMemo(() => Object.fromEntries((cfg?.widgets || []).map(w => [w.id, w])), [cfg]);
+  // grade "cabe na tela": colunas × linhas; o que não cabe vira página (com troca automática opcional)
+  const [vh, setVh] = useState(window.innerHeight);
+  const [page, setPage] = useState(0);
+  const bar = useRef(null);
+  const [barH, setBarH] = useState(40);
+  useEffect(() => {
+    const f = () => { setVh(window.innerHeight); if (bar.current) setBarH(bar.current.offsetHeight); };
+    f(); window.addEventListener("resize", f); document.addEventListener("fullscreenchange", f);
+    return () => { window.removeEventListener("resize", f); document.removeEventListener("fullscreenchange", f); };
+  }, [cfg?.id, edit]);
+  const pages = useMemo(() => {
+    if (!wall) return [[]];
+    const ids = (wall.order || []).filter(id => byId[id] && byId[id].type !== "optics");
+    if (!wall.rows || edit) return [ids];
+    const cap = wall.cols * wall.rows, out = [];
+    let cur = [], used = 0;
+    for (const id of ids) {
+      const sp = (wall.tiles || {})[id] || { w: 1, h: 1 };
+      const cells = Math.min(sp.w, wall.cols) * Math.min(sp.h, wall.rows);
+      if (cur.length && used + cells > cap) { out.push(cur); cur = []; used = 0; }
+      cur.push(id); used += cells;
+    }
+    if (cur.length || !out.length) out.push(cur);
+    return out;
+  }, [wall, byId, edit]);
+  const nPages = pages.length;
+  useEffect(() => { if (page >= nPages) setPage(0); }, [nPages, page]);
+  useEffect(() => {
+    if (!wall?.rotate_sec || nPages < 2 || edit) return undefined;
+    const tm = setInterval(() => setPage(p => (p + 1) % nPages), wall.rotate_sec * 1000);
+    return () => clearInterval(tm);
+  }, [wall?.rotate_sec, nPages, edit]);
   if (err && !cfg) return <div className="fixed inset-0 flex items-center justify-center text-sm" style={{ background: "#1b1d20", color: "#e5e7eb" }}>{err}</div>;
   if (!cfg) return <div className="fixed inset-0 flex items-center justify-center text-sm" style={{ background: "#1b1d20", color: "#8b9099" }}>Carregando…</div>;
   const order = (wall.order || []).filter(id => byId[id] && byId[id].type !== "optics");
+  const shown = pages[Math.min(page, nPages - 1)] || [];
+  const fit = !!wall.rows && !edit;
+  const rowPx = fit ? Math.max(70, Math.floor((vh - barH - 16 - 8 * (wall.rows - 1)) / wall.rows)) : wall.row_h;
   const setW = (p) => setDraft(d => ({ ...(d || cfg.wall), ...p }));
   const save = async () => {
     try {
@@ -233,7 +268,7 @@ export default function DashWall({ token }) {
   const btn = { border: `1px solid ${t.line}`, color: t.ink };
   return (
     <div ref={root} className="min-h-screen" style={{ background: t.bg, color: t.ink }} data-testid="dash-wall">
-      <div className="flex flex-wrap items-center gap-2 px-3 py-1.5 text-xs" style={{ borderBottom: `1px solid ${t.line}` }}>
+      <div ref={bar} className="flex flex-wrap items-center gap-2 px-3 py-1.5 text-xs" style={{ borderBottom: `1px solid ${t.line}` }}>
         <span className="font-semibold text-sm">{cfg.name}</span>
         <span style={{ color: t.dim }}>{cfg.group} · {order.length} gráficos · coleta a cada 10 s · janela {wall.window_min >= 60 ? `${wall.window_min / 60} h` : `${wall.window_min} min`}{tick?.at ? ` · última leitura há ${Math.max(0, Math.round(now - tick.at))} s (${tick.n} interfaces)` : " · aguardando a 1ª leitura rápida"}</span>
         <span className="flex items-center gap-2 ml-2"><span style={{ color: t.in }}>■ entrada</span><span style={{ color: t.out }}>■ saída</span><span style={{ color: t.hist }}>┄ coleta normal (fora da tela aberta)</span><span style={{ color: t.down }}>│ flap</span></span>
@@ -243,7 +278,12 @@ export default function DashWall({ token }) {
         {!isPublic && edit && <>
           <label className="flex items-center gap-1">colunas<select value={wall.cols} onChange={e => setW({ cols: Number(e.target.value) })} className="rounded px-1" style={{ ...btn, background: t.tile }}>{Array.from({ length: 12 }, (_, i) => i + 1).map(n => <option key={n} value={n}>{n}</option>)}</select></label>
           <label className="flex items-center gap-1">janela<select value={wall.window_min} onChange={e => setW({ window_min: Number(e.target.value) })} className="rounded px-1" style={{ ...btn, background: t.tile }}>{[5, 15, 30, 60, 120, 180, 360, 720, 1440].map(n => <option key={n} value={n}>{n >= 60 ? `${n / 60} h` : `${n} min`}</option>)}</select></label>
-          <label className="flex items-center gap-1">altura<input type="range" min={90} max={320} step={10} value={wall.row_h} onChange={e => setW({ row_h: Number(e.target.value) })} /></label>
+          <label className="flex items-center gap-1">linhas na tela<select value={wall.rows || 0} onChange={e => setW({ rows: Number(e.target.value) })} className="rounded px-1" style={{ ...btn, background: t.tile }}>
+            <option value={0}>livre (rolar)</option>{Array.from({ length: 12 }, (_, i) => i + 1).map(n => <option key={n} value={n}>{n}</option>)}</select></label>
+          {!wall.rows && <label className="flex items-center gap-1">altura<input type="range" min={90} max={320} step={10} value={wall.row_h} onChange={e => setW({ row_h: Number(e.target.value) })} /></label>}
+          {!!wall.rows && <label className="flex items-center gap-1">trocar página<select value={wall.rotate_sec || 0} onChange={e => setW({ rotate_sec: Number(e.target.value) })} className="rounded px-1" style={{ ...btn, background: t.tile }}>
+            {[[0, "manual"], [10, "10 s"], [20, "20 s"], [30, "30 s"], [60, "1 min"], [120, "2 min"]].map(([v, l]) => <option key={v} value={v}>{l}</option>)}</select></label>}
+          {!!wall.rows && <span style={{ color: t.dim }}>{wall.cols}×{wall.rows} = {wall.cols * wall.rows} por tela</span>}
           <label className="flex items-center gap-1">tema<select value={wall.theme} onChange={e => setW({ theme: e.target.value })} className="rounded px-1" style={{ ...btn, background: t.tile }}><option value="dark">escuro</option><option value="light">claro</option></select></label>
           <span style={{ color: t.dim }}>arraste os gráficos para trocar de lugar</span>
           <button onClick={save} className="px-2 py-0.5 rounded font-semibold" style={{ background: t.in, color: "#000" }}>Salvar</button>
@@ -256,11 +296,17 @@ export default function DashWall({ token }) {
         </span>}
         <button onClick={() => (document.fullscreenElement ? document.exitFullscreen() : root.current?.requestFullscreen?.())} className="px-2 py-0.5 rounded" style={btn}>tela cheia</button>
       </div>
-      <div className="grid gap-2 p-2" style={{ gridTemplateColumns: `repeat(${wall.cols}, minmax(0, 1fr))`, gridAutoRows: `${wall.row_h}px` }}>
-        {order.map(id => {
+      {fit && nPages > 1 && <div className="flex items-center justify-center gap-2 py-1 text-xs" style={{ color: t.dim }}>
+        <button onClick={() => setPage(p => (p - 1 + nPages) % nPages)} className="px-2 rounded" style={btn}>‹</button>
+        {pages.map((_, i) => <button key={i} onClick={() => setPage(i)} className="w-2 h-2 rounded-full" style={{ background: i === page ? t.in : t.line }} aria-label={`página ${i + 1}`} />)}
+        <button onClick={() => setPage(p => (p + 1) % nPages)} className="px-2 rounded" style={btn}>›</button>
+        <span>página {page + 1} de {nPages}{wall.rotate_sec ? ` · troca a cada ${wall.rotate_sec} s` : ""}</span>
+      </div>}
+      <div className="grid gap-2 p-2" style={{ gridTemplateColumns: `repeat(${wall.cols}, minmax(0, 1fr))`, gridAutoRows: `${rowPx}px`, ...(fit ? { height: `${vh - barH - (nPages > 1 ? 28 : 0)}px`, overflow: "hidden" } : {}) }}>
+        {(fit ? shown : order).map(id => {
           const span0 = (wall.tiles || {})[id] || { w: 1, h: 1 };
-          const span = { w: Math.min(span0.w, wall.cols), h: span0.h };
-          return <Tile key={id} w={byId[id]} d={data[id]} t={t} now={now} win={win} rowH={wall.row_h - 40} span={span} edit={edit}
+          const span = { w: Math.min(span0.w, wall.cols), h: fit ? Math.min(span0.h, wall.rows) : span0.h };
+          return <Tile key={id} w={byId[id]} d={data[id]} t={t} now={now} win={win} rowH={rowPx - 40} span={span} edit={edit}
             onSize={(s) => setW({ tiles: { ...(wall.tiles || {}), [id]: s } })}
             dropSide={edit && dragId && dragId !== id && dropAt?.id === id ? (dropAt.after ? "after" : "before") : null} dragging={dragId === id}
             drag={edit ? { draggable: true, onDragStart: (e) => { setDragId(id); try { e.dataTransfer.setData("text/plain", id); } catch { /* ok */ } },

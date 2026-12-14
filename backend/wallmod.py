@@ -39,6 +39,9 @@ def clean_wall(body: dict, widget_ids: List[str], old: Optional[dict] = None) ->
             tiles[wid] = {"w": max(1, min(4, int(t.get("w") or 1))), "h": max(1, min(3, int(t.get("h") or 1)))}
     return {"cols": cols, "window_min": window, "order": order, "tiles": tiles,
             "row_h": max(90, min(320, int(body.get("row_h", old.get("row_h", 150)) or 150))),
+            # linhas que cabem na tela (0 = altura fixa por linha, com rolagem); mais gráficos que a grade = páginas
+            "rows": max(0, min(12, int(body.get("rows", old.get("rows", 0)) or 0))),
+            "rotate_sec": int(body.get("rotate_sec", old.get("rotate_sec", 0)) or 0) if int(body.get("rotate_sec", old.get("rotate_sec", 0)) or 0) in (0, 10, 20, 30, 60, 120) else 0,
             "theme": body.get("theme", old.get("theme", "dark")) if body.get("theme", old.get("theme", "dark")) in ("dark", "light") else "dark"}
 
 

@@ -35,3 +35,10 @@ def test_gap_does_not_average():
     s.feed("d", 1, 2000, 10 ** 9, 10 ** 9, "up")        # 16 min fechada
     s.feed("d", 1, 2010, 10 ** 9 + 1250, 10 ** 9 + 1250, "up")
     assert [p[0] for p in s.series("d", 1)] == [1010, 2010]
+
+
+def test_rows_and_rotate():
+    w = W.clean_wall({"rows": 3, "rotate_sec": 30}, ["a"])
+    assert w["rows"] == 3 and w["rotate_sec"] == 30
+    w = W.clean_wall({"rows": 40, "rotate_sec": 7}, ["a"])
+    assert w["rows"] == 12 and w["rotate_sec"] == 0
