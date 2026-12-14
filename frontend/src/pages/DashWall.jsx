@@ -113,7 +113,7 @@ function Chart({ t, pts, hist, flaps, now, win, top, ticks, h }) {
     </svg>);
 }
 
-function Tile({ w, d, t, now, win, rowH, span, edit, onSize, drag }) {
+function Tile({ w, d, t, now, win, rowH, span, edit, onSize, drag, dropSide, dragging }) {
   const pts = d?.pts || [];
   const last = pts.filter(p => p[1] != null)[pts.filter(p => p[1] != null).length - 1] || (d?.hist || [])[(d?.hist || []).length - 1];
   const all = [...(d?.hist || []).filter(p => p[0] >= now - win), ...pts];
@@ -122,8 +122,9 @@ function Tile({ w, d, t, now, win, rowH, span, edit, onSize, drag }) {
   const down = d?.oper === "down";
   const flapN = (d?.flaps || []).length;
   return (
-    <div {...drag} className="flex flex-col min-w-0 rounded-sm overflow-hidden" style={{ gridColumn: `span ${span.w}`, gridRow: `span ${span.h}`, background: t.tile,
+    <div {...drag} className="relative flex flex-col min-w-0 rounded-sm" style={{ gridColumn: `span ${span.w}`, gridRow: `span ${span.h}`, background: t.tile, opacity: dragging ? 0.4 : 1,
       border: `1px solid ${down ? t.down : flapN ? "#f59e0b" : t.line}`, boxShadow: down ? `0 0 0 1px ${t.down}` : "none", cursor: edit ? "move" : "default" }}>
+      {dropSide && <div className="absolute top-0 bottom-0 w-1 z-20 rounded-full pointer-events-none" style={{ background: t.in, [dropSide === "after" ? "right" : "left"]: -6 }} />}
       <div className="flex items-start gap-2 px-2 pt-1">
         <div className="min-w-0 flex-1">
           <div className="text-[12px] font-medium uppercase truncate" style={{ color: down ? t.down : t.ink }} title={w.title}>{w.title || w.if_name}</div>
@@ -167,6 +168,7 @@ export default function DashWall({ token }) {
   const [draft, setDraft] = useState(null);
   const [share, setShare] = useState(null);
   const [dragId, setDragId] = useState(null);
+  const [dropAt, setDropAt] = useState(null);
   const sinceRef = useRef(0);
   const pollN = useRef(0);
   const root = useRef(null);
@@ -221,10 +223,11 @@ export default function DashWall({ token }) {
     try { setShare((await api.post(`/dashboards/${params.id}/wall/share`, body)).data); } catch (e) { alert(e?.response?.data?.detail || e.message); }
   };
   const url = share?.token ? `${window.location.origin}/wall/${share.token}` : "";
-  const drop = (target) => {
+  const drop = (target, after) => {
     if (!dragId || dragId === target) return;
     const o = order.filter(x => x !== dragId);
-    o.splice(o.indexOf(target), 0, dragId);
+    const k = o.indexOf(target);
+    o.splice(after ? k + 1 : k, 0, dragId);
     setW({ order: o });
   };
   const btn = { border: `1px solid ${t.line}`, color: t.ink };
@@ -259,7 +262,10 @@ export default function DashWall({ token }) {
           const span = { w: Math.min(span0.w, wall.cols), h: span0.h };
           return <Tile key={id} w={byId[id]} d={data[id]} t={t} now={now} win={win} rowH={wall.row_h - 40} span={span} edit={edit}
             onSize={(s) => setW({ tiles: { ...(wall.tiles || {}), [id]: s } })}
-            drag={edit ? { draggable: true, onDragStart: () => setDragId(id), onDragOver: (e) => e.preventDefault(), onDrop: () => drop(id), onDragEnd: () => setDragId(null) } : {}} />;
+            dropSide={edit && dragId && dragId !== id && dropAt?.id === id ? (dropAt.after ? "after" : "before") : null} dragging={dragId === id}
+            drag={edit ? { draggable: true, onDragStart: (e) => { setDragId(id); try { e.dataTransfer.setData("text/plain", id); } catch { /* ok */ } },
+              onDragOver: (e) => { e.preventDefault(); const r = e.currentTarget.getBoundingClientRect(); const after = e.clientX > r.left + r.width / 2; if (dropAt?.id !== id || dropAt?.after !== after) setDropAt({ id, after }); },
+              onDrop: (e) => { e.preventDefault(); drop(id, dropAt?.after); setDragId(null); setDropAt(null); }, onDragEnd: () => { setDragId(null); setDropAt(null); } } : {}} />;
         })}
       </div>
       {!order.length && <div className="p-10 text-center text-sm" style={{ color: t.dim }}>Esse dashboard não tem gráficos de tráfego.</div>}

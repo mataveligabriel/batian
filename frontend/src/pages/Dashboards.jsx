@@ -10,7 +10,7 @@ import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter } from "
 import { toast } from "sonner";
 import { Unlink,
   Gauge, Plus, Pencil, Save, X, Trash2, Copy, ChevronUp, ChevronDown, Activity, Radio, Search, Loader2,
-  FolderOpen, Settings2, RefreshCw, Send, Eye, Columns2, Square, Sigma, Maximize2, Minimize, Maximize, PanelLeftClose, PanelLeftOpen,
+  FolderOpen, Settings2, RefreshCw, Send, Eye, Columns2, GripVertical, Square, Sigma, Maximize2, Minimize, Maximize, PanelLeftClose, PanelLeftOpen,
 } from "lucide-react";
 import { InterfacePicker } from "@/components/maps/InterfacePicker";
 import { useIsMobile } from "@/lib/pwa";
@@ -290,6 +290,16 @@ export default function Dashboards() {
     await api.delete(`/dashboards/${current.id}`); setCurrent(null); await loadList();
   };
   const duplicate = async () => { const { data } = await api.post(`/dashboards/${current.id}/duplicate`); await loadList(); open(data.id); };
+  // arrastar e soltar (estilo Grafana): solta antes ou depois do gráfico de destino, pelo lado do cursor
+  const [dragW, setDragW] = useState(null);
+  const [dropAt, setDropAt] = useState(null);        // {id, after}
+  const dropMove = (fromId, toId, after) => setDraft(x => {
+    if (!fromId || fromId === toId) return x;
+    const w = x.widgets.filter(y => y.id !== fromId);
+    const k = w.findIndex(y => y.id === toId);
+    w.splice(after ? k + 1 : k, 0, x.widgets.find(y => y.id === fromId));
+    return { ...x, widgets: w };
+  });
   const move = (i, d) => setDraft(x => { const w = [...x.widgets]; const j = i + d; if (j < 0 || j >= w.length) return x; [w[i], w[j]] = [w[j], w[i]]; return { ...x, widgets: w }; });
   const saveWidget = (w) => {
     setDraft(x => ({ ...x, widgets: x.widgets.some(y => y.id === w.id) ? x.widgets.map(y => (y.id === w.id ? w : y)) : [...x.widgets, w] }));
@@ -407,7 +417,17 @@ export default function Dashboards() {
               )}
               <div className="grid gap-3" style={{ gridTemplateColumns: "repeat(auto-fill, minmax(min(100%, 28rem), 1fr))" }}>
                 {dash.widgets.map((w, i) => (
-                  <Card key={w.id} className={`bg-surface border-line p-3 min-w-0 ${w.size === "half" ? "" : "col-span-full"}`} data-testid={`widget-${w.id}`}>
+                  <Card key={w.id} data-testid={`widget-${w.id}`}
+                        className={`relative bg-surface border-line p-3 min-w-0 ${w.size === "half" ? "" : "col-span-full"} ${editing ? "cursor-grab active:cursor-grabbing" : ""} ${dragW === w.id ? "opacity-40" : ""}`}
+                        draggable={editing}
+                        onDragStart={editing ? (e) => { setDragW(w.id); e.dataTransfer.effectAllowed = "move"; try { e.dataTransfer.setData("text/plain", w.id); } catch { /* ok */ } } : undefined}
+                        onDragOver={editing ? (e) => { e.preventDefault(); const r = e.currentTarget.getBoundingClientRect(); const after = w.size === "half" ? e.clientX > r.left + r.width / 2 : e.clientY > r.top + r.height / 2; if (dropAt?.id !== w.id || dropAt?.after !== after) setDropAt({ id: w.id, after }); } : undefined}
+                        onDragLeave={editing ? (e) => { if (!e.currentTarget.contains(e.relatedTarget)) setDropAt(d => (d?.id === w.id ? null : d)); } : undefined}
+                        onDrop={editing ? (e) => { e.preventDefault(); dropMove(dragW, w.id, dropAt?.after); setDragW(null); setDropAt(null); } : undefined}
+                        onDragEnd={editing ? () => { setDragW(null); setDropAt(null); } : undefined}>
+                    {editing && dropAt?.id === w.id && dragW && dragW !== w.id && (
+                      <div className={`absolute z-10 bg-brand rounded-full pointer-events-none ${w.size === "half"
+                        ? `top-0 bottom-0 w-1 ${dropAt.after ? "-right-2" : "-left-2"}` : `left-0 right-0 h-1 ${dropAt.after ? "-bottom-2" : "-top-2"}`}`} />)}
                     <div className="flex items-start gap-2 mb-2">
                       {React.createElement(widgetIcon(w.type), { className: "w-4 h-4 text-brand-soft mt-0.5 shrink-0" })}
                       <div className="min-w-0">
@@ -421,7 +441,8 @@ export default function Dashboards() {
                                 title="Expandir" data-testid={`expand-${w.id}`}><Maximize2 className="w-4 h-4" /></Button>
                       )}
                       {editing && (
-                        <div className="ml-auto flex gap-1 shrink-0">
+                        <div className="ml-auto flex gap-1 shrink-0 items-center">
+                          <GripVertical className="w-4 h-4 text-slate-500 mr-1" title="Arraste para mudar de lugar" />
                           <Button size="sm" variant="ghost" onClick={() => move(i, -1)} disabled={i === 0} className="h-7 px-1.5 text-slate-400"><ChevronUp className="w-4 h-4" /></Button>
                           <Button size="sm" variant="ghost" onClick={() => move(i, 1)} disabled={i === dash.widgets.length - 1} className="h-7 px-1.5 text-slate-400"><ChevronDown className="w-4 h-4" /></Button>
                           <Button size="sm" variant="ghost" onClick={() => setWdlg({ widget: w })} className="h-7 px-1.5 text-slate-300"><Pencil className="w-3.5 h-3.5" /></Button>

@@ -7841,20 +7841,26 @@ async def _wall_loop():
                     async with sem:
                         try:
                             client = await _snmp_client(dev, settings)
-                            oids = []
-                            for i in idxs:
-                                oids += [f"{snmp_service.IF_HC_IN}.{i}", f"{snmp_service.IF_HC_OUT}.{i}", f"{snmp_service.IF_OPER}.{i}", f"{bbmod.IF_LAST_CHANGE}.{i}"]
-                            v = await asyncio.wait_for(client.get(oids), timeout=8)
+                            res = await asyncio.wait_for(snmp_service.poll_counters(client, sorted(idxs)), timeout=9)   # o mesmo do coletor normal
                             _wall.errors.pop(did, None)
                         except Exception as e:
-                            _wall.errors[did] = f"{type(e).__name__}: {str(e)[:120]}"
+                            _wall.errors[did] = f"{type(e).__name__}: {str(e)[:120] or 'sem resposta SNMP'}"
                             return
-                    t = time.time()
+                        t = time.time()
+                        lc = {}
+                        try:     # ifLastChange em separado: agente que recusa esse OID não derruba a leitura do tráfego
+                            lv = await asyncio.wait_for(client.get([f"{bbmod.IF_LAST_CHANGE}.{i}" for i in idxs]), timeout=5)
+                            lc = {i: lv.get(f"{bbmod.IF_LAST_CHANGE}.{i}") for i in idxs}
+                        except Exception:
+                            pass
                     for i in idxs:
-                        op = v.get(f"{snmp_service.IF_OPER}.{i}")
-                        _wall.feed(did, i, t, v.get(f"{snmp_service.IF_HC_IN}.{i}"), v.get(f"{snmp_service.IF_HC_OUT}.{i}"),
-                                   {1: "up", 2: "down"}.get(op, "unknown") if isinstance(op, int) else None, v.get(f"{bbmod.IF_LAST_CHANGE}.{i}"))
+                        r = res.get(i) or {}
+                        op = r.get("oper")
+                        _wall.feed(did, i, t, r.get("in_octets"), r.get("out_octets"), op if op in ("up", "down") else None,
+                                   lc.get(i) if isinstance(lc.get(i), int) else None)
                 await asyncio.gather(*[one(d, i) for d, i in want.items()])
+                _wall.last_tick = time.time()
+                _wall.last_count = sum(len(i) for i in want.values())
         except Exception as e:
             logger.warning(f"tela de gráficos: {e}")
         await asyncio.sleep(max(1.0, wallmod.INTERVAL - (time.monotonic() - t0)))
@@ -7909,7 +7915,7 @@ async def _wall_data(d: dict, since: float, hist: bool) -> dict:
                     b[1] += vo or 0
             t["hist"] = [(k0, v[0], v[1]) for k0, v in sorted(acc.items())]
         tiles[w["id"]] = t
-    return {"now": now, "interval": wallmod.INTERVAL, "tiles": tiles}
+    return {"now": now, "interval": wallmod.INTERVAL, "tiles": tiles, "last_tick": _wall.last_tick, "count": _wall.last_count}
 
 
 @api.get("/dashboards/{dash_id}/wall")
@@ -7926,7 +7932,10 @@ async def dash_wall_put(dash_id: str, body: dict, user: dict = Depends(get_curre
     _no_viewer(user)
     d = await _dash_for(user, dash_id)
     wall = wallmod.clean_wall(body, [w["id"] for w in d.get("widgets") or []], d.get("wall") or {})
-    await db.dashboards.update_one({"id": dash_id}, {"$set": {"wall": wall}})
+    pos = {wid: i for i, wid in enumerate(wall["order"])}
+    widgets = sorted(d.get("widgets") or [], key=lambda w: pos.get(w["id"], 10 ** 6))      # o dashboard segue a ordem da tela
+    await db.dashboards.update_one({"id": dash_id}, {"$set": {"wall": wall, "widgets": widgets}})
+    d = {**d, "widgets": widgets}
     return {**_wall_out({**d, "wall": wall})}
 
 
@@ -8017,6 +8026,9 @@ async def update_dashboard(dash_id: str, payload: DashboardUpdate, user: dict = 
         widgets.append(wd)
     upd = {"name": payload.name.strip() or "Dashboard", "group": payload.group.strip() or "Geral",
            "widgets": widgets, "updated_at": datetime.now(timezone.utc).isoformat()}
+    old = await db.dashboards.find_one({"id": dash_id}, {"_id": 0, "wall": 1}) or {}
+    if old.get("wall"):        # a ordem da tela de gráficos acompanha a do dashboard (tamanhos ficam)
+        upd["wall"] = wallmod.clean_wall({"order": [w["id"] for w in widgets]}, [w["id"] for w in widgets], old["wall"])
     await db.dashboards.update_one({"id": dash_id}, {"$set": upd})
     out = await _dash_for(user, dash_id)
     _bg(_sync_copies("dash", out))
