@@ -1892,3 +1892,8 @@ Em **Configurações → Automação e alertas → Grupos de alerta do Telegram*
 - O bloco "PONs com queda" (e o indicador) só conta ONU cuja leitura da OLT é recente (até 3× o intervalo de estado do GPON, mínimo 1 h). Se a leitura de uma OLT parou, as quedas dela saem da lista — não dá para saber se normalizaram — e o bloco mostra o aviso "a leitura da OLT está parada há X" com o último erro da coleta. Arrumando o acesso à OLT, a próxima leitura atualiza tudo.
 - **Bloco "Dashboards inteiros"** (painéis de operação): escolha um ou mais dashboards e o bloco mostra **todos os gráficos de cada um**, lado a lado como no Painel NOC, com o valor atual (↓/↑) no canto de cada gráfico. Opções: período (1 h a 7 dias) e gráficos por linha (automático ou 1–4). Funciona também no link público (TV); gráfico óptico só aparece logado.
 - **Indicadores de tráfego**: no bloco Indicadores, "Tráfego (de um dashboard)" aceita **vários gráficos** ("Adicionar gráfico"): cada um vira um número grande (download atual, upload embaixo), com nome próprio ou o nome do gráfico. Painéis antigos com um gráfico só continuam iguais.
+
+## 113. Disponibilidade: clicar na ligação mostra tráfego e sinal RX
+
+- Ao clicar numa ligação com interface escolhida, o painel lê **agora**: tráfego (duas leituras SNMP com 3 s de intervalo), uso da capacidade e, se for Eth-Trunk/ae, cada membro (UP/DOWN, velocidade, tráfego). Para cada porta física, o **sinal óptico RX/TX** (por lane) pela CLI — os mesmos comandos de Configurações → Óptica; se a leitura do coletor tiver menos de 10 min, usa ela. Cores: RX ≤ −20 dBm amarelo, ≤ −25 dBm vermelho. "ler de novo" refaz a leitura.
+- O sinal é o da ponta da interface escolhida na ligação (o RX que esse equipamento recebe).

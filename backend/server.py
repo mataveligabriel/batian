@@ -7151,6 +7151,104 @@ async def avail_unignore(device_id: str, user: dict = Depends(get_current_user))
     return {"ok": True, "changed": r.modified_count}
 
 
+@api.post("/avail/link-detail")
+async def avail_link_detail(body: dict, user: dict = Depends(get_current_user)):
+    """Clique numa ligação do mapa de disponibilidade: tráfego agora (2 leituras SNMP) e sinal RX/TX de cada porta física
+    (a própria interface ou os membros do Eth-Trunk/ae), lido agora pela CLI se a última leitura tiver mais de 10 min."""
+    did, idx = str(body.get("device_id") or ""), int(body.get("if_index") or 0)
+    dev = await db.devices.find_one({"id": did}, {"_id": 0})
+    if not dev or not idx:
+        raise HTTPException(404, "Interface não encontrada")
+    try:
+        await _check_view_device(user, did)
+    except HTTPException:
+        maps = await _avail_all_maps()
+        allowed = _avail_allowed(user, maps)
+        ok = any(n.get("device_id") == did or (l.get("snmp") or {}).get("device_id") == did
+                 for mid, m in maps.items() if allowed is None or mid in allowed
+                 for n in (m.get("nodes") or []) + (m.get("links") or []) for l in [n])
+        if not ok:
+            raise HTTPException(404, "Interface não encontrada")
+    cache = await db.device_ifaces.find_one({"device_id": did}, {"_id": 0}) or {}
+    ifs = {int(i["index"]): i for i in cache.get("interfaces") or [] if i.get("index") is not None}
+    out = {"device": dev["name"], "if_index": idx, "if_name": (ifs.get(idx) or {}).get("name") or body.get("if_name") or f"if{idx}",
+           "speed_mbps": (ifs.get(idx) or {}).get("speed_mbps"), "members": [], "errors": []}
+    # 1) portas físicas: membros do LAG (ifStackTable), senão a própria interface
+    leaves = []
+    try:
+        client = await _snmp_client(dev)
+        stack = bbmod.parse_stack(await asyncio.wait_for(client.walk(bbmod.IF_STACK_STATUS), timeout=30))
+        leaves = [i for i in bbmod.stack_leaves(stack, idx) if i != idx]
+        ports = leaves or [idx]
+        # 2) tráfego: duas leituras dos contadores com 3 s de intervalo
+        oids = lambda ii: [f"{snmp_service.IF_HC_IN}.{i}" for i in ii] + [f"{snmp_service.IF_HC_OUT}.{i}" for i in ii] + \
+            [f"{snmp_service.IF_OPER}.{i}" for i in ii] + [f"{snmp_service.IF_HIGH_SPEED}.{i}" for i in ii] + [f"{snmp_service.IF_NAME}.{i}" for i in ii]  # noqa: E731
+        allp = sorted(set(ports + [idx]))
+        t0 = time.time()
+        a = await asyncio.wait_for(client.get(oids(allp)), timeout=20)
+        await asyncio.sleep(3)
+        b = await asyncio.wait_for(client.get(oids(allp)), timeout=20)
+        dt = max(0.5, time.time() - t0)
+
+        def rate(o):
+            x, y = a.get(o), b.get(o)
+            return round((y - x) * 8 / dt) if isinstance(x, int) and isinstance(y, int) and y >= x else None
+        for i in allp:
+            row = {"if_index": i, "name": (b.get(f"{snmp_service.IF_NAME}.{i}") if isinstance(b.get(f"{snmp_service.IF_NAME}.{i}"), str) else None)
+                   or (ifs.get(i) or {}).get("name") or f"if{i}",
+                   "in_bps": rate(f"{snmp_service.IF_HC_IN}.{i}"), "out_bps": rate(f"{snmp_service.IF_HC_OUT}.{i}"),
+                   "oper": {1: "up", 2: "down"}.get(b.get(f"{snmp_service.IF_OPER}.{i}"), "?"),
+                   "speed_mbps": b.get(f"{snmp_service.IF_HIGH_SPEED}.{i}") if isinstance(b.get(f"{snmp_service.IF_HIGH_SPEED}.{i}"), int) else None}
+            if i == idx:
+                out.update({"in_bps": row["in_bps"], "out_bps": row["out_bps"], "oper": row["oper"], "if_name": row["name"],
+                            "speed_mbps": (sum(r0.get("speed_mbps") or 0 for r0 in out["members"]) if leaves else None) or row["speed_mbps"]})
+            if i in ports:
+                out["members"].append(row)
+        if leaves:
+            out["speed_mbps"] = sum(m["speed_mbps"] or 0 for m in out["members"]) or out["speed_mbps"]
+    except Exception as e:
+        out["errors"].append(f"SNMP: {type(e).__name__}: {str(e)[:150]}")
+        lv = net_monitor.iface_live(did, idx) or {}
+        out.update({"in_bps": lv.get("in_bps"), "out_bps": lv.get("out_bps")})
+        out["members"] = [{"if_index": idx, "name": out["if_name"], "in_bps": lv.get("in_bps"), "out_bps": lv.get("out_bps"), "oper": lv.get("oper")}]
+    out["lag"] = bool(leaves)
+    # 3) sinal óptico de cada porta física (CLI, uma sessão só); usa a leitura do coletor se for recente
+    s = await optics_mod.get_settings(db)
+    need = []
+    for m in out["members"]:
+        lv = optics_collector.get_live(did, m["if_index"])
+        if lv.get("lanes") and time.time() - (lv.get("ts") or 0) < 600:
+            m["optics"] = {"lanes": lv["lanes"], "rx_min": lv.get("rx_min"), "at": lv.get("ts")}
+        else:
+            need.append(m)
+    if need and optics_mod.commands_for(dev.get("device_type"), s) and not body.get("no_optics"):
+        try:
+            cli = await _connect_device(dev)
+            try:
+                sess = await cli.shell()
+                try:
+                    for m in need[:16]:
+                        try:
+                            parsed, cmd, raw = await asyncio.wait_for(optics_mod.read_optics(sess, dev.get("device_type") or "other", m["name"], s), 60)
+                        except Exception as e:
+                            m["optics_error"] = str(e)[:120]
+                            continue
+                        optics_collector._store(did, m["if_index"], parsed, cmd, raw)
+                        if parsed["ok"]:
+                            m["optics"] = {"lanes": parsed["lanes"], "rx_min": parsed["rx_min"], "at": time.time()}
+                        else:
+                            m["optics_error"] = "sem leitura de óptica (porta elétrica, sem DOM ou comando diferente)"
+                finally:
+                    await sess.close()
+            finally:
+                await cli.close()
+        except Exception as e:
+            out["errors"].append(f"CLI: {type(e).__name__}: {str(e)[:150]}")
+    elif need and not optics_mod.commands_for(dev.get("device_type"), s):
+        out["errors"].append("sem comando de óptica para esse tipo de equipamento (Configurações → Óptica)")
+    return out
+
+
 @api.post("/avail/ping-now")
 async def avail_ping_now(user: dict = Depends(get_current_user)):
     _avail_kick.set()
