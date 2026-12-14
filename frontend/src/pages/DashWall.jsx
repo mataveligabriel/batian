@@ -94,18 +94,23 @@ function Chart({ t, pts, hist, flaps, now, win, top, ticks, h, hstep }) {
   const covered = (ts) => segs.some(sg => ts >= sg[0][0] - 30 && ts <= sg[sg.length - 1][0] + 30);
   const hsegs = splitGaps((hist || []).filter(p => p[0] >= x0 && !covered(p[0])), Math.max(150, (hstep || 60) * 2.5));
   const line = (arr, k) => arr.filter(p => p[k] != null).map(p => `${X(p[0]).toFixed(1)},${Y(p[k]).toFixed(1)}`).join(" ");
-  const area = (arr) => (arr.length ? `${X(arr[0][0]).toFixed(1)},${H} ${line(arr, 1)} ${X(arr[arr.length - 1][0]).toFixed(1)},${H}` : "");
+  const area = (arr, k = 1) => {
+    const a = arr.filter(p => p[k] != null);
+    return a.length ? `${X(a[0][0]).toFixed(1)},${H} ${line(a, k)} ${X(a[a.length - 1][0]).toFixed(1)},${H}` : "";
+  };
   return (
     <svg viewBox={`0 0 ${W} ${H}`} preserveAspectRatio="none" className="w-full h-full block">
       {(ticks || []).slice(1, -1).map(v => <line key={v} x1={0} x2={W} y1={Y(v)} y2={Y(v)} stroke={t.grid} strokeWidth={1} vectorEffect="non-scaling-stroke" />)}
       {Array.from({ length: 11 }, (_, i) => <line key={i} x1={(W / 12) * (i + 1)} x2={(W / 12) * (i + 1)} y1={0} y2={H} stroke={t.grid} strokeWidth={1} vectorEffect="non-scaling-stroke" />)}
       {hsegs.filter(g => g.length > 1).map((hv, i) => <g key={`h${i}`}>
         <polygon points={area(hv)} fill={t.hist} fillOpacity={0.12} />
+        <polygon points={area(hv, 2)} fill={t.hist} fillOpacity={0.06} />
         <polyline points={line(hv, 1)} fill="none" stroke={t.hist} strokeWidth={1.2} strokeDasharray="3 2" vectorEffect="non-scaling-stroke" />
         <polyline points={line(hv, 2)} fill="none" stroke={t.hist} strokeWidth={1} strokeDasharray="1 2" vectorEffect="non-scaling-stroke" />
       </g>)}
       {segs.filter(g => g.length > 1).map((sg, i) => <g key={`f${i}`}>
         <polygon points={area(sg)} fill={t.in} fillOpacity={0.22} />
+        <polygon points={area(sg, 2)} fill={t.out} fillOpacity={0.14} />
         <polyline points={line(sg, 1)} fill="none" stroke={t.in} strokeWidth={1.4} vectorEffect="non-scaling-stroke" />
         <polyline points={line(sg, 2)} fill="none" stroke={t.out} strokeWidth={1.4} vectorEffect="non-scaling-stroke" />
       </g>)}

@@ -1918,3 +1918,5 @@ Em **Configurações → Automação e alertas → Grupos de alerta do Telegram*
 - A cada leitura da OLT, incidente de queda em massa aberto sem a queda estar aberta na PON (PON removida, evento perdido) é fechado.
 - Os que estão abertos hoje fecham na próxima leitura da OLT (até o intervalo de estado do GPON) — desde que a OLT esteja sendo lida (OLT com leitura parada não fecha: o painel avisa).
 - Painéis — bloco de incidentes com "fora no mapa de disponibilidade": agora entram também os **enlaces DOWN** (ligações com interface SNMP, porta DOWN e não desligada por shutdown), além dos equipamentos sem ping. Quando o bloco tem **mapas de disponibilidade escolhidos**, eles são o filtro do que está fora (o filtro de tags do bloco não esconde mais equipamento do mapa que não tem a tag).
+
+- Tela de gráficos: a saída (azul) agora tem área preenchida com transparência, como a entrada (verde), também na coleta normal.
