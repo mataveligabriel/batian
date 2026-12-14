@@ -20,6 +20,7 @@ WIDGETS = {
     "incidents": "Incidentes ativos",
     "devices": "Equipamentos (estado, latência e perda)",
     "traffic": "Gráfico de tráfego (de um dashboard)",
+    "dashboards": "Dashboards inteiros (todos os gráficos, como no Painel NOC)",
 }
 KPI_ITEMS = {
     "devices": "Equipamentos online", "incidents": "Problemas ativos", "onus": "ONUs online", "bng": "Assinantes PPPoE",
@@ -46,9 +47,15 @@ def clean_widget(w: dict) -> dict:
     if t == "kpis":
         opts["items"] = [i for i in (o.get("items") or ["devices", "incidents", "onus", "bng", "pons"]) if i in KPI_ITEMS][:8]
         if "traffic" in opts["items"]:
-            opts["traffic"] = {"dashboard_id": str((o.get("traffic") or {}).get("dashboard_id") or "")[:64],
-                               "widget_id": str((o.get("traffic") or {}).get("widget_id") or "")[:64],
-                               "label": str((o.get("traffic") or {}).get("label") or "Tráfego")[:40]}
+            # vários indicadores de tráfego (um por gráfico); o formato antigo (um só, em "traffic") continua valendo
+            raw = o.get("traffics") if isinstance(o.get("traffics"), list) else ([o["traffic"]] if o.get("traffic") else [])
+            tl = []
+            for t0 in raw[:12]:
+                t0 = t0 or {}
+                d, g = str(t0.get("dashboard_id") or "")[:64], str(t0.get("widget_id") or "")[:64]
+                if d and g:
+                    tl.append({"dashboard_id": d, "widget_id": g, "label": str(t0.get("label") or "").strip()[:40]})
+            opts["traffics"] = tl
     if t in ("incidents",):
         opts["sources"] = [str(s)[:20] for s in (o.get("sources") or [])][:20]        # vazio = todas
         opts["min_severity"] = o.get("min_severity") if o.get("min_severity") in ("info", "low", "medium", "high", "critical") else "info"
@@ -67,6 +74,16 @@ def clean_widget(w: dict) -> dict:
         opts["minutes"] = int(o.get("minutes") or 1440) if int(o.get("minutes") or 1440) in (60, 360, 1440, 10080) else 1440
         if not opts["dashboard_id"] or not opts["widget_id"]:
             raise PanelError("Escolha o dashboard e o gráfico de tráfego")
+    if t == "dashboards":
+        opts["dashboard_ids"] = _ids(o.get("dashboard_ids"), 20)
+        m = int(o.get("minutes") or 1440) if str(o.get("minutes") or "1440").isdigit() else 1440
+        opts["minutes"] = m if m in (60, 360, 1440, 10080) else 1440
+        try:
+            opts["cols"] = max(1, min(4, int(o.get("cols") or 0))) if o.get("cols") else 0     # 0 = automático
+        except (TypeError, ValueError):
+            opts["cols"] = 0
+        if not opts["dashboard_ids"]:
+            raise PanelError("Escolha ao menos um dashboard")
     if t in ("bng", "olts", "pons"):
         opts["only_alarms"] = bool(o.get("only_alarms"))
     if t == "pons":

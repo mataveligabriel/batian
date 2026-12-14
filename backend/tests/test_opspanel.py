@@ -27,3 +27,23 @@ def test_pon_cause():
     assert P.pon_cause({"offline": 10, "los": 8, "dying_gasp": 1})["kind"] == "fibra"
     assert P.pon_cause({"offline": 5, "los": 0, "dying_gasp": 5})["label"].startswith("Energia")
     assert P.pon_cause({"offline": 6, "los": 6, "mass_open": {"cause": {"kind": "energia"}}})["kind"] == "energia"
+
+
+def test_dashboards_block():
+    import opspanel as o
+    w = o.clean_widget({"type": "dashboards", "opts": {"dashboard_ids": ["d1", "d2"], "minutes": 360, "cols": 9}})
+    assert w["opts"] == {"dashboard_ids": ["d1", "d2"], "minutes": 360, "cols": 4}
+    try:
+        o.clean_widget({"type": "dashboards", "opts": {}})
+        assert False
+    except o.PanelError:
+        pass
+
+
+def test_kpi_many_traffics_and_legacy():
+    import opspanel as o
+    w = o.clean_widget({"type": "kpis", "opts": {"items": ["traffic"], "traffics": [{"dashboard_id": "d", "widget_id": "a", "label": "BGP CACHOEIRO"},
+                                                                               {"dashboard_id": "d", "widget_id": "b"}, {"dashboard_id": "", "widget_id": "x"}]}})
+    assert [t["widget_id"] for t in w["opts"]["traffics"]] == ["a", "b"]
+    old = o.clean_widget({"type": "kpis", "opts": {"items": ["traffic"], "traffic": {"dashboard_id": "d", "widget_id": "a", "label": "Tráfego"}}})
+    assert old["opts"]["traffics"] == [{"dashboard_id": "d", "widget_id": "a", "label": "Tráfego"}]

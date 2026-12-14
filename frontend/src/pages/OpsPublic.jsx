@@ -26,11 +26,12 @@ export default function OpsPublic({ token }) {
     return () => { alive = false; clearTimeout(t); };
   }, [token]);
   const fetcher = (wid, m) => get(`${token}/traffic/${wid}`, { minutes: m }).then(d => ({ data: d }));
+  const dashFetcher = (wid, did, gid, m) => get(`${token}/dash/${wid}/${did}/${gid}`, { minutes: m }).then(d => ({ data: d }));
   if (!data) return <div className="min-h-screen bg-canvas grid place-items-center text-slate-400">{err || "Carregando…"}</div>;
   return (
     <div className="min-h-screen bg-canvas p-4 md:p-6 space-y-4" data-testid="ops-public">
       <OpsHeader panel={data.panel} at={data.at}>{err && <span className="text-xs text-amber-300">sem conexão: mostrando a última leitura</span>}</OpsHeader>
-      <OpsGrid data={data} fetcher={fetcher} />
+      <OpsGrid data={data} fetcher={fetcher} dashFetcher={dashFetcher} isPublic />
     </div>
   );
 }

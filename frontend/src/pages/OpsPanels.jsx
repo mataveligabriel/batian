@@ -40,6 +40,20 @@ function TrafficPick({ value, onChange }) {
   );
 }
 
+function DashPick({ value, onChange }) {
+  const [dashes, setDashes] = useState([]);
+  useEffect(() => { api.get("/dashboards").then(r => setDashes(r.data || [])).catch(() => {}); }, []);
+  return (
+    <div><label className={lbl}>Dashboards (todos os gráficos de cada um, na ordem escolhida)</label>
+      <div className="flex flex-wrap gap-1 max-h-40 overflow-y-auto">{dashes.map(d => {
+        const on = (value || []).includes(d.id);
+        return <button key={d.id} type="button" onClick={() => onChange(on ? value.filter(x => x !== d.id) : [...(value || []), d.id])}
+          className={`text-xs px-2 py-1 rounded border ${on ? "border-brand/60 text-brand-soft bg-brand/10" : "border-line text-slate-400"}`}>
+          {on ? `${value.indexOf(d.id) + 1}. ` : ""}{d.group ? `${d.group} · ` : ""}{d.name} <span className="opacity-60">{(d.widgets || []).length || d.widgets_count || ""}</span></button>;
+      })}{!dashes.length && <span className="text-xs text-slate-500">Nenhum dashboard criado ainda.</span>}</div>
+    </div>);
+}
+
 function AvailMaps({ value, onChange }) {
   const [maps, setMaps] = useState([]);
   useEffect(() => { api.get("/avail/maps").then(r => setMaps(r.data.maps || [])).catch(() => {}); }, []);
@@ -127,8 +141,21 @@ function WidgetEditor({ w, meta, onChange, onUp, onDown, onDel, panelTag, devTag
       </div>
       {w.type === "kpis" && <>
         <Chips options={Object.entries(meta.kpi_items)} value={o.items || []} onChange={v => set("items", v)} />
-        {(o.items || []).includes("traffic") && <div className="grid gap-2 sm:grid-cols-[1fr_12rem]"><TrafficPick value={o.traffic || {}} onChange={v => set("traffic", v)} />
-          <div><label className={lbl}>Nome no indicador</label><Input value={o.traffic?.label || ""} onChange={e => set("traffic", { ...(o.traffic || {}), label: e.target.value })} placeholder="Download de trânsito" className="bg-sunken border-line h-9" /></div></div>}
+        {(o.items || []).includes("traffic") && (() => {
+          const list = o.traffics || (o.traffic?.dashboard_id ? [o.traffic] : []);
+          const setL = (l) => onChange({ ...w, opts: { ...o, traffics: l, traffic: undefined } });
+          return (
+            <div className="space-y-2 rounded-lg border border-line/70 p-2">
+              <div className="text-xs text-slate-300">Indicadores de tráfego — um número grande para cada gráfico (download e upload atuais)</div>
+              {list.map((t, k) => (
+                <div key={k} className="grid gap-2 sm:grid-cols-[1fr_12rem_auto] items-end">
+                  <TrafficPick value={t} onChange={v => setL(list.map((x, j2) => (j2 === k ? { ...x, ...v } : x)))} />
+                  <div><label className={lbl}>Nome no indicador</label><Input value={t.label || ""} onChange={e => setL(list.map((x, j2) => (j2 === k ? { ...x, label: e.target.value } : x)))} placeholder="usa o nome do gráfico" className="bg-sunken border-line h-9" /></div>
+                  <Button type="button" size="sm" variant="ghost" className="h-9 text-slate-400 hover:text-red-300" onClick={() => setL(list.filter((_, j2) => j2 !== k))} title="Tirar"><Trash2 className="w-4 h-4" /></Button>
+                </div>))}
+              <Button type="button" size="sm" variant="outline" className="h-8 border-line" onClick={() => setL([...list, { dashboard_id: list[list.length - 1]?.dashboard_id || "", widget_id: "", label: "" }])}><Plus className="w-3.5 h-3.5 mr-1" />Adicionar gráfico</Button>
+            </div>);
+        })()}
         {(o.items || []).includes("avail_down") && <AvailMaps value={o.avail_maps} onChange={v => set("avail_maps", v)} />}
       </>}
       {w.type === "incidents" && <>
@@ -151,6 +178,14 @@ function WidgetEditor({ w, meta, onChange, onUp, onDown, onDel, panelTag, devTag
       {w.type === "traffic" && <div className="grid gap-2 sm:grid-cols-[1fr_10rem]"><TrafficPick value={o} onChange={v => onChange({ ...w, opts: { ...o, ...v } })} />
         <div><label className={lbl}>Período</label><select value={o.minutes || 1440} onChange={e => set("minutes", Number(e.target.value))} className={`${sel} w-full`}>
           {[[60, "1 hora"], [360, "6 horas"], [1440, "24 horas"], [10080, "7 dias"]].map(([v, l]) => <option key={v} value={v}>{l}</option>)}</select></div></div>}
+      {w.type === "dashboards" && <div className="space-y-2"><DashPick value={o.dashboard_ids || []} onChange={v => set("dashboard_ids", v)} />
+        <div className="flex flex-wrap gap-3">
+          <div><label className={lbl}>Período</label><select value={o.minutes || 1440} onChange={e => set("minutes", Number(e.target.value))} className={sel}>
+            {[[60, "1 hora"], [360, "6 horas"], [1440, "24 horas"], [10080, "7 dias"]].map(([v, l]) => <option key={v} value={v}>{l}</option>)}</select></div>
+          <div><label className={lbl}>Gráficos por linha</label><select value={o.cols || 0} onChange={e => set("cols", Number(e.target.value))} className={sel}>
+            {[[0, "automático"], [1, "1"], [2, "2"], [3, "3"], [4, "4"]].map(([v, l]) => <option key={v} value={v}>{l}</option>)}</select></div>
+        </div>
+        <p className="text-[11px] text-slate-500">Dica: deixe este bloco com largura inteira (12) para caber vários gráficos por linha.</p></div>}
       {["bng", "olts", "pons"].includes(w.type) && <label className="flex items-center gap-2 text-sm text-slate-300"><Switch checked={!!o.only_alarms} onCheckedChange={v => set("only_alarms", v)} />Mostrar só o que está com problema</label>}
       {w.type === "pons" && <div className="flex items-center gap-2 text-sm text-slate-300"><span>Mostrar só quedas das últimas</span>
         <Input type="number" min={1} max={720} value={o.max_hours || 72} onChange={e => set("max_hours", Number(e.target.value) || 72)} className="bg-sunken border-line h-8 w-20" /><span>horas (ONU fora há mais tempo não aparece)</span></div>}
@@ -226,6 +261,7 @@ export default function OpsPanels() {
   };
   const mv = (i, d) => { const ws = [...draft.widgets]; const j = i + d; if (j < 0 || j >= ws.length) return; [ws[i], ws[j]] = [ws[j], ws[i]]; setDraft({ ...draft, widgets: ws }); };
   const fetcher = (wid, m) => api.get(`/ops-panels/${cur.id}/traffic/${wid}`, { params: { minutes: m } });
+  const dashFetcher = (wid, did, gid, m) => api.get(`/ops-panels/${cur.id}/dash/${wid}/${did}/${gid}`, { params: { minutes: m } });
   if (!meta) return <div className="p-6"><Loader2 className="w-5 h-5 animate-spin text-slate-400" /></div>;
   return (
     <div className="p-4 md:p-6 flex-1 overflow-y-auto space-y-4" data-testid="ops-panels-page">
@@ -264,7 +300,7 @@ export default function OpsPanels() {
           onUp={() => mv(i, -1)} onDown={() => mv(i, 1)} onDel={() => setDraft({ ...draft, widgets: draft.widgets.filter((_, j) => j !== i) })} />)}
         <div className="flex flex-wrap items-center gap-2">
           <span className="text-sm text-slate-400">Colocar bloco:</span>
-          {Object.entries(meta.widgets).map(([k, l]) => <Button key={k} size="sm" variant="outline" onClick={() => setDraft({ ...draft, widgets: [...draft.widgets, { id: rid(), type: k, title: "", w: k === "kpis" ? 12 : 6, opts: k === "kpis" ? { items: ["devices", "incidents", "onus", "bng", "pons"] } : {} }] })}><Plus className="w-3.5 h-3.5 mr-1" />{l}</Button>)}
+          {Object.entries(meta.widgets).map(([k, l]) => <Button key={k} size="sm" variant="outline" onClick={() => setDraft({ ...draft, widgets: [...draft.widgets, { id: rid(), type: k, title: "", w: k === "kpis" || k === "dashboards" ? 12 : 6, opts: k === "kpis" ? { items: ["devices", "incidents", "onus", "bng", "pons"] } : {} }] })}><Plus className="w-3.5 h-3.5 mr-1" />{l}</Button>)}
         </div>
         <div className="flex gap-2 pt-2">
           <Button variant="ghost" className="text-red-400" onClick={del}><Trash2 className="w-4 h-4 mr-1.5" />Excluir painel</Button>
@@ -275,7 +311,7 @@ export default function OpsPanels() {
         <Share p={cur} onChange={(np) => { setCur(np); setMeta(m => ({ ...m, panels: m.panels.map(x => (x.id === np.id ? np : x)) })); }} />
         <div ref={boxRef} className="space-y-4 bg-canvas [&:fullscreen]:p-6 [&:fullscreen]:overflow-y-auto">
           <OpsHeader panel={cur} at={data?.at} />
-          {data ? <OpsGrid data={data} fetcher={fetcher} /> : <div className="py-16 text-center"><Loader2 className="w-6 h-6 animate-spin text-slate-400 mx-auto" /></div>}
+          {data ? <OpsGrid data={data} fetcher={fetcher} dashFetcher={dashFetcher} /> : <div className="py-16 text-center"><Loader2 className="w-6 h-6 animate-spin text-slate-400 mx-auto" /></div>}
         </div>
       </>}
     </div>
