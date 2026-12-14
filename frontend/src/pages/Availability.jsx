@@ -3,6 +3,7 @@ import { useNavigate, useSearchParams } from "react-router-dom";
 import { useAuth } from "@/context/AuthContext";
 import { api, formatApiError } from "@/lib/api";
 import { fmtSpeed } from "@/lib/netfmt";
+import LinkLive from "@/components/LinkLive";
 import { InterfacePicker } from "@/components/maps/InterfacePicker";
 import { tvHtml } from "@/components/maps/TvShares";
 import { Button } from "@/components/ui/button";
@@ -730,46 +731,6 @@ function IgnoreBox({ deviceId, live, canEdit, onDone }) {
   );
 }
 
-// tráfego agora e sinal RX de cada porta física da interface da ligação (membros do LAG, se for Eth-Trunk/ae)
-const rxColor = (v) => (v == null ? C.dim : v <= -25 ? C.down : v <= -20 ? C.warn : C.up);
-function LinkLive({ snmp }) {
-  const [d, setD] = useState(null);
-  const [busy, setBusy] = useState(false);
-  const load = useCallback(async () => {
-    setBusy(true);
-    try { setD((await api.post("/avail/link-detail", { device_id: snmp.device_id, if_index: snmp.if_index, if_name: snmp.if_name })).data); }
-    catch (e) { setD({ errors: [formatApiError(e)], members: [] }); } finally { setBusy(false); }
-  }, [snmp.device_id, snmp.if_index, snmp.if_name]);
-  useEffect(() => { setD(null); load(); }, [load]);
-  const use = d && d.speed_mbps ? Math.round(100 * Math.max(d.in_bps || 0, d.out_bps || 0) / (d.speed_mbps * 1e6)) : null;
-  return (
-    <div className="rounded-md p-2.5 space-y-2 border border-line" data-testid="av-link-live">
-      <div className="flex items-center gap-2"><span className="text-xs font-semibold text-slate-200">Agora</span>
-        {busy && <span className="text-[11px]" style={{ color: C.dim }}>lendo tráfego e sinal…</span>}
-        <button onClick={load} disabled={busy} className="ml-auto text-[11px] text-brand-soft hover:underline disabled:opacity-50">ler de novo</button></div>
-      {d && (d.in_bps != null || d.out_bps != null) && <div className="grid grid-cols-2 gap-2">
-        <div><div className="text-[10px]" style={{ color: C.dim }}>↓ entrada</div><div className="font-mono text-sm text-slate-100">{fmtBps(d.in_bps)}</div></div>
-        <div><div className="text-[10px]" style={{ color: C.dim }}>↑ saída</div><div className="font-mono text-sm text-slate-100">{fmtBps(d.out_bps)}</div></div>
-        {use != null && <div className="col-span-2 text-[11px]" style={{ color: C.dim }}>uso {use}% de {fmtSpeed(d.speed_mbps)}{d.lag ? ` (${d.members.filter(m => m.oper === "up").length} de ${d.members.length} membros no ar)` : ""}</div>}
-      </div>}
-      {d?.members?.length > 0 && <div className="space-y-1.5">
-        {d.members.map(m => {
-          const lanes = m.optics?.lanes || [];
-          return (
-            <div key={m.if_index} className="rounded border border-line/70 px-2 py-1.5 text-xs">
-              <div className="flex items-center gap-2"><span className="font-mono text-slate-100 truncate">{m.name}</span>
-                <span className="ml-auto text-[10px]" style={{ color: m.oper === "up" ? C.up : m.oper === "down" ? C.down : C.dim }}>{m.oper === "up" ? "UP" : m.oper === "down" ? "DOWN" : ""}{m.speed_mbps ? ` · ${fmtSpeed(m.speed_mbps)}` : ""}</span></div>
-              {d.lag && <div className="font-mono text-[11px] text-slate-400">↓ {fmtBps(m.in_bps)} · ↑ {fmtBps(m.out_bps)}</div>}
-              {lanes.length > 0 ? <div className="flex flex-wrap gap-x-3 gap-y-0.5 mt-0.5 font-mono text-[11px]">
-                {lanes.map((ln, k) => <span key={k}>{lanes.length > 1 ? `L${k + 1} ` : ""}RX <b style={{ color: rxColor(ln.rx) }}>{ln.rx != null ? `${ln.rx} dBm` : "—"}</b>{ln.tx != null ? <span className="text-slate-500"> · TX {ln.tx}</span> : null}</span>)}
-              </div> : m.optics_error ? <div className="text-[11px]" style={{ color: C.dim }}>{m.optics_error}</div> : null}
-            </div>);
-        })}
-      </div>}
-      {(d?.errors || []).map((e, i) => <div key={i} className="text-[11px]" style={{ color: C.warn }}>{e}</div>)}
-    </div>);
-}
-
 // ------------------------------------------------------------------ painel da ligação (rota)
 function LinkPanel({ link, map, live, devices, names, editing, onChange }) {
   const nodeName = (id) => { const n = map.nodes.find(x => x.id === id); return n ? n.label || names[n.device_id] || names[n.map_id] || "?" : "?"; };
@@ -804,7 +765,8 @@ function LinkPanel({ link, map, live, devices, names, editing, onChange }) {
           {!live && <div className="text-[11px]" style={{ color: C.dim }}>Salve o mapa: a interface é lida no próximo ciclo.</div>}
         </div>
       ) : null}
-      {link.snmp && !editing && <LinkLive snmp={link.snmp} />}
+      {link.snmp && !editing && <LinkLive C={C} key={link.id}
+        fetcher={(fresh) => api.post("/avail/link-detail", { device_id: link.snmp.device_id, if_index: link.snmp.if_index, if_name: link.snmp.if_name, fresh })} />}
       {link.snmp ? null : <div className="text-xs" style={{ color: C.dim }}>Sem interface escolhida: a cor segue o ping dos dois lados. Escolha uma interface para a linha mostrar UP/DOWN e a capacidade.</div>}
       {editing && <>
         <div className="space-y-1">

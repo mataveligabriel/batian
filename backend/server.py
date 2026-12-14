@@ -284,6 +284,7 @@ async def startup():
     _bg_tasks.append(asyncio.create_task(_bng_stats_loop()))
     _bg_tasks.append(asyncio.create_task(_bb_loop()))
     _bg_tasks.append(asyncio.create_task(_login_index_loop()))
+    _bg_tasks.append(asyncio.create_task(_wall_loop()))
     _bg_tasks.append(asyncio.create_task(_siem_loop()))
     _bg_tasks.append(asyncio.create_task(_ti_loop()))
     _bg_tasks.append(asyncio.create_task(_cert_loop()))
@@ -7169,6 +7170,26 @@ async def avail_link_detail(body: dict, user: dict = Depends(get_current_user)):
                  for n in (m.get("nodes") or []) + (m.get("links") or []) for l in [n])
         if not ok:
             raise HTTPException(404, "Interface não encontrada")
+    return await _avail_link_read(dev, idx, body.get("if_name") or "", bool(body.get("no_optics")), bool(body.get("fresh")))
+
+
+_link_read_cache: Dict[tuple, tuple] = {}
+
+
+async def _avail_link_read(dev: dict, idx: int, if_name: str = "", no_optics: bool = False, fresh: bool = False) -> dict:
+    """Tráfego agora + sinal RX/TX das portas físicas de uma interface (membros do LAG). Guarda 30 s (telão/link público)."""
+    ck = (dev["id"], idx, no_optics)
+    hit = _link_read_cache.get(ck)
+    if hit and time.time() - hit[0] < 30 and not fresh:
+        return hit[1]
+    out = await _avail_link_read_now(dev, idx, if_name, no_optics)
+    _link_read_cache[ck] = (time.time(), out)
+    return out
+
+
+async def _avail_link_read_now(dev: dict, idx: int, if_name: str, no_optics: bool) -> dict:
+    did = dev["id"]
+    body = {"if_name": if_name, "no_optics": no_optics}
     cache = await db.device_ifaces.find_one({"device_id": did}, {"_id": 0}) or {}
     ifs = {int(i["index"]): i for i in cache.get("interfaces") or [] if i.get("index") is not None}
     out = {"device": dev["name"], "if_index": idx, "if_name": (ifs.get(idx) or {}).get("name") or body.get("if_name") or f"if{idx}",
@@ -7466,6 +7487,23 @@ async def avs_public(token: str, request: Request):
 async def avs_public_tts(token: str, text: str, request: Request, voice: str = "faber", rate: float = 1.0):
     await _avs_share(token, request)
     return await _tts_response(text[:240], voice, rate)
+
+
+@api.get("/public/avail/{token}/link/{map_id}/{link_id}")
+async def avs_public_link(token: str, map_id: str, link_id: str, request: Request):
+    """Link público do mapa: tráfego agora e sinal RX da interface da ligação clicada."""
+    d, maps, allowed = await _avs_share(token, request)
+    if map_id not in allowed:
+        raise HTTPException(status_code=404, detail="Mapa não faz parte deste link")
+    L = next((l for l in maps[map_id].get("links") or [] if l["id"] == link_id), None)
+    if not L or not L.get("snmp") or not L["snmp"].get("device_id"):
+        raise HTTPException(status_code=404, detail="Ligação sem interface")
+    dev = await db.devices.find_one({"id": L["snmp"]["device_id"]}, {"_id": 0})
+    if not dev:
+        raise HTTPException(status_code=404, detail="Equipamento não encontrado")
+    out = await _avail_link_read(dev, int(L["snmp"]["if_index"]), L["snmp"].get("if_name") or "")
+    out.pop("device", None) if not d.get("show_hosts") else None
+    return out
 
 
 @api.get("/public/avail/{token}/live/{map_id}")
@@ -7774,6 +7812,160 @@ async def _dash_for(user: dict, dash_id: str) -> dict:
     if not d:
         raise HTTPException(status_code=404, detail="Dashboard não encontrado")
     return d
+
+
+# ---------- Tela de gráficos (estilo PRTG): coleta de 10 s das interfaces dos dashboards abertos ----------
+import wallmod
+_wall = wallmod.Store()
+
+
+async def _wall_loop():
+    await asyncio.sleep(20)
+    while True:
+        t0 = time.monotonic()
+        try:
+            ids = _wall.watched()
+            if ids:
+                want: Dict[str, set] = {}
+                async for d in db.dashboards.find({"id": {"$in": ids}}, {"_id": 0, "widgets": 1}):
+                    for dev, idxs in wallmod.targets(d.get("widgets") or []).items():
+                        want.setdefault(dev, set()).update(idxs)
+                devs = {d["id"]: d async for d in db.devices.find({"id": {"$in": list(want)}}, {"_id": 0})}
+                settings = await monitoring.get_settings(db)
+                sem = asyncio.Semaphore(16)
+
+                async def one(did, idxs):
+                    dev = devs.get(did)
+                    if not dev:
+                        return
+                    async with sem:
+                        try:
+                            client = await _snmp_client(dev, settings)
+                            oids = []
+                            for i in idxs:
+                                oids += [f"{snmp_service.IF_HC_IN}.{i}", f"{snmp_service.IF_HC_OUT}.{i}", f"{snmp_service.IF_OPER}.{i}", f"{bbmod.IF_LAST_CHANGE}.{i}"]
+                            v = await asyncio.wait_for(client.get(oids), timeout=8)
+                            _wall.errors.pop(did, None)
+                        except Exception as e:
+                            _wall.errors[did] = f"{type(e).__name__}: {str(e)[:120]}"
+                            return
+                    t = time.time()
+                    for i in idxs:
+                        op = v.get(f"{snmp_service.IF_OPER}.{i}")
+                        _wall.feed(did, i, t, v.get(f"{snmp_service.IF_HC_IN}.{i}"), v.get(f"{snmp_service.IF_HC_OUT}.{i}"),
+                                   {1: "up", 2: "down"}.get(op, "unknown") if isinstance(op, int) else None, v.get(f"{bbmod.IF_LAST_CHANGE}.{i}"))
+                await asyncio.gather(*[one(d, i) for d, i in want.items()])
+        except Exception as e:
+            logger.warning(f"tela de gráficos: {e}")
+        await asyncio.sleep(max(1.0, wallmod.INTERVAL - (time.monotonic() - t0)))
+
+
+def _wall_out(d: dict) -> dict:
+    ids = [w["id"] for w in d.get("widgets") or []]
+    return {"id": d["id"], "name": d["name"], "group": d.get("group") or "Geral", "wall": wallmod.clean_wall({}, ids, d.get("wall") or {}),
+            "widgets": [{k: w.get(k) for k in ("id", "type", "title", "if_name", "device_id", "if_index", "capacity_mbps")} |
+                        {"sources": len(w.get("sources") or [])} for w in d.get("widgets") or []]}
+
+
+async def _wall_data(d: dict, since: float, hist: bool) -> dict:
+    """Pontos de 10 s desde `since` de cada gráfico (+ histórico de 1 min para encher a tela na 1ª carga) e os flaps."""
+    _wall.touch(d["id"])
+    wall = wallmod.clean_wall({}, [w["id"] for w in d.get("widgets") or []], d.get("wall") or {})
+    win = wall["window_min"] * 60
+    now = time.time()
+    names = {x["id"]: x["name"] async for x in db.devices.find({"id": {"$in": list(wallmod.targets(d.get("widgets") or []))}},
+                                                               {"_id": 0, "id": 1, "name": 1})}
+    tiles = {}
+    for w in d.get("widgets") or []:
+        if w.get("type") == "aggregate":
+            srcs = [{"device_id": s["device_id"], "if_index": int(s["if_index"]), "invert": s.get("invert")} for s in w.get("sources") or []]
+        elif w.get("device_id") and w.get("if_index") is not None:
+            srcs = [{"device_id": w["device_id"], "if_index": int(w["if_index"])}]
+        else:
+            continue
+        pts = _wall.agg(srcs, max(since, now - win)) if len(srcs) > 1 or srcs[0].get("invert") else \
+            _wall.series(srcs[0]["device_id"], srcs[0]["if_index"], max(since, now - win))
+        keys = [(s["device_id"], s["if_index"]) for s in srcs]
+        t = {"pts": pts, "flaps": _wall.flaps_of(keys, max(since, now - win)),
+             "oper": "down" if any(_wall.oper.get(k) == "down" for k in keys) else "up" if any(_wall.oper.get(k) == "up" for k in keys) else None,
+             "sub": f"soma de {len(srcs)} interfaces" if w.get("type") == "aggregate" else f"{names.get(w.get('device_id'), '?')} · {w.get('if_name') or ''}",
+             "error": next((_wall.errors[s["device_id"]] for s in srcs if s["device_id"] in _wall.errors), None)}
+        if hist:
+            # minuto a minuto do coletor normal, para a tela não abrir vazia
+            cut = datetime.now(timezone.utc) - timedelta(seconds=win)
+            acc: Dict[int, list] = {}
+            for s in srcs:
+                async for r in db.if_samples.find({"device_id": s["device_id"], "if_index": s["if_index"], "ts": {"$gt": cut}},
+                                                  {"_id": 0, "ts": 1, "in_bps": 1, "out_bps": 1}).sort("ts", 1):
+                    ts = r["ts"] if isinstance(r["ts"], datetime) else datetime.fromisoformat(str(r["ts"]))
+                    if ts.tzinfo is None:
+                        ts = ts.replace(tzinfo=timezone.utc)
+                    k0 = int(ts.timestamp()) // 60 * 60
+                    vi, vo = r.get("in_bps"), r.get("out_bps")
+                    if s.get("invert"):
+                        vi, vo = vo, vi
+                    b = acc.setdefault(k0, [0, 0])
+                    b[0] += vi or 0
+                    b[1] += vo or 0
+            t["hist"] = [(k0, v[0], v[1]) for k0, v in sorted(acc.items())]
+        tiles[w["id"]] = t
+    return {"now": now, "interval": wallmod.INTERVAL, "tiles": tiles}
+
+
+@api.get("/dashboards/{dash_id}/wall")
+async def dash_wall(dash_id: str, user: dict = Depends(get_current_user)):
+    d = await _dash_for(user, dash_id)
+    out = _wall_out(d)
+    sh = d.get("wall_share") or {}
+    out["share"] = {"enabled": bool(sh.get("enabled")), "token": sh.get("token") if not _is_viewer(user) else None}
+    return out
+
+
+@api.put("/dashboards/{dash_id}/wall")
+async def dash_wall_put(dash_id: str, body: dict, user: dict = Depends(get_current_user)):
+    _no_viewer(user)
+    d = await _dash_for(user, dash_id)
+    wall = wallmod.clean_wall(body, [w["id"] for w in d.get("widgets") or []], d.get("wall") or {})
+    await db.dashboards.update_one({"id": dash_id}, {"$set": {"wall": wall}})
+    return {**_wall_out({**d, "wall": wall})}
+
+
+@api.get("/dashboards/{dash_id}/wall-data")
+async def dash_wall_data(dash_id: str, since: float = 0, hist: bool = False, user: dict = Depends(get_current_user)):
+    return await _wall_data(await _dash_for(user, dash_id), since, hist)
+
+
+@api.post("/dashboards/{dash_id}/wall/share")
+async def dash_wall_share(dash_id: str, body: dict, user: dict = Depends(get_current_user)):
+    """Link sem login da tela de gráficos (TV/NOC). Novo link invalida o anterior."""
+    _no_viewer(user)
+    d = await _dash_for(user, dash_id)
+    sh = dict(d.get("wall_share") or {})
+    if body.get("new_link") or not sh.get("token"):
+        sh["token"] = secrets.token_urlsafe(24)
+    if "enabled" in body:
+        sh["enabled"] = bool(body["enabled"])
+    await db.dashboards.update_one({"id": dash_id}, {"$set": {"wall_share": sh}})
+    return {"enabled": bool(sh.get("enabled")), "token": sh["token"]}
+
+
+async def _wall_public(token: str) -> dict:
+    if not token or len(token) < 20 or len(token) > 100:
+        raise HTTPException(404, "Link inválido")
+    d = await db.dashboards.find_one({"wall_share.token": token, "wall_share.enabled": True}, {"_id": 0})
+    if not d:
+        raise HTTPException(404, "Link da tela de gráficos inválido ou desativado")
+    return d
+
+
+@api.get("/public/wall/{token}")
+async def wall_public(token: str):
+    return _wall_out(await _wall_public(token))
+
+
+@api.get("/public/wall/{token}/data")
+async def wall_public_data(token: str, since: float = 0, hist: bool = False):
+    return await _wall_data(await _wall_public(token), since, hist)
 
 
 @api.get("/dashboards")

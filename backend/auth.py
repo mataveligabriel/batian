@@ -70,7 +70,7 @@ VIEWER_ALLOW = [
     ("GET", r"/api/stats"),
     ("GET", r"/api/devices"),
     ("GET", r"/api/maps"), ("GET", r"/api/maps/[\w-]+"), ("GET", r"/api/maps/[\w-]+/live"),
-    ("GET", r"/api/dashboards"), ("GET", r"/api/dashboards/[\w-]+"),
+    ("GET", r"/api/dashboards"), ("GET", r"/api/dashboards/[\w-]+"), ("GET", r"/api/dashboards/[\w-]+/(wall|wall-data)"),
     ("GET", r"/api/monitor/series"), ("POST", r"/api/monitor/series-multi"), ("GET", r"/api/optics/series"),
     ("GET", r"/api/noc/layout"), ("PUT", r"/api/noc/layout"),
     ("GET", r"/api/push/public-key"), ("POST", r"/api/push/subscribe"), ("POST", r"/api/push/unsubscribe"),

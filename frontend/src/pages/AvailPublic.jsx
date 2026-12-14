@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { MapCanvasAvail, AlarmPanel, MobileAlarms, C as C0, effectiveStyle, paletteOf, ignoredTxt } from "@/pages/Availability";
+import LinkLive from "@/components/LinkLive";
 import { useVoiceAlerts, effectiveVoice, stopAlerts, primeAudio, useAutoUnlock, setTtsSource } from "@/lib/voiceAlert";
 
 // Link sem login do mapa de disponibilidade: /disp/<token>. Só lê /api/public/avail da própria origem.
@@ -142,7 +143,7 @@ export default function AvailPublic({ token }) {
             Este aparelho não tem voz de leitura: vai tocar só os bipes de alerta.</div>
         )}
         {(sl || sLink) && (
-          <div className="absolute top-3 right-3 w-64 rounded-lg p-3 text-sm space-y-1 shadow-2xl" style={{ background: `${C.panel}f2`, border: `1px solid ${C.line}` }}>
+          <div className="absolute top-3 right-3 w-72 max-h-[85%] overflow-y-auto rounded-lg p-3 text-sm space-y-1 shadow-2xl" style={{ background: `${C.panel}f2`, border: `1px solid ${C.line}` }}>
             <button onClick={() => setSel(null)} className="float-right" style={{ color: C.dim }} aria-label="Fechar">×</button>
             {sl && selNode.kind === "device" && <>
               <div className="font-semibold">{sl.name}</div>{sl.host && <div className="font-mono text-xs" style={{ color: C.dim }}>{sl.host}</div>}
@@ -157,6 +158,7 @@ export default function AvailPublic({ token }) {
             {sLink && <>
               <div className="font-semibold">{sLink.device_name} · <span className="font-mono">{sLink.if_name}</span></div>
               <div style={{ color: sLink.state === "up" ? C.up : sLink.state === "down" ? C.down : C.dim }}>{sLink.state === "up" ? "UP" : sLink.state === "down" ? "DOWN" : "sem leitura"}{sLink.speed_mbps ? ` · ${sLink.speed_mbps >= 1000 ? `${sLink.speed_mbps / 1000}G` : `${sLink.speed_mbps}M`}` : ""}</div>
+              <LinkLive C={C} key={sel.link} fetcher={() => get(`${token}/link/${mapId}/${sel.link}`).then(x => ({ data: x }))} />
             </>}
           </div>
         )}

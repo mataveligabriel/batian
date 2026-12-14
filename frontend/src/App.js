@@ -19,6 +19,7 @@ import PublicLookingGlass from "@/pages/PublicLookingGlass";
 import TvMaps from "@/pages/TvMaps";
 import AvailPublic from "@/pages/AvailPublic";
 import OpsPublic from "@/pages/OpsPublic";
+import DashWall from "@/pages/DashWall";
 import OpsPanels from "@/pages/OpsPanels";
 import Rpki from "@/pages/Rpki";
 import Rdp from "@/pages/Rdp";
@@ -83,6 +84,8 @@ function App() {
   if (disp) return <AvailPublic token={disp[1]} />;
   const ops = window.location.pathname.match(/^\/ops\/([\w-]{20,100})\/?$/);   // painel de operação sem login
   if (ops) return <OpsPublic token={ops[1]} />;
+  const wall = window.location.pathname.match(/^\/wall\/([\w-]{20,100})\/?$/);   // tela de gráficos sem login
+  if (wall) return <DashWall token={wall[1]} />;
   return (
     <AuthProvider>
       <BrowserRouter>
@@ -90,6 +93,7 @@ function App() {
           <Route path="/" element={<RootRedirect />} />
           <Route path="/login" element={<Login />} />
           <Route path="/sla/report" element={<ProtectedRoute><SlaReport /></ProtectedRoute>} />
+          <Route path="/wall/d/:id" element={<ProtectedRoute><DashWall /></ProtectedRoute>} />
           <Route element={<ProtectedShell />}>
             <Route path="/dashboard" element={<Dashboard />} />
             <Route path="/incidents" element={<Incidents />} />

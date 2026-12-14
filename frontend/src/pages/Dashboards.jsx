@@ -386,6 +386,7 @@ export default function Dashboards() {
                     <Button size="sm" variant="outline" onClick={() => toggleFs(() => setPrefs({ dashFocus: true }))} className={`${tb} hidden md:inline-flex`} title={isFs ? "Sair da tela cheia" : "Tela cheia"} data-testid="dash-fullscreen">
                       {isFs ? <Minimize className="w-3.5 h-3.5" /> : <Maximize className="w-3.5 h-3.5" />}
                     </Button>
+                    <Button size="sm" variant="outline" onClick={() => window.open(`/wall/d/${current.id}`, "_blank")} className={tb} title="Tela de gráficos em grade (estilo PRTG), coleta a cada 10 s" data-testid="dash-wall-open"><Columns2 className="w-3.5 h-3.5 md:mr-1.5" /><span className="hidden md:inline">Tela de gráficos</span></Button>
                     <div className={`ml-auto flex gap-2 ${readOnly ? "hidden" : ""}`}>
                       <Button size="sm" variant="outline" onClick={() => setSendOpen(true)} className={`${tb} hidden md:inline-flex`} data-testid="dash-send" title="Enviar este dashboard (com os equipamentos) para outro usuário"><Send className="w-3.5 h-3.5 mr-1.5" /> Enviar</Button>
                       <Button size="sm" variant="outline" onClick={() => { setDraft(JSON.parse(JSON.stringify(current))); setEditing(true); }} className={tb} data-testid="dash-edit"><Pencil className="w-3.5 h-3.5 md:mr-1.5" /><span className="hidden md:inline">Editar</span></Button>

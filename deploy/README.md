@@ -1897,3 +1897,10 @@ Em **Configurações → Automação e alertas → Grupos de alerta do Telegram*
 
 - Ao clicar numa ligação com interface escolhida, o painel lê **agora**: tráfego (duas leituras SNMP com 3 s de intervalo), uso da capacidade e, se for Eth-Trunk/ae, cada membro (UP/DOWN, velocidade, tráfego). Para cada porta física, o **sinal óptico RX/TX** (por lane) pela CLI — os mesmos comandos de Configurações → Óptica; se a leitura do coletor tiver menos de 10 min, usa ela. Cores: RX ≤ −20 dBm amarelo, ≤ −25 dBm vermelho. "ler de novo" refaz a leitura.
 - O sinal é o da ponta da interface escolhida na ligação (o RX que esse equipamento recebe).
+
+## 114. Tela de gráficos (estilo PRTG) dos dashboards
+
+- Dashboards → **Tela de gráficos** (abre em outra aba, `/wall/d/<id>`): todos os gráficos de tráfego do dashboard em grade, fundo escuro, **coleta de 10 s** (contadores SNMP direto, só das interfaces dos dashboards abertos na tela — para de ler 3 min depois que ninguém está olhando). Cada gráfico: entrada (verde, área) e saída (azul), "Máx" da janela, valor atual no canto, e **flaps** marcados com traço vermelho (ifOperStatus mudou ou ifLastChange andou — pega o que caiu e voltou entre duas leituras); borda vermelha = DOWN, laranja = teve flap na janela. Ao abrir, o trecho anterior vem tracejado do coletor normal (1 min) para não começar vazio.
+- **Editar grade**: colunas (1–12), janela (5/15/30/60/180 min), altura da linha, tema escuro/claro; arraste os gráficos para trocar de lugar e escolha largura (1–4) e altura (1–3) de cada um. Salvar fica guardado no dashboard.
+- **Link sem login** (TV/NOC): marque "link sem login" e copie — abre `/wall/<token>` só com a grade, atualizando sozinho. "novo link" invalida o anterior.
+- Mapa de disponibilidade **pelo link público** também mostra, ao clicar na ligação, o tráfego agora e o RX/TX de cada porta (membros do LAG), como no BastiON (leitura guardada 30 s).
