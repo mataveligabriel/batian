@@ -22,10 +22,10 @@ def clean_wall(body: dict, widget_ids: List[str], old: Optional[dict] = None) ->
     except (TypeError, ValueError):
         cols = 6
     try:
-        window = int(body.get("window_min", old.get("window_min", 30)) or 30)
+        window = int(body.get("window_min", old.get("window_min", 120)) or 120)
     except (TypeError, ValueError):
-        window = 30
-    window = window if window in (5, 15, 30, 60, 180) else 30
+        window = 120
+    window = window if window in (5, 15, 30, 60, 120, 180) else 120
     order = [w for w in (body.get("order") or old.get("order") or []) if w in widget_ids]
     order += [w for w in widget_ids if w not in order]
     tiles = {}
@@ -57,6 +57,8 @@ class Store:
         self.oper: Dict[Tuple[str, int], Optional[str]] = {}
         self.watch: Dict[str, float] = {}         # dash_id -> último acesso
         self.errors: Dict[str, str] = {}          # device_id -> erro da última leitura
+        self.last_tick: Optional[float] = None
+        self.last_count = 0
 
     def touch(self, dash_id: str):
         self.watch[dash_id] = time.time()
@@ -81,6 +83,8 @@ class Store:
         if not p or t - p["t"] < 1:
             return
         dt = t - p["t"]
+        if dt > 3 * INTERVAL:      # a tela ficou fechada (sem leitura rápida): não faz média do buraco, recomeça daqui
+            return
 
         def r(a, b):
             if not isinstance(a, int) or not isinstance(b, int):

@@ -3,7 +3,7 @@ import wallmod as W
 
 def test_clean_wall():
     w = W.clean_wall({"cols": 20, "window_min": 7, "order": ["b", "x"], "tiles": {"a": {"w": 9, "h": 0}, "zz": {"w": 2}}}, ["a", "b"])
-    assert w["cols"] == 12 and w["window_min"] == 30 and w["order"] == ["b", "a"] and w["tiles"] == {"a": {"w": 4, "h": 1}}
+    assert w["cols"] == 12 and w["window_min"] == 120 and w["order"] == ["b", "a"] and w["tiles"] == {"a": {"w": 4, "h": 1}}
 
 
 def test_store_rates_flaps_and_agg():
@@ -26,3 +26,12 @@ def test_watch_expires():
     s.watch["x"] = 0
     s.touch("y")
     assert s.watched() == ["y"]
+
+
+def test_gap_does_not_average():
+    s = W.Store()
+    s.feed("d", 1, 1000, 0, 0, "up")
+    s.feed("d", 1, 1010, 1250, 1250, "up")
+    s.feed("d", 1, 2000, 10 ** 9, 10 ** 9, "up")        # 16 min fechada
+    s.feed("d", 1, 2010, 10 ** 9 + 1250, 10 ** 9 + 1250, "up")
+    assert [p[0] for p in s.series("d", 1)] == [1010, 2010]

@@ -13,6 +13,21 @@ const fmt = (v) => {
   const u = [["T", 1e12], ["G", 1e9], ["M", 1e6], ["K", 1e3]].find(([, d]) => Math.abs(v) >= d);
   return u ? `${(v / u[1]).toFixed(v / u[1] >= 100 ? 0 : 2)} ${u[0]}bit/s` : `${Math.round(v)} bit/s`;
 };
+const axisFmt = (v) => {
+  if (!v) return "0";
+  const u = [["T", 1e12], ["G", 1e9], ["M", 1e6], ["K", 1e3]].find(([, d]) => Math.abs(v) >= d);
+  return u ? `${+(v / u[1]).toFixed(1)} ${u[0]}b/s` : `${Math.round(v)} b/s`;
+};
+// escala "redonda" do eixo Y: topo e passo de 1, 2, 2,5 ou 5 × 10^n
+export function niceScale(mx, n = 4) {
+  if (!(mx > 0)) return { top: 1, ticks: [0, 1] };
+  const raw = mx / n, p = 10 ** Math.floor(Math.log10(raw));
+  const step = [1, 2, 2.5, 5, 10].map(f => f * p).find(x => x >= raw) || 10 * p;
+  const top = Math.ceil(mx / step) * step;
+  const ticks = [];
+  for (let v = 0; v <= top + step / 2; v += step) ticks.push(v);
+  return { top, ticks };
+}
 const ago = (t) => { const s = Math.max(0, Date.now() / 1000 - t); return s < 60 ? `${Math.round(s)}s` : s < 3600 ? `${Math.floor(s / 60)}min` : `${Math.floor(s / 3600)}h`; };
 
 async function apiGet(path, params, isPublic) {
@@ -27,34 +42,83 @@ async function apiGet(path, params, isPublic) {
   return j;
 }
 
-function Chart({ t, pts, hist, flaps, now, win, cap, h }) {
+// quebra uma série onde o intervalo entre pontos passa de `gap` segundos
+function splitGaps(arr, gap) {
+  const out = [];
+  let cur = [];
+  for (const p of arr) {
+    if (cur.length && p[0] - cur[cur.length - 1][0] > gap) { out.push(cur); cur = []; }
+    cur.push(p);
+  }
+  if (cur.length) out.push(cur);
+  return out;
+}
+
+function Hover({ t, pts, hist, flaps, now, win, children }) {
+  const [hv, setHv] = useState(null);
+  const box = useRef(null);
+  const move = (e) => {
+    const r = box.current.getBoundingClientRect();
+    const fx = Math.min(1, Math.max(0, (e.clientX - r.left) / r.width));
+    const ts = now - win + fx * win;
+    const all = [...(hist || []).map(p => [...p, "1min"]), ...pts.map(p => [...p, "10s"])];
+    let best = null;
+    for (const p of all) if (!best || Math.abs(p[0] - ts) < Math.abs(best[0] - ts)) best = p;
+    if (!best || Math.abs(best[0] - ts) > Math.max(90, win / 60)) { setHv(null); return; }
+    const fl = (flaps || []).filter(f => Math.abs(f.t - best[0]) <= 15);
+    setHv({ x: ((best[0] - (now - win)) / win) * 100, left: fx > 0.6, p: best, fl });
+  };
+  return (
+    <div ref={box} className="absolute inset-0" onMouseMove={move} onMouseLeave={() => setHv(null)}>
+      {children}
+      {hv && <>
+        <div className="absolute top-0 bottom-0 w-px pointer-events-none" style={{ left: `${hv.x}%`, background: t.ink, opacity: 0.5 }} />
+        <div className="absolute top-1 z-10 pointer-events-none rounded px-1.5 py-1 text-[10px] font-mono leading-tight whitespace-nowrap shadow-lg"
+          style={{ [hv.left ? "right" : "left"]: hv.left ? `${100 - hv.x + 1}%` : `${hv.x + 1}%`, background: t.tile, border: `1px solid ${t.line}`, color: t.ink }}>
+          <div>{new Date(hv.p[0] * 1000).toLocaleString("pt-BR", { day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit", second: "2-digit" })}{hv.p[3] === "1min" ? " · média 1 min" : ""}</div>
+          <div style={{ color: t.in }}>↓ {fmt(hv.p[1])}</div><div style={{ color: t.out }}>↑ {fmt(hv.p[2])}</div>
+          {hv.fl.map((f, i) => <div key={i} style={{ color: t.down }}>{f.silent ? "caiu e voltou" : f.oper === "down" ? "caiu" : "voltou"} {new Date(f.t * 1000).toLocaleTimeString("pt-BR")}</div>)}
+        </div>
+      </>}
+    </div>);
+}
+
+function Chart({ t, pts, hist, flaps, now, win, top, ticks, h }) {
   const W = 600, H = Math.max(60, h);
   const x0 = now - win;
-  const all = [...(hist || []), ...pts];
-  const mx = Math.max(1, cap || 0, ...all.map(p => Math.max(p[1] || 0, p[2] || 0)));
+  const mx = top;
   const X = (s) => ((s - x0) / win) * W;
   const Y = (v) => H - ((v || 0) / mx) * (H - 4);
-  const first = pts.length ? pts[0][0] : now;
-  const hv = (hist || []).filter(p => p[0] >= x0 && p[0] < first);
+  // trechos contínuos da coleta rápida (quebra onde a tela ficou fechada) e, nos buracos, a coleta normal de 1 min
+  const segs = splitGaps(pts.filter(p => p[0] >= x0 && p[1] != null), 35);
+  const covered = (ts) => segs.some(sg => ts >= sg[0][0] - 30 && ts <= sg[sg.length - 1][0] + 30);
+  const hsegs = splitGaps((hist || []).filter(p => p[0] >= x0 && !covered(p[0])), 150);
   const line = (arr, k) => arr.filter(p => p[k] != null).map(p => `${X(p[0]).toFixed(1)},${Y(p[k]).toFixed(1)}`).join(" ");
   const area = (arr) => (arr.length ? `${X(arr[0][0]).toFixed(1)},${H} ${line(arr, 1)} ${X(arr[arr.length - 1][0]).toFixed(1)},${H}` : "");
   return (
     <svg viewBox={`0 0 ${W} ${H}`} preserveAspectRatio="none" className="w-full h-full block">
-      {[0.25, 0.5, 0.75].map(f => <line key={f} x1={0} x2={W} y1={H * f} y2={H * f} stroke={t.grid} strokeWidth={1} vectorEffect="non-scaling-stroke" />)}
+      {(ticks || []).slice(1, -1).map(v => <line key={v} x1={0} x2={W} y1={Y(v)} y2={Y(v)} stroke={t.grid} strokeWidth={1} vectorEffect="non-scaling-stroke" />)}
       {Array.from({ length: 11 }, (_, i) => <line key={i} x1={(W / 12) * (i + 1)} x2={(W / 12) * (i + 1)} y1={0} y2={H} stroke={t.grid} strokeWidth={1} vectorEffect="non-scaling-stroke" />)}
-      {hv.length > 1 && <polyline points={line(hv, 1)} fill="none" stroke={t.hist} strokeWidth={1.2} strokeDasharray="3 2" vectorEffect="non-scaling-stroke" />}
-      {hv.length > 1 && <polyline points={line(hv, 2)} fill="none" stroke={t.hist} strokeWidth={1} strokeDasharray="1 2" vectorEffect="non-scaling-stroke" />}
-      {pts.length > 1 && <polygon points={area(pts)} fill={t.in} fillOpacity={0.22} />}
-      {pts.length > 1 && <polyline points={line(pts, 1)} fill="none" stroke={t.in} strokeWidth={1.4} vectorEffect="non-scaling-stroke" />}
-      {pts.length > 1 && <polyline points={line(pts, 2)} fill="none" stroke={t.out} strokeWidth={1.4} vectorEffect="non-scaling-stroke" />}
+      {hsegs.filter(g => g.length > 1).map((hv, i) => <g key={`h${i}`}>
+        <polygon points={area(hv)} fill={t.hist} fillOpacity={0.12} />
+        <polyline points={line(hv, 1)} fill="none" stroke={t.hist} strokeWidth={1.2} strokeDasharray="3 2" vectorEffect="non-scaling-stroke" />
+        <polyline points={line(hv, 2)} fill="none" stroke={t.hist} strokeWidth={1} strokeDasharray="1 2" vectorEffect="non-scaling-stroke" />
+      </g>)}
+      {segs.filter(g => g.length > 1).map((sg, i) => <g key={`f${i}`}>
+        <polygon points={area(sg)} fill={t.in} fillOpacity={0.22} />
+        <polyline points={line(sg, 1)} fill="none" stroke={t.in} strokeWidth={1.4} vectorEffect="non-scaling-stroke" />
+        <polyline points={line(sg, 2)} fill="none" stroke={t.out} strokeWidth={1.4} vectorEffect="non-scaling-stroke" />
+      </g>)}
       {(flaps || []).filter(f => f.t >= x0).map((f, i) => <line key={i} x1={X(f.t)} x2={X(f.t)} y1={0} y2={H} stroke={t.down} strokeWidth={2} vectorEffect="non-scaling-stroke"><title>{`${f.silent ? "caiu e voltou entre leituras" : f.oper === "down" ? "caiu" : "voltou"} ${new Date(f.t * 1000).toLocaleTimeString("pt-BR")}`}</title></line>)}
     </svg>);
 }
 
 function Tile({ w, d, t, now, win, rowH, span, edit, onSize, drag }) {
   const pts = d?.pts || [];
-  const last = pts[pts.length - 1];
-  const mxIn = Math.max(0, ...pts.map(p => p[1] || 0)), mxOut = Math.max(0, ...pts.map(p => p[2] || 0));
+  const last = pts.filter(p => p[1] != null)[pts.filter(p => p[1] != null).length - 1] || (d?.hist || [])[(d?.hist || []).length - 1];
+  const all = [...(d?.hist || []).filter(p => p[0] >= now - win), ...pts];
+  const mxIn = Math.max(0, ...all.map(p => p[1] || 0)), mxOut = Math.max(0, ...all.map(p => p[2] || 0));
+  const sc = niceScale(Math.max(mxIn, mxOut), span.h > 1 ? 6 : 4);
   const down = d?.oper === "down";
   const flapN = (d?.flaps || []).length;
   return (
@@ -69,12 +133,19 @@ function Tile({ w, d, t, now, win, rowH, span, edit, onSize, drag }) {
           <div style={{ color: t.in }}>↓ {fmt(last?.[1])}</div><div style={{ color: t.out }}>↑ {fmt(last?.[2])}</div>
         </div>
       </div>
-      <div className="relative flex-1 min-h-0 mx-1.5 mb-1.5" style={{ border: `1px solid ${t.grid}` }}>
-        <Chart t={t} pts={pts} hist={d?.hist} flaps={d?.flaps} now={now} win={win} cap={w.capacity_mbps ? w.capacity_mbps * 1e6 : 0} h={rowH * span.h} />
-        <div className="absolute left-1 bottom-0.5 text-[10px] font-mono px-1 rounded-sm" style={{ color: t.ink, background: `${t.tile}cc` }}>Máx: {fmt(Math.max(mxIn, mxOut))}</div>
-        {(down || flapN > 0 || d?.error) && <div className="absolute right-1 top-0.5 text-[10px] font-semibold px-1 rounded-sm" style={{ color: "#fff", background: down ? t.down : d?.error ? "#6b7280" : "#d97706" }}>
+      <div className="flex flex-1 min-h-0 mr-1.5 mb-1.5">
+      <div className="relative w-12 shrink-0 text-[9px] font-mono" style={{ color: t.dim }} aria-hidden>
+        {sc.ticks.map(v => <span key={v} className="absolute right-1 -translate-y-1/2 whitespace-nowrap" style={{ top: `${100 - (v / sc.top) * 100}%` }}>{axisFmt(v)}</span>)}
+      </div>
+      <div className="relative flex-1 min-w-0 min-h-0" style={{ border: `1px solid ${t.grid}` }}>
+        <Hover t={t} pts={pts} hist={d?.hist} flaps={d?.flaps} now={now} win={win}>
+          <Chart t={t} pts={pts} hist={d?.hist} flaps={d?.flaps} now={now} win={win} top={sc.top} ticks={sc.ticks} h={rowH * span.h} />
+        </Hover>
+        <div className="absolute left-1 bottom-0.5 text-[10px] font-mono px-1 rounded-sm pointer-events-none" style={{ color: t.ink, background: `${t.tile}cc` }}>Máx: {fmt(Math.max(mxIn, mxOut))}</div>
+        {(down || flapN > 0 || d?.error) && <div className="absolute right-1 top-0.5 text-[10px] font-semibold px-1 rounded-sm pointer-events-none" title={d?.error || ""} style={{ color: "#fff", background: down ? t.down : d?.error ? "#6b7280" : "#d97706" }}>
           {down ? "DOWN" : d?.error ? "sem leitura" : `⚡ ${flapN} flap${flapN > 1 ? "s" : ""}`}</div>}
-        {!pts.length && !d?.hist?.length && <div className="absolute inset-0 flex items-center justify-center text-[11px]" style={{ color: t.dim }}>coletando…</div>}
+        {!pts.length && !d?.hist?.length && <div className="absolute inset-0 flex items-center justify-center text-[11px] pointer-events-none" style={{ color: t.dim }}>coletando…</div>}
+      </div>
       </div>
       {edit && <div className="flex items-center gap-1 px-2 pb-1 text-[10px]" style={{ color: t.dim }}>
         <span>largura</span>{[1, 2, 3, 4].map(n => <button key={n} onClick={() => onSize({ ...span, w: n })} className="px-1 rounded" style={{ border: `1px solid ${t.line}`, background: span.w === n ? t.in : "transparent", color: span.w === n ? "#000" : t.dim }}>{n}</button>)}
@@ -97,14 +168,19 @@ export default function DashWall({ token }) {
   const [share, setShare] = useState(null);
   const [dragId, setDragId] = useState(null);
   const sinceRef = useRef(0);
+  const pollN = useRef(0);
   const root = useRef(null);
 
   useEffect(() => { apiGet(base, null, isPublic).then(c => { setCfg(c); setShare(c.share || null); document.title = `${c.name} · gráficos`; }).catch(e => setErr(e.message)); }, [base, isPublic]);
-  const win = (cfg?.wall.window_min || 30) * 60;
+  const win = (cfg?.wall.window_min || 120) * 60;
+  const [tick, setTick] = useState(null);
   const poll = useCallback(async (first) => {
     try {
-      const r = await apiGet(dataPath, { since: first ? 0 : sinceRef.current, hist: first ? "true" : "false" }, isPublic);
+      pollN.current += 1;
+      const wantHist = first || pollN.current % 30 === 0;       // a cada ~5 min recarrega a coleta normal (preenche buracos)
+      const r = await apiGet(dataPath, { since: first ? 0 : sinceRef.current, hist: wantHist ? "true" : "false" }, isPublic);
       sinceRef.current = r.now - 1;
+      setTick({ at: r.last_tick, n: r.count });
       setNow(r.now);
       setErr("");
       setData(prev => {
@@ -114,7 +190,7 @@ export default function DashWall({ token }) {
           const keep = (arr) => arr.filter(q => q[0] >= r.now - win);
           const pts = first ? x.pts : keep([...(p.pts || []), ...x.pts.filter(q => !(p.pts || []).length || q[0] > p.pts[p.pts.length - 1][0])]);
           const fl = first ? x.flaps : [...(p.flaps || []), ...x.flaps.filter(f => !(p.flaps || []).some(g => g.t === f.t && g.if_index === f.if_index))].filter(f => f.t >= r.now - win);
-          out[id] = { ...x, pts, flaps: fl, hist: first ? x.hist : p.hist };
+          out[id] = { ...x, pts, flaps: fl, hist: x.hist || p.hist };
         }
         return out;
       });
@@ -156,14 +232,14 @@ export default function DashWall({ token }) {
     <div ref={root} className="min-h-screen" style={{ background: t.bg, color: t.ink }} data-testid="dash-wall">
       <div className="flex flex-wrap items-center gap-2 px-3 py-1.5 text-xs" style={{ borderBottom: `1px solid ${t.line}` }}>
         <span className="font-semibold text-sm">{cfg.name}</span>
-        <span style={{ color: t.dim }}>{cfg.group} · {order.length} gráficos · coleta a cada 10 s · janela {wall.window_min} min</span>
+        <span style={{ color: t.dim }}>{cfg.group} · {order.length} gráficos · coleta a cada 10 s · janela {wall.window_min >= 60 ? `${wall.window_min / 60} h` : `${wall.window_min} min`}{tick?.at ? ` · última leitura há ${Math.max(0, Math.round(now - tick.at))} s (${tick.n} interfaces)` : " · aguardando a 1ª leitura rápida"}</span>
         <span className="flex items-center gap-2 ml-2"><span style={{ color: t.in }}>■ entrada</span><span style={{ color: t.out }}>■ saída</span><span style={{ color: t.hist }}>┄ antes de abrir (1 min)</span><span style={{ color: t.down }}>│ flap</span></span>
         {err && <span style={{ color: t.down }}>sem conexão: {err}</span>}
         <span className="ml-auto font-mono tabular-nums">{new Date(now * 1000).toLocaleTimeString("pt-BR")}</span>
         {!isPublic && !edit && <button onClick={() => { setEdit(true); setDraft(cfg.wall); }} className="px-2 py-0.5 rounded" style={btn}>Editar grade</button>}
         {!isPublic && edit && <>
           <label className="flex items-center gap-1">colunas<select value={wall.cols} onChange={e => setW({ cols: Number(e.target.value) })} className="rounded px-1" style={{ ...btn, background: t.tile }}>{Array.from({ length: 12 }, (_, i) => i + 1).map(n => <option key={n} value={n}>{n}</option>)}</select></label>
-          <label className="flex items-center gap-1">janela<select value={wall.window_min} onChange={e => setW({ window_min: Number(e.target.value) })} className="rounded px-1" style={{ ...btn, background: t.tile }}>{[5, 15, 30, 60, 180].map(n => <option key={n} value={n}>{n} min</option>)}</select></label>
+          <label className="flex items-center gap-1">janela<select value={wall.window_min} onChange={e => setW({ window_min: Number(e.target.value) })} className="rounded px-1" style={{ ...btn, background: t.tile }}>{[5, 15, 30, 60, 120, 180].map(n => <option key={n} value={n}>{n >= 60 ? `${n / 60} h` : `${n} min`}</option>)}</select></label>
           <label className="flex items-center gap-1">altura<input type="range" min={90} max={320} step={10} value={wall.row_h} onChange={e => setW({ row_h: Number(e.target.value) })} /></label>
           <label className="flex items-center gap-1">tema<select value={wall.theme} onChange={e => setW({ theme: e.target.value })} className="rounded px-1" style={{ ...btn, background: t.tile }}><option value="dark">escuro</option><option value="light">claro</option></select></label>
           <span style={{ color: t.dim }}>arraste os gráficos para trocar de lugar</span>
