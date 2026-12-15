@@ -7898,10 +7898,13 @@ def _wall_out(d: dict) -> dict:
                         {"sources": len(w.get("sources") or [])} for w in d.get("widgets") or []]}
 
 
-async def _wall_data(d: dict, since: float, hist: bool) -> dict:
-    """Pontos de 10 s desde `since` de cada gráfico (+ histórico de 1 min para encher a tela na 1ª carga) e os flaps."""
+async def _wall_data(d: dict, since: float, hist: bool, window: int = 0) -> dict:
+    """Pontos de 10 s desde `since` de cada gráfico (+ histórico de 1 min para encher a tela na 1ª carga) e os flaps.
+    `window` (min): janela escolhida por quem está olhando (link/tela), sem mudar a grade salva."""
     _wall.touch(d["id"])
     wall = wallmod.clean_wall({}, [w["id"] for w in d.get("widgets") or []], d.get("wall") or {})
+    if window in wallmod.WINDOWS:
+        wall["window_min"] = window
     win = wall["window_min"] * 60
     now = time.time()
     names = {x["id"]: x["name"] async for x in db.devices.find({"id": {"$in": list(wallmod.targets(d.get("widgets") or []))}},
@@ -7929,6 +7932,23 @@ async def _wall_data(d: dict, since: float, hist: bool) -> dict:
             cut = datetime.now(timezone.utc) - timedelta(seconds=win)
             acc: Dict[int, list] = {}
             for s in srcs:
+                # média por balde direto no banco (janela de dias: não traz milhares de leituras para o Python)
+                try:
+                    ms = step * 1000
+                    rows = await db.if_samples.aggregate([
+                        {"$match": {"device_id": s["device_id"], "if_index": s["if_index"], "ts": {"$gt": cut}}},
+                        {"$group": {"_id": {"$subtract": [{"$toLong": "$ts"}, {"$mod": [{"$toLong": "$ts"}, ms]}]},
+                                    "i": {"$avg": "$in_bps"}, "o": {"$avg": "$out_bps"}}}]).to_list(None)
+                    for r in rows:
+                        vi, vo = r.get("i") or 0, r.get("o") or 0
+                        if s.get("invert"):
+                            vi, vo = vo, vi
+                        a0 = acc.setdefault(int(r["_id"]) // 1000, [0, 0])
+                        a0[0] += vi
+                        a0[1] += vo
+                    continue
+                except Exception as e:
+                    logger.debug(f"tela de gráficos: agregação no banco falhou ({e}); lendo as amostras")
                 per: Dict[int, list] = {}        # minuto -> [soma in, soma out, leituras] desta interface
                 async for r in db.if_samples.find({"device_id": s["device_id"], "if_index": s["if_index"], "ts": {"$gt": cut}},
                                                   {"_id": 0, "ts": 1, "in_bps": 1, "out_bps": 1}).sort("ts", 1):
@@ -7975,8 +7995,8 @@ async def dash_wall_put(dash_id: str, body: dict, user: dict = Depends(get_curre
 
 
 @api.get("/dashboards/{dash_id}/wall-data")
-async def dash_wall_data(dash_id: str, since: float = 0, hist: bool = False, user: dict = Depends(get_current_user)):
-    return await _wall_data(await _dash_for(user, dash_id), since, hist)
+async def dash_wall_data(dash_id: str, since: float = 0, hist: bool = False, window: int = 0, user: dict = Depends(get_current_user)):
+    return await _wall_data(await _dash_for(user, dash_id), since, hist, window)
 
 
 @api.post("/dashboards/{dash_id}/wall/share")
@@ -8008,8 +8028,8 @@ async def wall_public(token: str):
 
 
 @api.get("/public/wall/{token}/data")
-async def wall_public_data(token: str, since: float = 0, hist: bool = False):
-    return await _wall_data(await _wall_public(token), since, hist)
+async def wall_public_data(token: str, since: float = 0, hist: bool = False, window: int = 0):
+    return await _wall_data(await _wall_public(token), since, hist, window)
 
 
 @api.get("/dashboards")

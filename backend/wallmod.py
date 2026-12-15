@@ -18,6 +18,8 @@ def hist_step(window_min: int) -> int:
     return 60 if window_min <= 180 else max(60, (window_min * 60 // 300) // 60 * 60)
 WATCH_SEC = 180
 WRAP64 = 2 ** 64
+# janelas que dá para escolher na tela/link (até 7 dias = retenção padrão da coleta normal)
+WINDOWS = (5, 15, 30, 60, 120, 180, 360, 720, 1440, 2880, 4320, 10080)
 MIN_DT = 7          # s: abaixo disso a leitura não vira ponto (espera o próximo ciclo)
 
 
@@ -31,7 +33,7 @@ def clean_wall(body: dict, widget_ids: List[str], old: Optional[dict] = None) ->
         window = int(body.get("window_min", old.get("window_min", 120)) or 120)
     except (TypeError, ValueError):
         window = 120
-    window = window if window in (5, 15, 30, 60, 120, 180, 360, 720, 1440) else 120
+    window = window if window in WINDOWS else 120
     order = [w for w in (body.get("order") or old.get("order") or []) if w in widget_ids]
     order += [w for w in widget_ids if w not in order]
     tiles = {}

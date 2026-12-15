@@ -43,6 +43,17 @@ async function apiGet(path, params, isPublic) {
 }
 
 // quebra uma série onde o intervalo entre pontos passa de `gap` segundos
+// períodos que dá para escolher (até 7 dias = o que a coleta normal guarda); ?janela=6h / 2d / 30m no link
+const WINDOWS = [5, 15, 30, 60, 120, 180, 360, 720, 1440, 2880, 4320, 10080];
+const winLabel = (n) => (n >= 2880 && n % 1440 === 0 ? `${n / 1440} dias` : n >= 60 ? `${n / 60} h` : `${n} min`);
+const winCode = (n) => (n >= 1440 && n % 1440 === 0 ? `${n / 1440}d` : n >= 60 && n % 60 === 0 ? `${n / 60}h` : `${n}m`);
+function winFromUrl() {
+  const m = /^(\d+)\s*(m|min|h|d)?$/i.exec((new URLSearchParams(window.location.search).get("janela") || "").trim());
+  if (!m) return null;
+  const n = Number(m[1]) * ({ h: 60, d: 1440 }[(m[2] || "m").toLowerCase()] || 1);
+  return WINDOWS.includes(n) ? n : null;
+}
+
 function splitGaps(arr, gap) {
   const out = [];
   let cur = [];
@@ -90,7 +101,13 @@ function Chart({ t, pts, hist, flaps, now, win, top, ticks, h, hstep }) {
   const X = (s) => ((s - x0) / win) * W;
   const Y = (v) => H - ((v || 0) / mx) * (H - 4);
   // trechos contínuos da coleta rápida (quebra onde a tela ficou fechada) e, nos buracos, a coleta normal de 1 min
-  const segs = splitGaps(pts.filter(p => p[0] >= x0 && p[1] != null), win > 10800 ? Math.max(35, ((hstep || 60) / 6) * 2.5) : 35);   // janela longa: 1ª carga vem em médias de 20–40 s
+  const segs = [];
+  for (const sg of splitGaps(pts.filter(p => p[0] >= x0 && p[1] != null), win > 10800 ? Math.max(35, ((hstep || 60) / 6) * 2.5) : 35)) {   // janela longa: 1ª carga vem em médias de 20–40 s
+    // buraco de até 10 min sem coleta normal no meio (BastiON atualizando/reiniciando): emenda a linha
+    const pv = segs[segs.length - 1], a = pv && pv[pv.length - 1][0], b = sg[0][0];
+    if (pv && b - a <= 600 && !(hist || []).some(p => p[0] > a + 30 && p[0] < b - 30)) pv.push(...sg);
+    else segs.push([...sg]);
+  }
   const covered = (ts) => segs.some(sg => ts >= sg[0][0] - 30 && ts <= sg[sg.length - 1][0] + 30);
   // a coleta normal emenda na rápida (sem o vão de 1–2 min entre a última média de 1 min e o 1º ponto de 10 s)
   const joinGap = Math.max(180, (hstep || 60) * 3);
@@ -189,13 +206,23 @@ export default function DashWall({ token }) {
   const root = useRef(null);
 
   useEffect(() => { apiGet(base, null, isPublic).then(c => { setCfg(c); setShare(c.share || null); document.title = `${c.name} · gráficos`; }).catch(e => setErr(e.message)); }, [base, isPublic]);
-  const win = (cfg?.wall.window_min || 120) * 60;
+  const [viewWin, setViewWin] = useState(winFromUrl);       // período escolhido por quem está olhando (não muda a grade salva)
+  const winMin = viewWin || cfg?.wall.window_min || 120;
+  const win = winMin * 60;
+  const pickWin = (n) => {
+    setViewWin(n);
+    try {
+      const u = new URL(window.location.href);
+      if (n) u.searchParams.set("janela", winCode(n)); else u.searchParams.delete("janela");
+      window.history.replaceState(null, "", u.toString());
+    } catch { /* ok */ }
+  };
   const [tick, setTick] = useState(null);
   const poll = useCallback(async (first) => {
     try {
       pollN.current += 1;
       const wantHist = first || pollN.current % 30 === 0;       // a cada ~5 min recarrega a coleta normal (preenche buracos)
-      const r = await apiGet(dataPath, { since: first ? 0 : sinceRef.current, hist: wantHist ? "true" : "false" }, isPublic);
+      const r = await apiGet(dataPath, { since: first ? 0 : sinceRef.current, hist: wantHist ? "true" : "false", window: winMin }, isPublic);
       sinceRef.current = r.now - 1;
       setTick({ at: r.last_tick, n: r.count });
       setNow(r.now);
@@ -221,7 +248,7 @@ export default function DashWall({ token }) {
     const vis = () => { if (document.visibilityState === "visible") poll(true); };
     document.addEventListener("visibilitychange", vis);
     return () => { clearInterval(t); clearInterval(c); document.removeEventListener("visibilitychange", vis); };
-  }, [cfg?.id, cfg?.wall.window_min]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [cfg?.id, winMin]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const wall = draft || cfg?.wall;
   const t = THEMES[wall?.theme] || THEMES.dark;
@@ -291,14 +318,17 @@ export default function DashWall({ token }) {
     <div ref={root} className="min-h-screen" style={{ background: t.bg, color: t.ink }} data-testid="dash-wall">
       <div ref={bar} className="flex flex-wrap items-center gap-2 px-3 py-1.5 text-xs" style={{ borderBottom: `1px solid ${t.line}` }}>
         <span className="font-semibold text-sm">{cfg.name}</span>
-        <span style={{ color: t.dim }}>{cfg.group} · {order.length} gráficos · coleta a cada 10 s{wall.always ? " (contínua)" : ""} · janela {wall.window_min >= 60 ? `${wall.window_min / 60} h` : `${wall.window_min} min`}{tick?.at ? ` · última leitura há ${Math.max(0, Math.round(now - tick.at))} s (${tick.n} interfaces)` : " · aguardando a 1ª leitura rápida"}</span>
+        <span style={{ color: t.dim }}>{cfg.group} · {order.length} gráficos · coleta a cada 10 s{wall.always ? " (contínua)" : ""} · {tick?.at ? ` · última leitura há ${Math.max(0, Math.round(now - tick.at))} s (${tick.n} interfaces)` : " · aguardando a 1ª leitura rápida"}</span>
         <span className="flex items-center gap-2 ml-2"><span style={{ color: t.in }}>■ entrada</span><span style={{ color: t.out }}>■ saída</span><span style={{ color: t.dim }}>┆ antes = média de 1 min · depois = coleta de 10 s</span><span style={{ color: t.down }}>│ flap</span></span>
         {err && <span style={{ color: t.down }}>sem conexão: {err}</span>}
-        <span className="ml-auto font-mono tabular-nums">{new Date(now * 1000).toLocaleTimeString("pt-BR")}</span>
+        <label className="ml-auto flex items-center gap-1" title="Período mostrado nos gráficos. Fica no endereço (?janela=6h) — dá para mandar o link já no período. Até 24 h com pontos de 10 s; acima disso, a coleta normal.">período
+          <select value={winMin} onChange={e => pickWin(Number(e.target.value) === cfg.wall.window_min ? null : Number(e.target.value))} className="rounded px-1" style={{ ...btn, background: t.tile }} data-testid="wall-period">
+            {WINDOWS.map(n => <option key={n} value={n}>{winLabel(n)}{n === cfg.wall.window_min ? " (padrão)" : ""}</option>)}</select></label>
+        <span className="font-mono tabular-nums">{new Date(now * 1000).toLocaleTimeString("pt-BR")}</span>
         {!isPublic && !edit && <button onClick={() => { setEdit(true); setDraft(cfg.wall); }} className="px-2 py-0.5 rounded" style={btn}>Editar grade</button>}
         {!isPublic && edit && <>
           <label className="flex items-center gap-1">colunas<select value={wall.cols} onChange={e => setW({ cols: Number(e.target.value) })} className="rounded px-1" style={{ ...btn, background: t.tile }}>{Array.from({ length: 12 }, (_, i) => i + 1).map(n => <option key={n} value={n}>{n}</option>)}</select></label>
-          <label className="flex items-center gap-1">janela<select value={wall.window_min} onChange={e => setW({ window_min: Number(e.target.value) })} className="rounded px-1" style={{ ...btn, background: t.tile }}>{[5, 15, 30, 60, 120, 180, 360, 720, 1440].map(n => <option key={n} value={n}>{n >= 60 ? `${n / 60} h` : `${n} min`}</option>)}</select></label>
+          <label className="flex items-center gap-1">período padrão<select value={wall.window_min} onChange={e => { setW({ window_min: Number(e.target.value) }); pickWin(null); }} className="rounded px-1" style={{ ...btn, background: t.tile }}>{WINDOWS.map(n => <option key={n} value={n}>{winLabel(n)}</option>)}</select></label>
           <label className="flex items-center gap-1">linhas na tela<select value={wall.rows || 0} onChange={e => setW({ rows: Number(e.target.value) })} className="rounded px-1" style={{ ...btn, background: t.tile }}>
             <option value={0}>livre (rolar)</option>{Array.from({ length: 12 }, (_, i) => i + 1).map(n => <option key={n} value={n}>{n}</option>)}</select></label>
           {!wall.rows && <label className="flex items-center gap-1">altura<input type="range" min={90} max={320} step={10} value={wall.row_h} onChange={e => setW({ row_h: Number(e.target.value) })} /></label>}
