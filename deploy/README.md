@@ -1922,3 +1922,4 @@ Em **Configurações → Automação e alertas → Grupos de alerta do Telegram*
 - Tela de gráficos: a saída (azul) agora tem área preenchida com transparência, como a entrada (verde), também na coleta normal.
 - Tela de gráficos no celular: em tela estreita mostra 1 gráfico por linha (rolando), em tablet até 2 colunas; monitor/TV continuam com a grade salva. Ao voltar para a aba (celular desbloqueado, aba em segundo plano) recarrega tudo na hora.
 - Terminal: ZTE, Huawei e FiberHome abrem com tipo de terminal vt100 (antes xterm-256color) e a tecla apagar é enviada como Ctrl+H — nas CLIs de OLT (ZXAN, MA56xx) o apagar/espaço ficavam quebrados.
+- Tela de gráficos: a coleta normal (1 min) agora aparece em verde/azul num tom mais claro, em vez de cinza tracejado, e emenda na coleta de 10 s sem vão.

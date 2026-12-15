@@ -92,7 +92,16 @@ function Chart({ t, pts, hist, flaps, now, win, top, ticks, h, hstep }) {
   // trechos contínuos da coleta rápida (quebra onde a tela ficou fechada) e, nos buracos, a coleta normal de 1 min
   const segs = splitGaps(pts.filter(p => p[0] >= x0 && p[1] != null), 35);
   const covered = (ts) => segs.some(sg => ts >= sg[0][0] - 30 && ts <= sg[sg.length - 1][0] + 30);
-  const hsegs = splitGaps((hist || []).filter(p => p[0] >= x0 && !covered(p[0])), Math.max(150, (hstep || 60) * 2.5));
+  // a coleta normal emenda na rápida (sem o vão de 1–2 min entre a última média de 1 min e o 1º ponto de 10 s)
+  const joinGap = Math.max(180, (hstep || 60) * 3);
+  const hsegs = splitGaps((hist || []).filter(p => p[0] >= x0 && !covered(p[0])), Math.max(150, (hstep || 60) * 2.5)).map(h => {
+    const a = [...h], first = a[0][0], last = a[a.length - 1][0];
+    const nx = segs.find(sg => sg[0][0] >= last && sg[0][0] - last <= joinGap);
+    const pv = [...segs].reverse().find(sg => sg[sg.length - 1][0] <= first && first - sg[sg.length - 1][0] <= joinGap);
+    if (nx) a.push(nx[0]);
+    if (pv) a.unshift(pv[pv.length - 1]);
+    return a;
+  });
   const line = (arr, k) => arr.filter(p => p[k] != null).map(p => `${X(p[0]).toFixed(1)},${Y(p[k]).toFixed(1)}`).join(" ");
   const area = (arr, k = 1) => {
     const a = arr.filter(p => p[k] != null);
@@ -103,10 +112,10 @@ function Chart({ t, pts, hist, flaps, now, win, top, ticks, h, hstep }) {
       {(ticks || []).slice(1, -1).map(v => <line key={v} x1={0} x2={W} y1={Y(v)} y2={Y(v)} stroke={t.grid} strokeWidth={1} vectorEffect="non-scaling-stroke" />)}
       {Array.from({ length: 11 }, (_, i) => <line key={i} x1={(W / 12) * (i + 1)} x2={(W / 12) * (i + 1)} y1={0} y2={H} stroke={t.grid} strokeWidth={1} vectorEffect="non-scaling-stroke" />)}
       {hsegs.filter(g => g.length > 1).map((hv, i) => <g key={`h${i}`}>
-        <polygon points={area(hv)} fill={t.hist} fillOpacity={0.12} />
-        <polygon points={area(hv, 2)} fill={t.hist} fillOpacity={0.06} />
-        <polyline points={line(hv, 1)} fill="none" stroke={t.hist} strokeWidth={1.2} strokeDasharray="3 2" vectorEffect="non-scaling-stroke" />
-        <polyline points={line(hv, 2)} fill="none" stroke={t.hist} strokeWidth={1} strokeDasharray="1 2" vectorEffect="non-scaling-stroke" />
+        <polygon points={area(hv)} fill={t.in} fillOpacity={0.14} />
+        <polygon points={area(hv, 2)} fill={t.out} fillOpacity={0.09} />
+        <polyline points={line(hv, 1)} fill="none" stroke={t.in} strokeOpacity={0.7} strokeWidth={1.2} vectorEffect="non-scaling-stroke" />
+        <polyline points={line(hv, 2)} fill="none" stroke={t.out} strokeOpacity={0.7} strokeWidth={1.2} vectorEffect="non-scaling-stroke" />
       </g>)}
       {segs.filter(g => g.length > 1).map((sg, i) => <g key={`f${i}`}>
         <polygon points={area(sg)} fill={t.in} fillOpacity={0.22} />
@@ -282,7 +291,7 @@ export default function DashWall({ token }) {
       <div ref={bar} className="flex flex-wrap items-center gap-2 px-3 py-1.5 text-xs" style={{ borderBottom: `1px solid ${t.line}` }}>
         <span className="font-semibold text-sm">{cfg.name}</span>
         <span style={{ color: t.dim }}>{cfg.group} · {order.length} gráficos · coleta a cada 10 s · janela {wall.window_min >= 60 ? `${wall.window_min / 60} h` : `${wall.window_min} min`}{tick?.at ? ` · última leitura há ${Math.max(0, Math.round(now - tick.at))} s (${tick.n} interfaces)` : " · aguardando a 1ª leitura rápida"}</span>
-        <span className="flex items-center gap-2 ml-2"><span style={{ color: t.in }}>■ entrada</span><span style={{ color: t.out }}>■ saída</span><span style={{ color: t.hist }}>┄ coleta normal (fora da tela aberta)</span><span style={{ color: t.down }}>│ flap</span></span>
+        <span className="flex items-center gap-2 ml-2"><span style={{ color: t.in }}>■ entrada</span><span style={{ color: t.out }}>■ saída</span><span style={{ color: t.dim }}>tom mais claro = coleta normal de 1 min (antes de abrir a tela)</span><span style={{ color: t.down }}>│ flap</span></span>
         {err && <span style={{ color: t.down }}>sem conexão: {err}</span>}
         <span className="ml-auto font-mono tabular-nums">{new Date(now * 1000).toLocaleTimeString("pt-BR")}</span>
         {!isPublic && !edit && <button onClick={() => { setEdit(true); setDraft(cfg.wall); }} className="px-2 py-0.5 rounded" style={btn}>Editar grade</button>}
