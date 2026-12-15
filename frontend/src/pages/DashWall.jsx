@@ -90,7 +90,7 @@ function Chart({ t, pts, hist, flaps, now, win, top, ticks, h, hstep }) {
   const X = (s) => ((s - x0) / win) * W;
   const Y = (v) => H - ((v || 0) / mx) * (H - 4);
   // trechos contínuos da coleta rápida (quebra onde a tela ficou fechada) e, nos buracos, a coleta normal de 1 min
-  const segs = splitGaps(pts.filter(p => p[0] >= x0 && p[1] != null), 35);
+  const segs = splitGaps(pts.filter(p => p[0] >= x0 && p[1] != null), win > 10800 ? Math.max(35, ((hstep || 60) / 6) * 2.5) : 35);   // janela longa: 1ª carga vem em médias de 20–40 s
   const covered = (ts) => segs.some(sg => ts >= sg[0][0] - 30 && ts <= sg[sg.length - 1][0] + 30);
   // a coleta normal emenda na rápida (sem o vão de 1–2 min entre a última média de 1 min e o 1º ponto de 10 s)
   const joinGap = Math.max(180, (hstep || 60) * 3);
@@ -112,12 +112,13 @@ function Chart({ t, pts, hist, flaps, now, win, top, ticks, h, hstep }) {
       {(ticks || []).slice(1, -1).map(v => <line key={v} x1={0} x2={W} y1={Y(v)} y2={Y(v)} stroke={t.grid} strokeWidth={1} vectorEffect="non-scaling-stroke" />)}
       {Array.from({ length: 11 }, (_, i) => <line key={i} x1={(W / 12) * (i + 1)} x2={(W / 12) * (i + 1)} y1={0} y2={H} stroke={t.grid} strokeWidth={1} vectorEffect="non-scaling-stroke" />)}
       {hsegs.filter(g => g.length > 1).map((hv, i) => <g key={`h${i}`}>
-        <polygon points={area(hv)} fill={t.in} fillOpacity={0.14} />
-        <polygon points={area(hv, 2)} fill={t.out} fillOpacity={0.09} />
-        <polyline points={line(hv, 1)} fill="none" stroke={t.in} strokeOpacity={0.7} strokeWidth={1.2} vectorEffect="non-scaling-stroke" />
-        <polyline points={line(hv, 2)} fill="none" stroke={t.out} strokeOpacity={0.7} strokeWidth={1.2} vectorEffect="non-scaling-stroke" />
+        <polygon points={area(hv)} fill={t.in} fillOpacity={0.22} />
+        <polygon points={area(hv, 2)} fill={t.out} fillOpacity={0.14} />
+        <polyline points={line(hv, 1)} fill="none" stroke={t.in} strokeWidth={1.4} vectorEffect="non-scaling-stroke" />
+        <polyline points={line(hv, 2)} fill="none" stroke={t.out} strokeWidth={1.4} vectorEffect="non-scaling-stroke" />
       </g>)}
       {segs.filter(g => g.length > 1).map((sg, i) => <g key={`f${i}`}>
+        {X(sg[0][0]) > 2 && <line x1={X(sg[0][0])} x2={X(sg[0][0])} y1={0} y2={H} stroke={t.dim} strokeOpacity={0.6} strokeWidth={1} strokeDasharray="2 3" vectorEffect="non-scaling-stroke"><title>início da coleta de 10 s</title></line>}
         <polygon points={area(sg)} fill={t.in} fillOpacity={0.22} />
         <polygon points={area(sg, 2)} fill={t.out} fillOpacity={0.14} />
         <polyline points={line(sg, 1)} fill="none" stroke={t.in} strokeWidth={1.4} vectorEffect="non-scaling-stroke" />
@@ -290,8 +291,8 @@ export default function DashWall({ token }) {
     <div ref={root} className="min-h-screen" style={{ background: t.bg, color: t.ink }} data-testid="dash-wall">
       <div ref={bar} className="flex flex-wrap items-center gap-2 px-3 py-1.5 text-xs" style={{ borderBottom: `1px solid ${t.line}` }}>
         <span className="font-semibold text-sm">{cfg.name}</span>
-        <span style={{ color: t.dim }}>{cfg.group} · {order.length} gráficos · coleta a cada 10 s · janela {wall.window_min >= 60 ? `${wall.window_min / 60} h` : `${wall.window_min} min`}{tick?.at ? ` · última leitura há ${Math.max(0, Math.round(now - tick.at))} s (${tick.n} interfaces)` : " · aguardando a 1ª leitura rápida"}</span>
-        <span className="flex items-center gap-2 ml-2"><span style={{ color: t.in }}>■ entrada</span><span style={{ color: t.out }}>■ saída</span><span style={{ color: t.dim }}>tom mais claro = coleta normal de 1 min (antes de abrir a tela)</span><span style={{ color: t.down }}>│ flap</span></span>
+        <span style={{ color: t.dim }}>{cfg.group} · {order.length} gráficos · coleta a cada 10 s{wall.always ? " (contínua)" : ""} · janela {wall.window_min >= 60 ? `${wall.window_min / 60} h` : `${wall.window_min} min`}{tick?.at ? ` · última leitura há ${Math.max(0, Math.round(now - tick.at))} s (${tick.n} interfaces)` : " · aguardando a 1ª leitura rápida"}</span>
+        <span className="flex items-center gap-2 ml-2"><span style={{ color: t.in }}>■ entrada</span><span style={{ color: t.out }}>■ saída</span><span style={{ color: t.dim }}>┆ antes = média de 1 min · depois = coleta de 10 s</span><span style={{ color: t.down }}>│ flap</span></span>
         {err && <span style={{ color: t.down }}>sem conexão: {err}</span>}
         <span className="ml-auto font-mono tabular-nums">{new Date(now * 1000).toLocaleTimeString("pt-BR")}</span>
         {!isPublic && !edit && <button onClick={() => { setEdit(true); setDraft(cfg.wall); }} className="px-2 py-0.5 rounded" style={btn}>Editar grade</button>}
@@ -304,6 +305,7 @@ export default function DashWall({ token }) {
           {!!wall.rows && <label className="flex items-center gap-1">trocar página<select value={wall.rotate_sec || 0} onChange={e => setW({ rotate_sec: Number(e.target.value) })} className="rounded px-1" style={{ ...btn, background: t.tile }}>
             {[[0, "manual"], [10, "10 s"], [20, "20 s"], [30, "30 s"], [60, "1 min"], [120, "2 min"]].map(([v, l]) => <option key={v} value={v}>{l}</option>)}</select></label>}
           {!!wall.rows && <span style={{ color: t.dim }}>{wall.cols}×{wall.rows} = {wall.cols * wall.rows} por tela</span>}
+          <label className="flex items-center gap-1" title="Lê as interfaces a cada 10 s o tempo todo, mesmo sem ninguém com a tela aberta (guarda 24 h)"><input type="checkbox" checked={!!wall.always} onChange={e => setW({ always: e.target.checked })} />coleta contínua (10 s mesmo fechada)</label>
           <label className="flex items-center gap-1">tema<select value={wall.theme} onChange={e => setW({ theme: e.target.value })} className="rounded px-1" style={{ ...btn, background: t.tile }}><option value="dark">escuro</option><option value="light">claro</option></select></label>
           <span style={{ color: t.dim }}>arraste os gráficos para trocar de lugar</span>
           <button onClick={save} className="px-2 py-0.5 rounded font-semibold" style={{ background: t.in, color: "#000" }}>Salvar</button>

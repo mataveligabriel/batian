@@ -42,3 +42,16 @@ def test_rows_and_rotate():
     assert w["rows"] == 3 and w["rotate_sec"] == 30
     w = W.clean_wall({"rows": 40, "rotate_sec": 7}, ["a"])
     assert w["rows"] == 12 and w["rotate_sec"] == 0
+
+
+def test_thin_media_por_balde():
+    pts = [(t, 100 if t % 20 else 300, None) for t in range(0, 120, 10)]
+    r = W.thin(pts, 60)
+    assert len(r) == 2 and r[0][1] == 200 and r[0][2] is None
+    assert W.thin(pts, 10) == pts
+
+
+def test_clean_wall_coleta_continua():
+    assert W.clean_wall({"always": True}, ["a"])["always"] is True
+    assert W.clean_wall({}, ["a"], {"always": True})["always"] is True
+    assert W.clean_wall({}, ["a"])["always"] is False

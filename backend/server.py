@@ -7822,7 +7822,11 @@ _wall = wallmod.Store()
 async def _wall_loop():
     await asyncio.sleep(20)
     try:
-        await db.wall_samples.create_index("at", expireAfterSeconds=3 * 3600 + 600)
+        ttl = wallmod.KEEP * wallmod.INTERVAL + 600
+        try:
+            await db.wall_samples.create_index("at", expireAfterSeconds=ttl)
+        except Exception:      # índice antigo (3 h): ajusta a validade para 24 h
+            await db.command("collMod", "wall_samples", index={"keyPattern": {"at": 1}, "expireAfterSeconds": ttl})
         await db.wall_samples.create_index([("dev", 1), ("idx", 1), ("t", 1)])
         cut = time.time() - wallmod.KEEP * wallmod.INTERVAL
         n = 0
@@ -7837,6 +7841,7 @@ async def _wall_loop():
         t0 = time.monotonic()
         try:
             ids = _wall.watched()
+            ids += [d["id"] async for d in db.dashboards.find({"wall.always": True}, {"_id": 0, "id": 1}) if d["id"] not in ids]
             if ids:
                 want: Dict[str, set] = {}
                 async for d in db.dashboards.find({"id": {"$in": ids}}, {"_id": 0, "widgets": 1}):
@@ -7911,6 +7916,8 @@ async def _wall_data(d: dict, since: float, hist: bool) -> dict:
             continue
         pts = _wall.agg(srcs, max(since, now - win)) if len(srcs) > 1 or srcs[0].get("invert") else \
             _wall.series(srcs[0]["device_id"], srcs[0]["if_index"], max(since, now - win))
+        if since <= 0 and wall["window_min"] > 180:     # 1ª carga de janela longa: médias de 20–40 s (o resto chega em 10 s)
+            pts = wallmod.thin(pts, wallmod.hist_step(wall["window_min"]) // 6)
         keys = [(s["device_id"], s["if_index"]) for s in srcs]
         t = {"pts": pts, "flaps": _wall.flaps_of(keys, max(since, now - win)),
              "oper": "down" if any(_wall.oper.get(k) == "down" for k in keys) else "up" if any(_wall.oper.get(k) == "up" for k in keys) else None,

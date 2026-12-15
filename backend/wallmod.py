@@ -1,7 +1,7 @@
 """Tela de gráficos (estilo PRTG) dos dashboards: coleta rápida (10 s) das interfaces dos dashboards abertos.
 
-- Só lê o que alguém está olhando (dashboard aberto na tela nos últimos 3 min): não pesa nos equipamentos à toa.
-- Guarda na memória os últimos 180 min por interface (1080 pontos de 10 s) e as mudanças de estado (flaps):
+- Lê o que alguém está olhando (dashboard aberto na tela nos últimos 3 min) e as telas marcadas com coleta contínua.
+- Guarda na memória as últimas 24 h por interface (8640 pontos de 10 s) e as mudanças de estado (flaps):
   ifOperStatus diferente da leitura anterior ou ifLastChange que andou (caiu e voltou entre duas leituras).
 Funções puras daqui são testáveis sem rede.
 """
@@ -10,7 +10,7 @@ from collections import deque  # noqa: F401  (usado também pelo server)
 from typing import Dict, List, Optional, Tuple
 
 INTERVAL = 10
-KEEP = 1080
+KEEP = 8640          # 24 h de pontos de 10 s (telas com coleta contínua)
 
 
 def hist_step(window_min: int) -> int:
@@ -42,6 +42,8 @@ def clean_wall(body: dict, widget_ids: List[str], old: Optional[dict] = None) ->
             # linhas que cabem na tela (0 = altura fixa por linha, com rolagem); mais gráficos que a grade = páginas
             "rows": max(0, min(12, int(body.get("rows", old.get("rows", 0)) or 0))),
             "rotate_sec": int(body.get("rotate_sec", old.get("rotate_sec", 0)) or 0) if int(body.get("rotate_sec", old.get("rotate_sec", 0)) or 0) in (0, 10, 20, 30, 60, 120) else 0,
+            # coleta contínua: lê a cada 10 s mesmo com a tela fechada (o gráfico abre já com tudo em 10 s)
+            "always": bool(body.get("always", old.get("always", False))),
             "theme": body.get("theme", old.get("theme", "dark")) if body.get("theme", old.get("theme", "dark")) in ("dark", "light") else "dark"}
 
 
@@ -124,3 +126,17 @@ class Store:
         for k in keys:
             out += [{**f, "if_index": k[1]} for f in self.flaps.get(k, ()) if f["t"] > since]
         return sorted(out, key=lambda f: f["t"])
+
+
+def thin(pts: List[tuple], bucket: int) -> List[tuple]:
+    """Média dos pontos de 10 s em baldes de `bucket` s (janelas longas: a 1ª carga não manda 8640 pontos por gráfico)."""
+    if bucket <= INTERVAL or not pts:
+        return list(pts)
+    acc: Dict[int, list] = {}
+    for t, i, o in pts:
+        b = acc.setdefault(t // bucket * bucket + bucket // 2, [0, 0, 0, 0])
+        if i is not None:
+            b[0] += i; b[2] += 1
+        if o is not None:
+            b[1] += o; b[3] += 1
+    return [(t, round(v[0] / v[2]) if v[2] else None, round(v[1] / v[3]) if v[3] else None) for t, v in sorted(acc.items())]
