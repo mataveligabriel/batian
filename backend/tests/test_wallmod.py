@@ -55,3 +55,22 @@ def test_clean_wall_coleta_continua():
     assert W.clean_wall({"always": True}, ["a"])["always"] is True
     assert W.clean_wall({}, ["a"], {"always": True})["always"] is True
     assert W.clean_wall({}, ["a"])["always"] is False
+
+
+def test_leitura_cedo_nao_infla_a_taxa():
+    s = W.Store()
+    s.feed("d", 1, 1000, 0, 0, "up")
+    s.feed("d", 1, 1010, 1250000, 0, "up")       # 1 Mbit/s
+    s.feed("d", 1, 1013, 2500000, 0, "up")       # contador andou em degrau: 3 s depois (seria 3,3 Mbit/s) — ignorada
+    s.feed("d", 1, 1020, 2500000, 0, "up")       # taxa medida desde 1010
+    assert [p[1] for p in s.series("d", 1)] == [1000000, 1000000]
+
+
+def test_soma_nao_dobra_com_2_leituras_na_mesma_janela():
+    s = W.Store()
+    for dev in ("a", "b"):
+        s.pts[(dev, 1)] = W.deque([(1000, 100, 10), (1010, 100, 10), (1019, 100, 10), (1030, 100, 10)])
+    s.pts[("b", 1)] = W.deque([(1000, 100, 10), (1010, 100, 10), (1030, 100, 10)])   # b sem leitura na janela 1020
+    a = s.agg([{"device_id": "a", "if_index": 1}, {"device_id": "b", "if_index": 1}])
+    assert [x[1] for x in a] == [200, 200, 200]
+    assert [x[0] for x in a] == [1000, 1010, 1030]

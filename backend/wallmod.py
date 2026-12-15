@@ -18,6 +18,7 @@ def hist_step(window_min: int) -> int:
     return 60 if window_min <= 180 else max(60, (window_min * 60 // 300) // 60 * 60)
 WATCH_SEC = 180
 WRAP64 = 2 ** 64
+MIN_DT = 7          # s: abaixo disso a leitura não vira ponto (espera o próximo ciclo)
 
 
 def clean_wall(body: dict, widget_ids: List[str], old: Optional[dict] = None) -> dict:
@@ -83,14 +84,18 @@ class Store:
         """Uma leitura de contadores → ponto (bps) e flap, se houver."""
         k = (dev, idx)
         p = self.raw.get(k)
-        self.raw[k] = {"t": t, "in": hc_in, "out": hc_out, "lc": last_change}
+        # leitura que veio cedo demais (ciclo anterior atrasou): a taxa num intervalo curto sai inflada, porque o equipamento
+        # atualiza os contadores em degraus (Huawei a cada alguns segundos) — mantém a leitura anterior como base
+        early = bool(p) and 0 <= t - p["t"] < MIN_DT
+        if not early:
+            self.raw[k] = {"t": t, "in": hc_in, "out": hc_out, "lc": last_change}
         if p and oper is not None and self.oper.get(k) is not None and (oper != self.oper[k] or
                                                                           (isinstance(last_change, int) and isinstance(p.get("lc"), int) and last_change != p["lc"])):
             self.flaps.setdefault(k, deque(maxlen=200)).append({"t": t, "oper": oper, "was": self.oper[k],
                                                                 "silent": oper == self.oper[k]})
         if oper is not None:
             self.oper[k] = oper
-        if not p or t - p["t"] < 1:
+        if not p or early or t - p["t"] < 1:
             return
         dt = t - p["t"]
         if dt > 3 * INTERVAL:      # a tela ficou fechada (sem leitura rápida): não faz média do buraco, recomeça daqui
@@ -109,9 +114,14 @@ class Store:
         return [x for x in self.pts.get((dev, idx), ()) if x[0] > since]
 
     def agg(self, sources: List[dict], since: float = 0) -> List[tuple]:
-        """Soma de várias interfaces alinhada pelo ciclo (mesmo segundo de leitura arredondado a 10 s)."""
-        acc: Dict[int, list] = {}
+        """Soma de várias interfaces por janela de 10 s.
+
+        Cada interface entra uma vez por janela (média, se caíram 2 leituras na mesma janela — antes somava as duas e
+        o total dobrava) e, se não teve leitura naquela janela, entra com a última dos 30 s anteriores (sem buraco)."""
+        per: List[Dict[int, Tuple[float, float]]] = []
+        keys = set()
         for s in sources:
+            acc: Dict[int, list] = {}
             for t, i, o in self.series(s["device_id"], int(s["if_index"]), since):
                 if s.get("invert"):
                     i, o = o, i
@@ -119,7 +129,21 @@ class Store:
                 b[0] += i or 0
                 b[1] += o or 0
                 b[2] += 1
-        return [(t, v[0], v[1]) for t, v in sorted(acc.items())]
+            m = {k: (v[0] / v[2], v[1] / v[2]) for k, v in acc.items()}
+            per.append(m)
+            keys.update(m)
+        out = []
+        for k in sorted(keys):
+            ti = to = 0.0
+            for m in per:
+                v = m.get(k)
+                if v is None:
+                    v = next((m[k - j * INTERVAL] for j in (1, 2, 3) if k - j * INTERVAL in m), None)
+                if v:
+                    ti += v[0]
+                    to += v[1]
+            out.append((k, round(ti), round(to)))
+        return out
 
     def flaps_of(self, keys: List[Tuple[str, int]], since: float = 0) -> List[dict]:
         out = []
