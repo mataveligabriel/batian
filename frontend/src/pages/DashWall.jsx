@@ -118,7 +118,7 @@ function Chart({ t, pts, hist, flaps, now, win, top, ticks, h, hstep }) {
     </svg>);
 }
 
-function Tile({ w, d, t, now, win, rowH, span, edit, onSize, drag, dropSide, dragging }) {
+function Tile({ w, d, t, now, win, rowH, span, edit, onSize, drag, dropSide, dragging, narrow }) {
   const pts = d?.pts || [];
   const last = pts.filter(p => p[1] != null)[pts.filter(p => p[1] != null).length - 1] || (d?.hist || [])[(d?.hist || []).length - 1];
   const all = [...(d?.hist || []).filter(p => p[0] >= now - win), ...pts];
@@ -140,7 +140,7 @@ function Tile({ w, d, t, now, win, rowH, span, edit, onSize, drag, dropSide, dra
         </div>
       </div>
       <div className="flex flex-1 min-h-0 mr-1.5 mb-1.5">
-      <div className="relative w-12 shrink-0 text-[9px] font-mono" style={{ color: t.dim }} aria-hidden>
+      <div className={`relative ${narrow ? "w-10" : "w-12"} shrink-0 text-[9px] font-mono`} style={{ color: t.dim }} aria-hidden>
         {sc.ticks.map(v => <span key={v} className="absolute right-1 -translate-y-1/2 whitespace-nowrap" style={{ top: `${100 - (v / sc.top) * 100}%` }}>{axisFmt(v)}</span>)}
       </div>
       <div className="relative flex-1 min-w-0 min-h-0" style={{ border: `1px solid ${t.grid}` }}>
@@ -208,7 +208,9 @@ export default function DashWall({ token }) {
     poll(true);
     const t = setInterval(() => poll(false), 10000);
     const c = setInterval(() => setNow(n => n + 1), 1000);
-    return () => { clearInterval(t); clearInterval(c); };
+    const vis = () => { if (document.visibilityState === "visible") poll(true); };
+    document.addEventListener("visibilitychange", vis);
+    return () => { clearInterval(t); clearInterval(c); document.removeEventListener("visibilitychange", vis); };
   }, [cfg?.id, cfg?.wall.window_min]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const wall = draft || cfg?.wall;
@@ -216,29 +218,33 @@ export default function DashWall({ token }) {
   const byId = useMemo(() => Object.fromEntries((cfg?.widgets || []).map(w => [w.id, w])), [cfg]);
   // grade "cabe na tela": colunas × linhas; o que não cabe vira página (com troca automática opcional)
   const [vh, setVh] = useState(window.innerHeight);
+  const [vw, setVw] = useState(window.innerWidth);
   const [page, setPage] = useState(0);
   const bar = useRef(null);
   const [barH, setBarH] = useState(40);
   useEffect(() => {
-    const f = () => { setVh(window.innerHeight); if (bar.current) setBarH(bar.current.offsetHeight); };
+    const f = () => { setVh(window.innerHeight); setVw(window.innerWidth); if (bar.current) setBarH(bar.current.offsetHeight); };
     f(); window.addEventListener("resize", f); document.addEventListener("fullscreenchange", f);
     return () => { window.removeEventListener("resize", f); document.removeEventListener("fullscreenchange", f); };
   }, [cfg?.id, edit]);
+  const phone = vw < 640 && !edit;
+  const cols = !wall ? 1 : edit ? wall.cols : phone ? 1 : vw < 1024 ? Math.min(wall.cols, 2) : wall.cols;
+  const fitOn = !!wall?.rows && !edit && !phone;
   const pages = useMemo(() => {
     if (!wall) return [[]];
     const ids = (wall.order || []).filter(id => byId[id] && byId[id].type !== "optics");
-    if (!wall.rows || edit) return [ids];
-    const cap = wall.cols * wall.rows, out = [];
+    if (!fitOn) return [ids];
+    const cap = cols * wall.rows, out = [];
     let cur = [], used = 0;
     for (const id of ids) {
       const sp = (wall.tiles || {})[id] || { w: 1, h: 1 };
-      const cells = Math.min(sp.w, wall.cols) * Math.min(sp.h, wall.rows);
+      const cells = Math.min(sp.w, cols) * Math.min(sp.h, wall.rows);
       if (cur.length && used + cells > cap) { out.push(cur); cur = []; used = 0; }
       cur.push(id); used += cells;
     }
     if (cur.length || !out.length) out.push(cur);
     return out;
-  }, [wall, byId, edit]);
+  }, [wall, byId, fitOn, cols]);
   const nPages = pages.length;
   useEffect(() => { if (page >= nPages) setPage(0); }, [nPages, page]);
   useEffect(() => {
@@ -250,8 +256,8 @@ export default function DashWall({ token }) {
   if (!cfg) return <div className="fixed inset-0 flex items-center justify-center text-sm" style={{ background: "#1b1d20", color: "#8b9099" }}>Carregando…</div>;
   const order = (wall.order || []).filter(id => byId[id] && byId[id].type !== "optics");
   const shown = pages[Math.min(page, nPages - 1)] || [];
-  const fit = !!wall.rows && !edit;
-  const rowPx = fit ? Math.max(70, Math.floor((vh - barH - 16 - 8 * (wall.rows - 1)) / wall.rows)) : wall.row_h;
+  const fit = fitOn;
+  const rowPx = fit ? Math.max(70, Math.floor((vh - barH - 16 - 8 * (wall.rows - 1)) / wall.rows)) : phone ? Math.max(wall.row_h || 0, 170) : wall.row_h;
   const setW = (p) => setDraft(d => ({ ...(d || cfg.wall), ...p }));
   const save = async () => {
     try {
@@ -307,11 +313,11 @@ export default function DashWall({ token }) {
         <button onClick={() => setPage(p => (p + 1) % nPages)} className="px-2 rounded" style={btn}>›</button>
         <span>página {page + 1} de {nPages}{wall.rotate_sec ? ` · troca a cada ${wall.rotate_sec} s` : ""}</span>
       </div>}
-      <div className="grid gap-2 p-2" style={{ gridTemplateColumns: `repeat(${wall.cols}, minmax(0, 1fr))`, gridAutoRows: `${rowPx}px`, ...(fit ? { height: `${vh - barH - (nPages > 1 ? 28 : 0)}px`, overflow: "hidden" } : {}) }}>
+      <div className="grid gap-2 p-2" style={{ gridTemplateColumns: `repeat(${cols}, minmax(0, 1fr))`, gridAutoRows: `${rowPx}px`, ...(fit ? { height: `${vh - barH - (nPages > 1 ? 28 : 0)}px`, overflow: "hidden" } : {}) }}>
         {(fit ? shown : order).map(id => {
           const span0 = (wall.tiles || {})[id] || { w: 1, h: 1 };
-          const span = { w: Math.min(span0.w, wall.cols), h: fit ? Math.min(span0.h, wall.rows) : span0.h };
-          return <Tile key={id} w={byId[id]} d={data[id]} t={t} now={now} win={win} rowH={rowPx - 40} span={span} edit={edit}
+          const span = { w: Math.min(span0.w, cols), h: fit ? Math.min(span0.h, wall.rows) : phone ? 1 : span0.h };
+          return <Tile key={id} w={byId[id]} d={data[id]} t={t} now={now} win={win} rowH={rowPx - 40} span={span} edit={edit} narrow={phone}
             onSize={(s) => setW({ tiles: { ...(wall.tiles || {}), [id]: s } })}
             dropSide={edit && dragId && dragId !== id && dropAt?.id === id ? (dropAt.after ? "after" : "before") : null} dragging={dragId === id}
             drag={edit ? { draggable: true, onDragStart: (e) => { setDragId(id); try { e.dataTransfer.setData("text/plain", id); } catch { /* ok */ } },

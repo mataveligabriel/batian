@@ -1920,3 +1920,5 @@ Em **Configurações → Automação e alertas → Grupos de alerta do Telegram*
 - Painéis — bloco de incidentes com "fora no mapa de disponibilidade": agora entram também os **enlaces DOWN** (ligações com interface SNMP, porta DOWN e não desligada por shutdown), além dos equipamentos sem ping. Quando o bloco tem **mapas de disponibilidade escolhidos**, eles são o filtro do que está fora (o filtro de tags do bloco não esconde mais equipamento do mapa que não tem a tag).
 
 - Tela de gráficos: a saída (azul) agora tem área preenchida com transparência, como a entrada (verde), também na coleta normal.
+- Tela de gráficos no celular: em tela estreita mostra 1 gráfico por linha (rolando), em tablet até 2 colunas; monitor/TV continuam com a grade salva. Ao voltar para a aba (celular desbloqueado, aba em segundo plano) recarrega tudo na hora.
+- Terminal: ZTE, Huawei e FiberHome abrem com tipo de terminal vt100 (antes xterm-256color) e a tecla apagar é enviada como Ctrl+H — nas CLIs de OLT (ZXAN, MA56xx) o apagar/espaço ficavam quebrados.
