@@ -12,6 +12,8 @@ import asyncssh
 LEGACY_TYPES = {"mikrotik", "cisco", "huawei", "juniper", "ubiquiti", "datacom", "zte", "fiberhome", "tplink", "a10", "other"}
 # device types without a proper "exec" channel -> run commands inside an interactive shell
 SHELL_EXEC_TYPES = {"cisco", "huawei", "juniper", "datacom", "zte", "mikrotik", "fiberhome", "tplink", "a10"}
+# terminal interativo: tipo de terminal simples e tecla apagar como Ctrl+H (^H), que essas CLIs sempre entendem
+PLAIN_TERM_TYPES = {"zte", "huawei", "fiberhome"}
 # commands sent before batch commands in shell mode to disable pagination
 PAGINATION_OFF = {
     "cisco": "terminal length 0",
@@ -352,8 +354,9 @@ class SSHClientWrapper:
 
     async def open_shell(self, cols: int = 120, rows: int = 32):
         assert self.conn is not None
+        # CLIs de OLT (ZTE ZXAN, Huawei MA56xx, FiberHome) se perdem com "xterm-256color": apagar/espaço viram lixo
         self.process = await self.conn.create_process(
-            term_type="xterm-256color", term_size=(cols, rows), encoding=None,
+            term_type="vt100" if self.device_type in PLAIN_TERM_TYPES else "xterm-256color", term_size=(cols, rows), encoding=None,
         )
         return self.process
 

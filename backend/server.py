@@ -48,7 +48,7 @@ from models import (
 )
 import ai_assistant
 import llm
-from ssh_service import SSHClientWrapper, Hop, tcp_ping, LEGACY_TYPES, JUMP_POOL
+from ssh_service import SSHClientWrapper, Hop, tcp_ping, LEGACY_TYPES, JUMP_POOL, PLAIN_TERM_TYPES as ssh_plain_types
 from telnet_service import TelnetClientWrapper
 import vault
 import automation
@@ -13167,11 +13167,14 @@ async def _terminal_session(ws: WebSocket, user_id: str, user_email: str, u: dic
 
         out_task = asyncio.create_task(pump_stdout())
         err_task = asyncio.create_task(pump_stderr())
+        bs_h = (dev.get("device_type") or "") in ssh_plain_types
 
         while True:
             msg = await ws.receive_json()
             if msg.get("type") == "input":
                 data = msg.get("data", "")
+                if bs_h and "\x7f" in data:          # ZTE/Huawei/FiberHome: DEL (tecla apagar do navegador) vira ^H
+                    data = data.replace("\x7f", "\x08")
                 if rec:
                     rec.typed(data)
                 await pol.input(data)
