@@ -10,7 +10,7 @@ import { ChangePasswordDialog } from "@/components/ChangePasswordDialog";
 import { AccountSecurity } from "@/components/AccountSecurity";
 import {
   ChevronDown, LayoutDashboard, Server, TerminalSquare, Play, Radio, KeyRound,
-  Cctv, History, Users as UsersIcon, LogOut, Palette, Settings as SettingsIcon, Siren, ShieldCheck, Archive, ChevronsLeft, ChevronsRight, Network, Gauge, Menu, X, Waves, Globe, Telescope, FileBadge, MonitorUp, Cpu, Router, Waypoints, ScrollText, Activity, BadgeCheck, Wrench, Share2, Cable, ClipboardCheck, Binary, Send, UserX, Radar, ShieldAlert, Bug, Fingerprint, FolderUp, Boxes, BookMarked,
+  Cctv, History, Users as UsersIcon, LogOut, Palette, Settings as SettingsIcon, Siren, ShieldCheck, Archive, ChevronsLeft, ChevronsRight, Network, Gauge, Menu, X, Waves, Globe, Telescope, FileBadge, MonitorUp, ScreenShare, Cpu, Router, Waypoints, ScrollText, Activity, BadgeCheck, Wrench, Share2, Cable, ClipboardCheck, Binary, Send, UserX, Radar, ShieldAlert, Bug, Fingerprint, FolderUp, Boxes, BookMarked,
   UserSearch,
 } from "lucide-react";
 import { PushToggle, InstallHint } from "@/components/PushToggle";
@@ -51,6 +51,7 @@ const MENU = [
     { to: "/web", icon: Globe, label: "Acesso Web", testid: "nav-web" },
     { to: "/winbox", icon: Router, label: "Winbox", testid: "nav-winbox" },
     { to: "/rdp", icon: MonitorUp, label: "Área de Trabalho", testid: "nav-rdp" },
+    { to: "/remote", icon: ScreenShare, label: "Acesso Remoto", testid: "nav-remote" },
     { to: "/agents", icon: Radio, label: "Agentes Remotos", testid: "nav-agents" },
   ] },
   { group: "ops", icon: Wrench, label: "Operação", items: [

@@ -13273,7 +13273,7 @@ async def ws_terminal(ws: WebSocket, device_id: str, token: str = Query(...)):
     await _terminal_session(ws, user_id, user_email, u, dev, lambda: _connect_device(dev))
 
 
-async def _ws_user(ws: WebSocket, token: str):
+async def _ws_user(ws: WebSocket, token: str, module: str = "terminal", label: str = "ao terminal"):
     """Valida o token do WebSocket do terminal; devolve (user_id, email, usuário) ou None (já avisou e fechou)."""
     try:
         payload = decode_token(token)
@@ -13286,11 +13286,358 @@ async def _ws_user(ws: WebSocket, token: str):
         await ws.send_json({"type": "error", "message": "Sessão encerrada — entre novamente"})
         await ws.close()
         return None
-    if not u or u.get("role") == "viewer" or not auth_mod.has_module(u, "terminal"):
-        await ws.send_json({"type": "error", "message": "Seu perfil não tem acesso ao terminal"})
+    if not u or u.get("role") == "viewer" or not auth_mod.has_module(u, module):
+        await ws.send_json({"type": "error", "message": f"Seu perfil não tem acesso {label}"})
         await ws.close()
         return None
     return payload["sub"], payload["email"], u
+
+
+# ---------- Acesso Remoto (agente Windows estilo AnyDesk: bastion-remote.exe) ----------
+import base64
+import remoteacc as ramod
+
+# O agente só faz conexão de SAÍDA para /api/ws/ra/agent (funciona atrás de NAT/CGNAT) e tudo vai cifrado entre agente e
+# BastiON (remoteacc.py). O técnico abre /api/ws/ra/view/{id}: a pessoa aceita na tela (ou, se ela autorizou o acesso
+# automático, entra direto — com faixa de aviso na tela dela enquanto alguém estiver acessando).
+RA_EXE = Path(__file__).parent / "static" / "bastion-remote.exe"
+_ra_conns: Dict[str, "_RaAgent"] = {}
+_ra_key_cache: dict = {}
+
+
+class _RaAgent:
+    def __init__(self, ws: WebSocket, ch, aid: str, info: dict):
+        self.ws, self.ch, self.id, self.info = ws, ch, aid, info
+        self.lock = asyncio.Lock()
+        self.viewer: Optional[dict] = None
+        self.pending: Dict[str, asyncio.Future] = {}
+
+    async def ctrl(self, obj: dict):
+        async with self.lock:                 # cifra e envia na mesma ordem (o contador do nonce depende disso)
+            await self.ws.send_bytes(self.ch.ctrl(obj))
+
+
+async def _ra_key() -> Tuple[str, str]:
+    """Chave fixa X25519 do BastiON (a privada fica cifrada pelo vault; a pública vai dentro do .exe baixado)."""
+    if _ra_key_cache.get("priv"):
+        return _ra_key_cache["priv"], _ra_key_cache["pub"]
+    doc = await db.config.find_one({"key": "remote_key"}, {"_id": 0})
+    if doc and doc.get("priv"):
+        priv = vault.decrypt(doc["priv"])
+        pub = ramod.pub_of(priv)
+    else:
+        priv, pub = ramod.new_static()
+        await db.config.update_one({"key": "remote_key"}, {"$setOnInsert": {"key": "remote_key", "priv": vault.encrypt(priv), "pub": pub,
+                                                                             "created_at": datetime.now(timezone.utc).isoformat()}}, upsert=True)
+        doc = await db.config.find_one({"key": "remote_key"}, {"_id": 0})
+        priv = vault.decrypt(doc["priv"])
+        pub = ramod.pub_of(priv)
+    _ra_key_cache.update(priv=priv, pub=pub)
+    return priv, pub
+
+
+def _ra_ip(ws: WebSocket) -> str:
+    xf = (ws.headers.get("x-forwarded-for") or "").split(",")[0].strip()
+    return xf or (ws.client.host if ws.client else "")
+
+
+async def _ra_viewer_send(v: Optional[dict], obj: dict):
+    if v:
+        try:
+            await v["ws"].send_json(obj)
+        except Exception:
+            pass
+
+
+@app.websocket("/api/ws/ra/agent")
+async def ws_ra_agent(ws: WebSocket):
+    await ws.accept()
+    conn: Optional[_RaAgent] = None
+    aid = None
+    try:
+        hello = await asyncio.wait_for(ws.receive_bytes(), timeout=20)
+        priv, _pub = await _ra_key()
+        reply, ch = ramod.server_handshake(hello, priv)
+        await ws.send_bytes(reply)
+        kind, body = ch.open(await asyncio.wait_for(ws.receive_bytes(), timeout=20))
+        m = json.loads(body) if kind == ramod.T_CTRL else {}
+        if m.get("t") != "hello":
+            raise ramod.ProtoError("agente não se apresentou")
+        info = ramod.clean_hello(m)
+        aid = ramod.clean_id(m.get("id"))
+        doc = await db.remote_agents.find_one({"id": aid}, {"_id": 0}) if aid else None
+        secret = ""
+        if not doc or not ramod.secret_ok(str(m.get("secret") or ""), doc.get("secret_hash", "")):
+            for _ in range(20):
+                aid = ramod.new_id()
+                if not await db.remote_agents.find_one({"id": aid}, {"_id": 1}):
+                    break
+            secret = ramod.new_secret()
+            doc = {"id": aid, "owner_id": None, "name": info["host"] or aid, "secret_hash": ramod.secret_hash(secret), "auto": False,
+                   "created_at": datetime.now(timezone.utc).isoformat()}
+            await db.remote_agents.insert_one(dict(doc))
+        now_iso = datetime.now(timezone.utc).isoformat()
+        await db.remote_agents.update_one({"id": aid}, {"$set": {"host": info["host"], "user": info["user"], "os": info["os"], "ver": info["ver"],
+                                                                 "mode": info["mode"], "monitors": info["monitors"], "ip": _ra_ip(ws), "last_seen": now_iso}})
+        old = _ra_conns.get(aid)
+        if old:
+            try:
+                await old.ws.close()
+            except Exception:
+                pass
+        conn = _RaAgent(ws, ch, aid, info)
+        _ra_conns[aid] = conn
+        await conn.ctrl({"t": "welcome", "id": aid, "secret": secret})
+        last_seen = time.time()
+        while True:
+            kind, body = ch.open(await ws.receive_bytes())
+            v = conn.viewer
+            if kind == ramod.T_FRAME:
+                if v:
+                    try:
+                        await v["ws"].send_bytes(body)
+                    except Exception:
+                        pass
+                continue
+            try:
+                m = json.loads(body)
+            except ValueError:
+                continue
+            t = m.get("t")
+            if t == "ping":
+                if time.time() - last_seen > 120:
+                    last_seen = time.time()
+                    await db.remote_agents.update_one({"id": aid}, {"$set": {"last_seen": datetime.now(timezone.utc).isoformat()}})
+            elif t in ("accept", "deny"):
+                f = conn.pending.pop(str(m.get("sid") or ""), None)
+                if f and not f.done():
+                    f.set_result(t == "accept")
+            elif t == "ended":
+                if v and v["sid"] == m.get("sid"):
+                    conn.viewer = None
+                    await _ra_viewer_send(v, {"type": "ended", "message": ramod.clean_text(m.get("why"), 120) or "acesso encerrado"})
+                    try:
+                        await v["ws"].close()
+                    except Exception:
+                        pass
+            elif t == "note":
+                await _ra_viewer_send(v, {"type": "note", "message": ramod.clean_text(m.get("text"), 300)})
+            elif t == "auto":
+                ok = bool(m.get("ok"))
+                if ok and v:
+                    await db.remote_agents.update_one({"id": aid, "owner_id": v["owner"]}, {"$set": {"auto": True, "auto_by": v["email"],
+                                                                                                  "auto_at": datetime.now(timezone.utc).isoformat()}})
+                await _ra_viewer_send(v, {"type": "auto", "ok": ok, "message": ramod.clean_text(m.get("text"), 200)})
+    except (WebSocketDisconnect, asyncio.TimeoutError):
+        pass
+    except ramod.ProtoError as e:
+        logger.info(f"acesso remoto: agente recusado ({e}) de {_ra_ip(ws)}")
+    except Exception as e:
+        logger.warning(f"acesso remoto (agente {aid}): {e}")
+    finally:
+        if conn and _ra_conns.get(aid) is conn:
+            _ra_conns.pop(aid, None)
+            v, conn.viewer = conn.viewer, None
+            for f in conn.pending.values():
+                if not f.done():
+                    f.set_result(False)
+            await _ra_viewer_send(v, {"type": "ended", "message": "o computador desconectou do BastiON"})
+            if v:
+                try:
+                    await v["ws"].close()
+                except Exception:
+                    pass
+            await db.remote_agents.update_one({"id": aid}, {"$set": {"last_seen": datetime.now(timezone.utc).isoformat()}})
+        try:
+            await ws.close()
+        except Exception:
+            pass
+
+
+@app.websocket("/api/ws/ra/view/{agent_id}")
+async def ws_ra_view(ws: WebSocket, agent_id: str, token: str = Query(...)):
+    await ws.accept()
+    who = await _ws_user(ws, token, "remote", "ao acesso remoto")
+    if not who:
+        return
+    user_id, email, _u = who
+    aid = ramod.clean_id(agent_id)
+    conn = _ra_conns.get(aid) if aid else None
+    doc = await db.remote_agents.find_one({"id": aid}, {"_id": 0}) if aid else None
+    if not conn or not doc:
+        await ws.send_json({"type": "error", "message": "Computador desconectado ou ID inexistente — confira o ID e se o agente está aberto"})
+        await ws.close()
+        return
+    if conn.viewer:
+        await ws.send_json({"type": "error", "message": f"{conn.viewer['email']} já está acessando este computador"})
+        await ws.close()
+        return
+    me = await db.users.find_one({"id": user_id}, {"_id": 0, "name": 1}) or {}
+    opname = ramod.clean_text(me.get("name") or email, 60)
+    # ID de outro operador (ou ainda sem dono) só entra se a pessoa aceitar na tela, como no AnyDesk
+    mine = doc.get("owner_id") == user_id
+    consent = not (mine and doc.get("auto") and conn.info.get("mode") == "auto")
+    sid = os.urandom(12).hex()
+    fut = asyncio.get_running_loop().create_future()
+    conn.pending[sid] = fut
+    view = {"ws": ws, "sid": sid, "user_id": user_id, "email": email, "owner": user_id}
+    try:
+        await conn.ctrl({"t": "req", "sid": sid, "op": opname, "consent": consent})
+        if consent:
+            await ws.send_json({"type": "status", "message": f"Pedido enviado — aguardando a pessoa aceitar na tela de {doc.get('name') or aid} (até 60 s)…"})
+        try:
+            ok = await asyncio.wait_for(fut, timeout=75)
+        except asyncio.TimeoutError:
+            ok = False
+        conn.pending.pop(sid, None)
+        if not ok:
+            await ws.send_json({"type": "error", "message": "A pessoa não aceitou o acesso (recusou ou não respondeu)."})
+            await ws.close()
+            return
+        if _ra_conns.get(aid) is not conn:
+            await ws.send_json({"type": "error", "message": "O computador desconectou"})
+            await ws.close()
+            return
+        if conn.viewer:
+            await ws.send_json({"type": "error", "message": f"{conn.viewer['email']} já está acessando este computador"})
+            await ws.close()
+            return
+        if not doc.get("owner_id"):        # 1º acesso aceito: o computador passa a aparecer na lista deste operador
+            await db.remote_agents.update_one({"id": aid, "owner_id": None}, {"$set": {"owner_id": user_id, "linked_by": email,
+                                                                                       "linked_at": datetime.now(timezone.utc).isoformat()}})
+            doc = await db.remote_agents.find_one({"id": aid}, {"_id": 0}) or doc
+        conn.viewer = view
+        started = datetime.now(timezone.utc)
+        session_id = os.urandom(8).hex()
+        await db.sessions.insert_one({"id": session_id, "user_id": user_id, "user_email": email, "device_id": f"ra:{aid}",
+                                      "device_name": f"{doc.get('name') or aid} (acesso remoto)", "started_at": started.isoformat(),
+                                      "ended_at": None, "duration_seconds": None, "kind": "remote",
+                                      "remote": {"agent_id": aid, "host": conn.info.get("host"), "user": conn.info.get("user"),
+                                                 "ip": doc.get("ip"), "consent": consent}})
+        await conn.ctrl({"t": "start", "sid": sid, "op": opname, "q": 60})
+        await ws.send_json({"type": "ready", "id": aid, "name": doc.get("name") or aid, "host": conn.info.get("host"), "user": conn.info.get("user"),
+                            "os": conn.info.get("os"), "monitors": conn.info.get("monitors", 1), "auto": bool(doc.get("auto")),
+                            "mine": doc.get("owner_id") == user_id, "agent_mode": conn.info.get("mode")})
+        try:
+            while True:
+                m = await ws.receive_json()
+                t = m.get("t") if isinstance(m, dict) else None
+                if conn.viewer is not view or _ra_conns.get(aid) is not conn:
+                    break
+                if t == "ack":
+                    await conn.ctrl({"t": "ack"})
+                elif t == "full":
+                    await conn.ctrl({"t": "full"})
+                elif t == "stop":
+                    break
+                elif t == "auto":
+                    if doc.get("owner_id") != user_id:
+                        await ws.send_json({"type": "note", "message": "Só quem tem este computador na lista pode ativar o acesso automático."})
+                    else:
+                        await conn.ctrl({"t": "auto_req", "op": opname})
+                        await ws.send_json({"type": "note", "message": "Pedido de acesso automático enviado — a pessoa precisa aceitar e confirmar o administrador (UAC) na tela dela."})
+                else:
+                    c = ramod.clean_input(m) if isinstance(m, dict) else None
+                    if c:
+                        await conn.ctrl(c)
+        except (WebSocketDisconnect, RuntimeError):
+            pass
+        finally:
+            if conn.viewer is view:
+                conn.viewer = None
+                try:
+                    await conn.ctrl({"t": "stop", "sid": sid})
+                except Exception:
+                    pass
+            ended = datetime.now(timezone.utc)
+            await db.sessions.update_one({"id": session_id}, {"$set": {"ended_at": ended.isoformat(),
+                                                                       "duration_seconds": int((ended - started).total_seconds())}})
+    except WebSocketDisconnect:
+        pass
+    finally:
+        conn.pending.pop(sid, None)
+        try:
+            await ws.close()
+        except Exception:
+            pass
+
+
+def _ra_public(d: dict) -> dict:
+    c = _ra_conns.get(d["id"])
+    return {"id": d["id"], "id_fmt": ramod.fmt_id(d["id"]), "name": d.get("name") or d["id"], "host": d.get("host", ""), "user": d.get("user", ""),
+            "os": d.get("os", ""), "ver": d.get("ver", ""), "ip": d.get("ip", ""), "auto": bool(d.get("auto")), "tags": d.get("tags") or [],
+            "mode": (c.info.get("mode") if c else d.get("mode")) or "attended", "online": bool(c), "busy": bool(c and c.viewer),
+            "busy_by": (c.viewer or {}).get("email") if c else None, "last_seen": d.get("last_seen"), "linked_at": d.get("linked_at"),
+            "notes": d.get("notes", "")}
+
+
+@api.get("/remote/agents")
+async def ra_list(user: dict = Depends(get_current_user)):
+    _no_viewer(user)
+    docs = await db.remote_agents.find({"owner_id": user["id"]}, {"_id": 0, "secret_hash": 0}).to_list(2000)
+    out = [_ra_public(d) for d in docs]
+    out.sort(key=lambda x: (not x["online"], x["name"].lower()))
+    return {"agents": out, "exe": RA_EXE.exists()}
+
+
+@api.put("/remote/agents/{agent_id}")
+async def ra_update(agent_id: str, body: dict, user: dict = Depends(get_current_user)):
+    _no_viewer(user)
+    upd = {}
+    if "name" in body:
+        upd["name"] = ramod.clean_text(body.get("name"), 60)
+    if "notes" in body:
+        upd["notes"] = str(body.get("notes") or "")[:500]
+    if "tags" in body:
+        upd["tags"] = clean_op_tags(body.get("tags"))
+    if "auto" in body and not body.get("auto"):
+        upd["auto"] = False                   # desliga: volta a pedir permissão a cada acesso
+    if not upd:
+        raise HTTPException(400, "Nada para alterar")
+    r = await db.remote_agents.update_one({"id": agent_id, "owner_id": user["id"]}, {"$set": upd})
+    if not r.matched_count:
+        raise HTTPException(404, "Computador não encontrado")
+    return _ra_public(await db.remote_agents.find_one({"id": agent_id}, {"_id": 0}))
+
+
+@api.delete("/remote/agents/{agent_id}")
+async def ra_delete(agent_id: str, user: dict = Depends(get_current_user)):
+    """Tira da lista. Se estiver online, o agente remove o acesso automático (se houver) e fecha."""
+    _no_viewer(user)
+    d = await db.remote_agents.find_one({"id": agent_id, "owner_id": user["id"]}, {"_id": 0, "id": 1})
+    if not d:
+        raise HTTPException(404, "Computador não encontrado")
+    c = _ra_conns.get(agent_id)
+    if c:
+        try:
+            await c.ctrl({"t": "uninstall"})
+        except Exception:
+            pass
+    await db.remote_agents.delete_one({"id": agent_id})
+    return {"ok": True, "was_online": bool(c)}
+
+
+@api.get("/remote/agent.exe")
+async def ra_download(url: str = "", user: dict = Depends(get_current_user)):
+    """O agente com o endereço do BastiON e a chave pública dele anexados (nada secreto no arquivo)."""
+    _no_viewer(user)
+    if not RA_EXE.exists():
+        raise HTTPException(404, "O agente (static/bastion-remote.exe) não está nesta instalação do BastiON")
+    _priv, pub = await _ra_key()
+    try:
+        blob = ramod.exe_with_config(RA_EXE.read_bytes(), url, pub)
+    except ramod.ProtoError as e:
+        raise HTTPException(400, str(e))
+    return Response(content=blob, media_type="application/octet-stream",
+                    headers={"Content-Disposition": 'attachment; filename="bastion-remote.exe"', "Cache-Control": "no-store"})
+
+
+@api.get("/remote/info")
+async def ra_info(user: dict = Depends(get_current_user)):
+    _no_viewer(user)
+    _priv, pub = await _ra_key()
+    fp = hashlib.sha256(base64.b64decode(pub)).hexdigest()[:16]
+    return {"exe": RA_EXE.exists(), "fingerprint": ":".join(fp[i:i + 4] for i in range(0, 16, 4)), "online": len(_ra_conns)}
 
 
 @app.websocket("/api/ws/agent-terminal/{agent_id}")

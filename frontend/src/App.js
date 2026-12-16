@@ -23,6 +23,8 @@ import DashWall from "@/pages/DashWall";
 import OpsPanels from "@/pages/OpsPanels";
 import Rpki from "@/pages/Rpki";
 import Rdp from "@/pages/Rdp";
+import RemoteAccess from "@/pages/RemoteAccess";
+import RemoteView from "@/pages/RemoteView";
 import Agents from "@/pages/Agents";
 import SshKey from "@/pages/SshKey";
 import Sessions from "@/pages/Sessions";
@@ -94,6 +96,7 @@ function App() {
           <Route path="/login" element={<Login />} />
           <Route path="/sla/report" element={<ProtectedRoute><SlaReport /></ProtectedRoute>} />
           <Route path="/wall/d/:id" element={<ProtectedRoute><DashWall /></ProtectedRoute>} />
+          <Route path="/remote/view/:id" element={<ProtectedRoute><RemoteView /></ProtectedRoute>} />
           <Route element={<ProtectedShell />}>
             <Route path="/dashboard" element={<Dashboard />} />
             <Route path="/incidents" element={<Incidents />} />
@@ -135,6 +138,7 @@ function App() {
             <Route path="/backbone" element={<Backbone />} />
             <Route path="/rpki" element={<Rpki />} />
             <Route path="/rdp" element={<Rdp />} />
+            <Route path="/remote" element={<RemoteAccess />} />
             <Route path="/agents" element={<Agents />} />
             <Route path="/ssh-key" element={<SshKey />} />
             <Route path="/sessions" element={<Sessions />} />
