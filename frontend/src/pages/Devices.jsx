@@ -18,6 +18,16 @@ import { VendorScanDialog } from "@/components/VendorScanDialog";
 import { ExportDevicesDialog } from "@/components/ExportDevicesDialog";
 import { BulkEditDevicesDialog } from "@/components/BulkEditDevicesDialog";
 
+const VIEW_KEY = "bastion_devices_view";
+// elemento que rola a lista (a própria página tem overflow; senão, o primeiro pai que rola)
+function scrollParent(el) {
+  for (let e = el; e && e !== document.body; e = e.parentElement) {
+    const o = getComputedStyle(e).overflowY;
+    if ((o === "auto" || o === "scroll") && e.scrollHeight > e.clientHeight) return e;
+  }
+  return null;
+}
+
 export const DEVICE_TYPES = [
   ["linux", "Linux / Unix"], ["mikrotik", "Mikrotik RouterOS"], ["cisco", "Cisco IOS/NX-OS"], ["huawei", "Huawei VRP"], ["juniper", "Juniper Junos"],
   ["ubiquiti", "Ubiquiti"], ["datacom", "Datacom DmOS"], ["zte", "ZTE (OLT / Switch)"], ["fiberhome", "FiberHome (OLT)"], ["tplink", "TP-Link (OLT)"], ["a10", "A10 Thunder (CGNAT)"], ["other", "Outro (legado)"],
@@ -47,9 +57,11 @@ function SnmpButton({ d, busy, onTest, size = "h-8" }) {
 export default function Devices() {
   const [devices, setDevices] = useState([]);
   const [agents, setAgents] = useState([]);
-  const [q, setQ] = useState("");
-  const [tagFilter, setTagFilter] = useState("");
-  const [typeFilter, setTypeFilter] = useState("");
+  // filtros e posição da lista ficam guardados: sair e voltar para Equipamentos continua no mesmo grupo/tipo/busca
+  const [view0] = useState(() => { try { return JSON.parse(localStorage.getItem(VIEW_KEY) || "{}") || {}; } catch { return {}; } });
+  const [q, setQ] = useState(view0.q || "");
+  const [tagFilter, setTagFilter] = useState(view0.tag || "");
+  const [typeFilter, setTypeFilter] = useState(view0.type || "");
   const [open, setOpen] = useState(false);
   const [editing, setEditing] = useState(null);
   const [cloneOf, setCloneOf] = useState(null);
@@ -60,7 +72,7 @@ export default function Devices() {
   const [sendOpen, setSendOpen] = useState(false);
   const [bulkOpen, setBulkOpen] = useState(false);
   const [selected, setSelected] = useState(() => new Set());
-  const [statusFilter, setStatusFilter] = useState("");
+  const [statusFilter, setStatusFilter] = useState(view0.status || "");
   const [pinging, setPinging] = useState(false);
   const [snmpBusy, setSnmpBusy] = useState(() => new Set());
   const [snmpAll, setSnmpAll] = useState(false);
@@ -186,9 +198,31 @@ export default function Devices() {
 
   // ---- desenho em partes: com milhares de equipamentos, montar todas as linhas de uma vez travava a tela ----
   const PAGE = 150;
-  const [limit, setLimit] = useState(PAGE);
-  useEffect(() => { setLimit(PAGE); }, [q, tagFilter, typeFilter, statusFilter]);
-  useEffect(() => { setTypeFilter(""); }, [tagFilter]);
+  const [limit, setLimit] = useState(Math.max(PAGE, Number(view0.limit) || 0));
+  const restoring = useRef(true);              // 1ª montagem: não zera o que veio guardado
+  useEffect(() => { if (!restoring.current) setLimit(PAGE); }, [q, tagFilter, typeFilter, statusFilter]);
+  useEffect(() => { if (!restoring.current) setTypeFilter(""); }, [tagFilter]);
+  useEffect(() => { restoring.current = false; }, []);
+  useEffect(() => {
+    try { localStorage.setItem(VIEW_KEY, JSON.stringify({ q, tag: tagFilter, type: typeFilter, status: statusFilter, limit, scroll: view0.scroll || 0 })); } catch { /* ok */ }
+  }, [q, tagFilter, typeFilter, statusFilter, limit]); // eslint-disable-line react-hooks/exhaustive-deps
+  // rolagem: guarda ao sair e volta para o mesmo ponto quando a lista carregar
+  const pageRef = useRef(null);
+  const scrolled = useRef(false);
+  useEffect(() => {
+    const sc = scrollParent(pageRef.current);
+    return () => {
+      try {
+        const v = JSON.parse(localStorage.getItem(VIEW_KEY) || "{}");
+        localStorage.setItem(VIEW_KEY, JSON.stringify({ ...v, scroll: sc ? sc.scrollTop : window.scrollY }));
+      } catch { /* ok */ }
+    };
+  }, []);
+  useEffect(() => {
+    if (scrolled.current || !devices.length || !view0.scroll) return;
+    scrolled.current = true;
+    requestAnimationFrame(() => { const sc = scrollParent(pageRef.current); if (sc) sc.scrollTop = view0.scroll; else window.scrollTo(0, view0.scroll); });
+  }, [devices.length]); // eslint-disable-line react-hooks/exhaustive-deps
   const shown = useMemo(() => filtered.slice(0, limit), [filtered, limit]);
   const more = filtered.length - shown.length;
   const sentinel = useRef(null);
@@ -271,7 +305,7 @@ export default function Devices() {
   const viaName = (d) => (d.vpn_id ? `VPN · ${vpns.find(v => v.id === d.vpn_id)?.name || "?"}` : agentName(d.agent_id));
 
   return (
-    <div className="p-4 md:p-6 flex-1 overflow-y-auto" data-testid="devices-page">
+    <div ref={pageRef} className="p-4 md:p-6 flex-1 overflow-y-auto" data-testid="devices-page">
       <div className="flex items-start justify-between flex-wrap gap-3 mb-6">
         <div>
           <h1 className="font-heading text-2xl sm:text-[1.75rem] font-semibold tracking-tight text-slate-100 mt-1">Equipamentos</h1>
