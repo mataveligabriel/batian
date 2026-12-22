@@ -109,3 +109,12 @@ def test_datas_sem_fuso_do_mongo():
     s = {"start": t0, "start_exact": True, "first_seen": t0, "last_seen": t0 + timedelta(hours=1), "end_seen": None, "prev_poll": None}
     assert L.session_match(s, datetime(2026, 12, 22, 10, 30, tzinfo=timezone.utc)) == "certo"
     assert L.block_match({"alloc_at": t0, "free_at": None}, datetime(2026, 12, 22, 11, 0, tzinfo=timezone.utc))
+
+
+def test_log_a10_nat_otr():
+    r = L.parse_cgn_line("NAT-OTR-T: 100.68.16.193 -> 203.0.113.148:22528,23039")
+    assert r == {"action": "alloc", "proto": "TCP", "inside": "100.68.16.193", "nat_ip": "203.0.113.148", "p1": 22528, "p2": 23039}
+    r = L.parse_cgn_line("<190>Dec 22 13:53:01 A10 NAT-OTR-U: 100.64.2.74 -> 198.51.100.41:57344,57855")
+    assert r["proto"] == "UDP" and r["p1"] == 57344 and r["action"] == "alloc"
+    assert L.parse_cgn_line("NAT-FTR-T: 100.68.16.193 -> 203.0.113.148:22528,23039")["action"] == "free"
+    assert L.parse_cgn_line("NAT-XTR-T: 100.68.16.193 -> 203.0.113.148:22528,23039") is None

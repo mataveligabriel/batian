@@ -1954,3 +1954,4 @@ Módulo de permissão próprio "Registro de IPs" (dados de cliente). **Toda busc
 - Registro de IPs: a busca aceita prefixo (ex.: o PD `2804:…::/56`); o status do BNG é gravado logo depois da lista (antes do verbose) e o verbose espera só 2 s de silêncio por comando.
 - Registro de IPs: busca por IP privado mostra também por qual IP público e portas ele saía (log de CGN) e tem "Consultar o A10 agora" (consulta ao vivo, só para o momento atual).
 - Equipamentos: grupo, tipo, status, busca e a posição da lista ficam guardados no navegador — sair e voltar continua de onde estava.
+- Registro de IPs: leitura do log do A10 no formato `NAT-OTR-T: <privado> -> <público>:<ini>,<fim>` (O = bloco alocado; F/C/D/R = liberado; T = TCP, U = UDP).

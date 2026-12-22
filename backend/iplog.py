@@ -207,12 +207,26 @@ def _reserved(ip: str) -> bool:
     return a.is_multicast or a.is_loopback or a.is_unspecified or ip.startswith(("0.", "255."))
 
 
+# A10 ACOS (LSN, log sem lote): "NAT-OTR-T: 100.64.16.193 -> 203.0.113.148:22528,23039"
+#   NAT-<x>TR-<proto>: O = bloco aberto (alocado); F/C/D/R = liberado; proto T = TCP, U = UDP, I = ICMP
+_A10_TR = re.compile(r"NAT-([A-Z])TR-([A-Z])\s*:\s*(\d{1,3}(?:\.\d{1,3}){3})(?::\d+)?\s*->\s*(\d{1,3}(?:\.\d{1,3}){3})\s*:\s*(\d{1,5})\s*[,\-~]\s*(\d{1,5})", re.I)
+_A10_ACT = {"O": "alloc", "F": "free", "C": "free", "D": "free", "R": "free"}
+_A10_PROTO = {"T": "TCP", "U": "UDP", "I": "ICMP"}
+
+
 def parse_cgn_line(msg: str) -> Optional[dict]:
     """Mensagem de alocação/liberação de bloco de portas do A10 -> {action, proto, inside, nat_ip, p1, p2}.
 
     Tolerante ao formato: procura o IP interno (100.64/10 ou privado), o IP público com a faixa de portas
     (IP:ini-fim, IP:porta, "port(s) ini-fim" / "ini - fim") e a ação pelas palavras (alloc/free...)."""
     m = msg or ""
+    t = _A10_TR.search(m)
+    if t:
+        act = _A10_ACT.get(t.group(1).upper())
+        p1, p2 = int(t.group(5)), int(t.group(6))
+        if not act or not (0 < p1 <= p2 <= 65535) or not _private(t.group(3)):
+            return None
+        return {"action": act, "proto": _A10_PROTO.get(t.group(2).upper(), t.group(2).upper()), "inside": t.group(3), "nat_ip": t.group(4), "p1": p1, "p2": p2}
     act = "free" if _FREE.search(m) else "alloc" if _ALLOC.search(m) else None
     if not act:
         return None
@@ -222,7 +236,7 @@ def parse_cgn_line(msg: str) -> Optional[dict]:
     if not inside or not nat:
         return None
     p1 = p2 = None
-    r = re.search(re.escape(nat) + r"\s*[:/]\s*(\d{1,5})(?:\s*[-~]\s*(\d{1,5}))?", m)
+    r = re.search(re.escape(nat) + r"\s*[:/]\s*(\d{1,5})(?:\s*[-~,]\s*(\d{1,5}))?", m)
     if not r:
         r = re.search(r"(?:ports?|port-range|port_range|range)\s*[:=]?\s*\(?\s*(\d{1,5})(?:\s*[-~]\s*|\s+to\s+)(\d{1,5})", m, re.I)
     if not r:
