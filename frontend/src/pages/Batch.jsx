@@ -6,6 +6,7 @@ import { Card } from "@/components/ui/card";
 import { Textarea } from "@/components/ui/textarea";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
+import { GroupPill } from "@/components/GroupPill";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Badge } from "@/components/ui/badge";
@@ -243,13 +244,9 @@ export default function Batch() {
             <input value={q} onChange={e => setQ(e.target.value)} placeholder="Buscar por nome, IP ou tag…" data-testid="batch-search"
                    className="w-full h-8 pl-8 pr-2 rounded-md bg-sunken border border-line text-sm text-slate-100 focus:outline-none focus:border-brand" />
           </div>
-          <div className="flex flex-wrap gap-1.5 mb-2" data-testid="batch-tags">
-            {[["", "Todas", devices.length], ...allTags.map(t => [t, t, countByTag[t]]), ...(countByTag.__none__ ? [["__none__", "Sem tag", countByTag.__none__]] : [])].map(([v, l, n]) => (
-              <button key={v || "all"} onClick={() => setTag(v)} data-testid={`batch-tag-${v || "all"}`}
-                      className={`px-2 py-0.5 rounded-md text-xs border ${tag === v ? "bg-brand border-brand text-onbrand" : "bg-surface border-line text-slate-300 hover:border-line2"}`}>
-                {l} <span className={tag === v ? "text-onbrand/70" : "text-slate-500"}>{n}</span>
-              </button>
-            ))}
+          <div className="mb-2" data-testid="batch-tags">
+            <GroupPill value={tag} onChange={setTag} allCount={devices.length} testid="batch-group-pill"
+              options={[...allTags.map(t => [t, t, countByTag[t]]), ...(countByTag.__none__ ? [["__none__", "Sem tag", countByTag.__none__]] : [])]} />
           </div>
           {vendorsInTag.length > 1 && (
             <div className="flex flex-wrap items-center gap-1.5 mb-2" data-testid="batch-vendors">
@@ -267,7 +264,9 @@ export default function Batch() {
           )}
           <div className="max-h-[520px] overflow-y-auto -mx-2">
             {shown.length === 0 && <div className="px-2 py-4 text-sm text-slate-500" data-testid="batch-empty">Nenhum equipamento com esse filtro.</div>}
-            {groups.map(([g, list]) => {
+            {!tag && !q && !vendor && shown.length > 0 && <div className="px-2 py-4 text-sm text-slate-500" data-testid="batch-pick-group">
+              Escolha um grupo acima (ou busque pelo nome/IP) para listar os equipamentos.{selected.length ? ` ${selected.length} selecionado(s).` : ""}</div>}
+            {(tag || q || vendor) && groups.map(([g, list]) => {
               const ids = list.map(d => d.id);
               const on = ids.filter(id => selected.includes(id)).length;
               const isClosed = !closed.has(g) && !q && !tag && !vendor;

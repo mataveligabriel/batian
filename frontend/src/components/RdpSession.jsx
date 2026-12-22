@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from "react";
 import Guacamole from "guacamole-common-js";
 import { wsUrl } from "@/lib/api";
+import { usePageActive } from "@/lib/pageActive";
 import { Button } from "@/components/ui/button";
 import { toast } from "sonner";
 import { Loader2, X, Maximize2, ClipboardPaste, Keyboard, RefreshCw, FolderUp, Upload, Copy, Send } from "lucide-react";
@@ -21,6 +22,9 @@ function saveBlob(blob, name) {
 export function RdpSession({ ticket, name, target, onClose, onRetry }) {
   const boxRef = useRef(null);
   const clientRef = useRef(null);
+  const active = usePageActive();                        // tela escondida (outro menu aberto): teclado não vai para o remoto
+  const activeRef = useRef(active);
+  activeRef.current = active;
   const panelRef = useRef(null);
   const remoteClipRef = useRef(null);
   const [phase, setPhase] = useState("connecting");      // connecting | on | ended
@@ -91,7 +95,7 @@ export function RdpSession({ ticket, name, target, onClose, onRetry }) {
     el.oncontextmenu = (e) => e.preventDefault();
 
     // teclado vai para o computador remoto, menos quando estou digitando no painel (área de transferência)
-    const typingHere = () => { const a = document.activeElement; return !!(a && panelRef.current && panelRef.current.contains(a) && /^(TEXTAREA|INPUT)$/.test(a.tagName)); };
+    const typingHere = () => { if (!activeRef.current) return true; const a = document.activeElement; return !!(a && panelRef.current && panelRef.current.contains(a) && /^(TEXTAREA|INPUT)$/.test(a.tagName)); };
     const kbd = new Guacamole.Keyboard(document);
     kbd.onkeydown = (k) => { if (typingHere()) return true; client.sendKeyEvent(1, k); return false; };
     kbd.onkeyup = (k) => { if (typingHere()) return true; client.sendKeyEvent(0, k); return false; };

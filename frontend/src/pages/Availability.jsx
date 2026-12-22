@@ -16,6 +16,7 @@ import {
 } from "lucide-react";
 import { ImportMapDialog, downloadMap } from "@/components/MapTransfer";
 import { AvailCleanup } from "@/components/AvailCleanup";
+import { usePageActive } from "@/lib/pageActive";
 import { VOICE_DEFAULT, VOICE_PRESETS, INTROS, listVoices, guessGender, speakAlert, stopAlerts, alertText, ttsSupported, useVoiceAlerts, effectiveVoice, primeAudio, useAutoUnlock, SERVER_VOICES, setTtsSource } from "@/lib/voiceAlert";
 
 // Paleta própria do mapa (independe do tema do app: o mapa é sempre "sala escura")
@@ -1373,6 +1374,7 @@ function SettingsDlg({ init, onClose, onSaved }) {
 
 // ------------------------------------------------------------------ página
 export default function Availability() {
+  const pageOn = usePageActive();          // tela em segundo plano não apaga nada com a tecla Delete
   const [params, setParams] = useSearchParams();
   const [list, setList] = useState(null);
   const [mapId, setMapId] = useState(() => params.get("m") || ls.get("bastion_avail_map", ""));
@@ -1552,7 +1554,7 @@ export default function Availability() {
     setSelected(null);
   };
   useEffect(() => {
-    const k = (e) => { if (editing && (e.key === "Delete" || e.key === "Backspace") && selected && !/input|textarea/i.test(e.target.tagName)) delSel(); };
+    const k = (e) => { if (pageOn && editing && (e.key === "Delete" || e.key === "Backspace") && selected && !/input|textarea/i.test(e.target.tagName)) delSel(); };
     window.addEventListener("keydown", k); return () => window.removeEventListener("keydown", k);
   });
   const delMap = async () => {

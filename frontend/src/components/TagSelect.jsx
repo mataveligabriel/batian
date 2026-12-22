@@ -1,5 +1,6 @@
 import React, { useMemo, useState } from "react";
 import { Search, ChevronRight, ChevronDown } from "lucide-react";
+import { GroupPill } from "@/components/GroupPill";
 
 /** Seleção de equipamentos agrupada por tag: os grupos vêm fechados; marca o grupo inteiro pela caixa da tag
  *  ou abre o grupo e escolhe os equipamentos um a um. Um equipamento com várias tags aparece em cada grupo.
@@ -9,8 +10,15 @@ export function TagSelect({ devices, selected, onChange, extra, testid = "tag-se
   const sel = useMemo(() => (selected instanceof Set ? selected : new Set(selected || [])), [selected]);
   const [open, setOpen] = useState(() => new Set());
   const [q, setQ] = useState("");
+  const [tag, setTag] = useState("");                    // grupo escolhido no seletor ("" = nenhum: a lista fica vazia)
   const t = q.trim().toLowerCase();
-  const groups = useMemo(() => {
+  const tagOpts = useMemo(() => {
+    const c = new Map();
+    for (const d of devices || []) for (const tg of (d.tags || []).length ? d.tags : ["__none__"]) c.set(tg, (c.get(tg) || 0) + 1);
+    return [...c.entries()].sort((a, b) => (a[0] === "__none__") - (b[0] === "__none__") || a[0].localeCompare(b[0], "pt-BR", { numeric: true }))
+      .map(([g, n]) => [g, g === "__none__" ? "Sem tag" : g, n]);
+  }, [devices]);
+  const allGroups = useMemo(() => {
     const m = new Map();
     for (const d of devices || []) {
       if (t && !`${d.name} ${d.host || ""} ${(d.tags || []).join(" ")} ${d.device_type || ""}`.toLowerCase().includes(t)) continue;
@@ -23,6 +31,8 @@ export function TagSelect({ devices, selected, onChange, extra, testid = "tag-se
     for (const list of m.values()) list.sort((a, b) => a.name.localeCompare(b.name));
     return [...m.entries()].sort((a, b) => (a[0] === "__none__") - (b[0] === "__none__") || a[0].localeCompare(b[0]));
   }, [devices, t]);
+  // sem grupo escolhido e sem busca, não lista nada (com muitos grupos a lista ficava enorme)
+  const groups = tag ? allGroups.filter(([g]) => g === tag) : (t || tagOpts.length < 2) ? allGroups : [];
   const setMany = (ids, on) => {
     const n = new Set(sel);
     ids.forEach(id => (on ? n.add(id) : n.delete(id)));
@@ -33,17 +43,19 @@ export function TagSelect({ devices, selected, onChange, extra, testid = "tag-se
 
   return (
     <div className="space-y-2" data-testid={testid}>
+      {tagOpts.length > 1 && <GroupPill value={tag} onChange={setTag} options={tagOpts} allLabel="Escolha o grupo" testid={`${testid}-group`} />}
       <div className="relative">
         <Search className="w-3.5 h-3.5 absolute left-2.5 top-1/2 -translate-y-1/2 text-slate-500" />
         <input value={q} onChange={e => setQ(e.target.value)} placeholder="buscar tag, nome ou IP…" data-testid={`${testid}-search`}
           className="w-full h-8 pl-8 pr-2 rounded-md bg-sunken border border-line text-sm text-slate-100 focus:outline-none focus:border-brand" />
       </div>
       <div className={`${maxHeight} overflow-y-auto border border-line rounded-md divide-y divide-line/70`}>
-        {groups.length === 0 && <div className="px-3 py-4 text-xs text-slate-500">Nenhum equipamento{t ? " com essa busca" : ""}.</div>}
+        {groups.length === 0 && <div className="px-3 py-4 text-xs text-slate-500">
+          {!tag && !t && tagOpts.length > 1 ? "Escolha um grupo acima (ou busque) para listar os equipamentos." : `Nenhum equipamento${t ? " com essa busca" : ""}.`}</div>}
         {groups.map(([g, list]) => {
           const ids = list.map(d => d.id);
           const on = ids.filter(id => sel.has(id)).length;
-          const isOpen = open.has(g) || !!t;
+          const isOpen = open.has(g) || !!t || !!tag;
           return (
             <div key={g} data-testid={`${testid}-g-${g}`}>
               <div className="flex items-center gap-2 px-2 py-1.5 bg-panel text-sm">

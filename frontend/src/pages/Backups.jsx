@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useRef, useState } from "react";
 import { useSearchParams } from "react-router-dom";
 import { api, formatApiError } from "@/lib/api";
 import { Button } from "@/components/ui/button";
+import { GroupPill } from "@/components/GroupPill";
 import { Card } from "@/components/ui/card";
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { toast } from "sonner";
@@ -187,12 +188,8 @@ export default function Backups() {
                      className="w-full h-8 pl-8 pr-2 rounded-md bg-sunken border border-line text-sm text-slate-100 focus:outline-none focus:border-brand" />
             </div>
             <div className="flex flex-wrap gap-1.5" data-testid="backup-tags">
-              {[["", "Todas", summary.length], ...allTags.map(t => [t, t, countByTag[t]]), ...(countByTag.__none__ ? [["__none__", "Sem tag", countByTag.__none__]] : [])].map(([v, l, n]) => (
-                <button key={v || "all"} onClick={() => setTag(v)} data-testid={`backup-tag-${v || "all"}`}
-                        className={`px-2 py-0.5 rounded-md text-xs border ${tag === v ? "bg-brand border-brand text-onbrand" : "bg-surface border-line text-slate-300 hover:border-line2"}`}>
-                  {l} <span className={tag === v ? "text-onbrand/70" : "text-slate-500"}>{n}</span>
-                </button>
-              ))}
+              <GroupPill value={tag} onChange={setTag} allCount={summary.length} testid="backup-group-pill"
+                options={[...allTags.map(t => [t, t, countByTag[t]]), ...(countByTag.__none__ ? [["__none__", "Sem tag", countByTag.__none__]] : [])]} />
               {failTotal > 0 && (
                 <button onClick={() => setOnlyFail(!onlyFail)} data-testid="backup-only-fail" aria-pressed={onlyFail}
                         className={`px-2 py-0.5 rounded-md text-xs border ${onlyFail ? "bg-red-500/20 border-red-400/50 text-red-200" : "border-line text-red-300 hover:border-red-400/40"}`}>
@@ -208,7 +205,9 @@ export default function Backups() {
           {summary.length === 0 && <div className="p-6 text-sm text-slate-500">Nenhum backup ainda. Clique em "Backup agora".</div>}
           {summary.length > 0 && shown.length === 0 && <div className="p-6 text-sm text-slate-500" data-testid="backup-empty">Nenhum equipamento com esse filtro.</div>}
           <div className="max-h-[66vh] overflow-y-auto">
-            {groups.map(([g, list]) => {
+            {!tag && !q && !onlyFail && shown.length > 0 && allTags.length > 1 && <div className="p-6 text-sm text-slate-500" data-testid="backup-pick-group">
+              Escolha um grupo acima (ou busque pelo nome) para listar os equipamentos.</div>}
+            {(tag || q || onlyFail || allTags.length < 2) && groups.map(([g, list]) => {
               const isClosed = closed.has(g) && !q;
               const bad = list.filter(x => !x.last_ok).length;
               return (
