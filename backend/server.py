@@ -284,6 +284,7 @@ async def startup():
     _bg_tasks.append(asyncio.create_task(_bng_stats_loop()))
     _bg_tasks.append(asyncio.create_task(_bb_loop()))
     _bg_tasks.append(asyncio.create_task(_login_index_loop()))
+    _bg_tasks.append(asyncio.create_task(_iplog_loop()))
     _bg_tasks.append(asyncio.create_task(_wall_loop()))
     _bg_tasks.append(asyncio.create_task(_siem_loop()))
     _bg_tasks.append(asyncio.create_task(_ti_loop()))
@@ -18267,6 +18268,295 @@ async def _bng_lookup(user: dict, login: str, tag: str = "") -> dict:
             raw = f"não consegui ler os registros do AAA: {e}"
     raw = "\n\n".join(f"== {t['bng']} · {t['command']}\n{t['output']}" for t in tries) + ("\n\n== registros do AAA\n" + raw if raw else "")
     return {"configured": True, "online": False, "reasons": reasons, "raw": raw, "bngs": [d["name"] for d in devs], "errors": errors[:5]}
+
+
+# ---------- Registro de IPs: quem estava com qual IP (BNG) e qual bloco de portas do CGNAT (A10), por data e hora ----------
+from zoneinfo import ZoneInfo
+import iplog as ipl
+
+IPLOG_DEFAULTS = {"enabled": True, "poll_min": 5, "verbose_budget": 150, "retention_days": 365, "tz": "America/Sao_Paulo",
+                  "cgn_enabled": True, "cgn_port": 65014, "cgn_allow": []}
+_iplog_rt: Dict[str, Any] = {"running": False, "bngs": {}}
+
+
+async def _iplog_cfg() -> dict:
+    d = await db.config.find_one({"key": "iplog"}, {"_id": 0}) or {}
+    return {**IPLOG_DEFAULTS, **{k: v for k, v in d.items() if k in IPLOG_DEFAULTS}}
+
+
+async def _iplog_bng(dev: dict, cfg: dict) -> dict:
+    """Uma leitura do BNG: abre as sessões novas, fecha as que sumiram e completa (verbose) a hora exata de entrada."""
+    vendor = (dev.get("device_type") or "").lower()
+    now = datetime.now(timezone.utc)
+    st = await db.config.find_one({"key": f"iplog_bng:{dev['id']}"}, {"_id": 0}) or {}
+    prev_poll = st.get("last_ok")
+    if vendor == "huawei":
+        out = (await asyncio.wait_for(_bng_run(dev, [ipl.HW_LIST_CMD], timeout=300), 360))[0]
+        rows = ipl.parse_hw_list(out)
+    elif vendor in accessdiag.BNG_LIST_CMD:
+        out = (await asyncio.wait_for(_bng_run(dev, [accessdiag.BNG_LIST_CMD[vendor]], timeout=300), 360))[0]
+        rows = [{"uid": 0, "user": r["user"], "truncated": False, "interface": r.get("interface", ""), "ipv4": r.get("ip", ""),
+                 "mac": (r.get("mac") or "").lower(), "vlan": "", "pd": "", "access": "PPPoE"} for r in accessdiag.parse_login_list(out, vendor)]
+    else:
+        raise RuntimeError(f"tipo de BNG ainda não suportado no registro de IPs ({vendor or 'sem tipo'})")
+    open_docs = {d["key"]: d async for d in db.ip_sessions.find({"bng_id": dev["id"], "end_seen": None}, {"_id": 0, "key": 1, "pds": 1})}
+    if not rows:
+        raise RuntimeError("a lista de usuários do BNG veio vazia (sessões abertas mantidas)")
+    if len(open_docs) > 200 and len(rows) < len(open_docs) * 0.5:
+        # leitura parcial (saída cortada, BNG lento): não fecha metade dos clientes por engano
+        raise RuntimeError(f"leitura parcial: {len(rows)} usuários contra {len(open_docs)} abertos — nada fechado nesta rodada")
+    new, gone, pd_upd = ipl.diff(open_docs, rows)
+    keep = timedelta(days=int(cfg["retention_days"]))
+    if new:
+        docs = []
+        for r in new:
+            docs.append({"id": os.urandom(8).hex(), "bng_id": dev["id"], "bng": dev["name"], "key": ipl.skey(r), "uid": r["uid"],
+                         "user": r["user"], "user_l": r["user"].lower(), "user_truncated": r["truncated"], "ipv4": r["ipv4"], "mac": r["mac"],
+                         "interface": r["interface"], "vlan": r["vlan"], "pds": [r["pd"]] if r["pd"] else [], "wan6": "", "ndra": "",
+                         "acct_session": "", "start": now, "start_exact": False, "first_seen": now, "prev_poll": prev_poll,
+                         "last_seen": now, "end_seen": None, "verbose_needed": vendor == "huawei", "verbose_tries": 0, "expire_at": None})
+        for i in range(0, len(docs), 1000):
+            await db.ip_sessions.insert_many(docs[i:i + 1000], ordered=False)
+    if gone:
+        for i in range(0, len(gone), 1000):
+            await db.ip_sessions.update_many({"bng_id": dev["id"], "key": {"$in": gone[i:i + 1000]}, "end_seen": None},
+                                             {"$set": {"end_seen": now, "expire_at": now + keep}})
+    for k, pd in pd_upd:
+        await db.ip_sessions.update_one({"bng_id": dev["id"], "key": k, "end_seen": None}, {"$addToSet": {"pds": pd}})
+    await db.ip_sessions.update_many({"bng_id": dev["id"], "end_seen": None}, {"$set": {"last_seen": now}})
+    # detalhe (hora exata de entrada, login inteiro, IPv6 da WAN): primeiro quem acabou de entrar, depois o que ficou da 1ª leitura
+    done = 0
+    budget = int(cfg["verbose_budget"])
+    if vendor == "huawei" and budget > 0:
+        pend = await db.ip_sessions.find({"bng_id": dev["id"], "end_seen": None, "verbose_needed": True},
+                                         {"_id": 0, "id": 1, "uid": 1, "user": 1, "user_truncated": 1, "ipv4": 1, "prev_poll": 1, "verbose_tries": 1}
+                                         ).sort("first_seen", -1).to_list(budget)
+        if pend:
+            outs = await asyncio.wait_for(_bng_run(dev, [ipl.verbose_cmd(p["uid"], p["user"], p.get("user_truncated")) for p in pend], timeout=60),
+                                          60 + 8 * len(pend))
+            for p, o in zip(pend, outs):
+                v = ipl.parse_hw_verbose(o, cfg["tz"])
+                upd: Dict[str, Any] = {"verbose_tries": int(p.get("verbose_tries") or 0) + 1}
+                if v and v["ipv4"] == p["ipv4"] and v["user"].lower().startswith(p["user"].lower()):
+                    start = ipl.plausible_start(v["start"], now, p.get("prev_poll"))
+                    upd.update(user=v["user"], user_l=v["user"].lower(), user_truncated=False, wan6=v["wan6"], ndra=v["ndra"],
+                               acct_session=v["acct_session"], domain=v["domain"], verbose_needed=False)
+                    if start:
+                        upd.update(start=start, start_exact=True)
+                    if v["pd"]:
+                        await db.ip_sessions.update_one({"id": p["id"]}, {"$addToSet": {"pds": v["pd"]}})
+                    done += 1
+                elif upd["verbose_tries"] >= 3:
+                    upd["verbose_needed"] = False
+                await db.ip_sessions.update_one({"id": p["id"]}, {"$set": upd})
+    backlog = await db.ip_sessions.count_documents({"bng_id": dev["id"], "end_seen": None, "verbose_needed": True})
+    res = {"key": f"iplog_bng:{dev['id']}", "bng": dev["name"], "last_ok": now, "users": len(rows), "new": len(new), "gone": len(gone),
+           "detailed": done, "backlog": backlog, "error": "", "took": round((datetime.now(timezone.utc) - now).total_seconds(), 1)}
+    await db.config.update_one({"key": res["key"]}, {"$set": res}, upsert=True)
+    return res
+
+
+async def _iplog_run():
+    if _iplog_rt["running"]:
+        return
+    _iplog_rt["running"] = True
+    try:
+        cfg = await _iplog_cfg()
+        acc = await _access_cfg()
+        devs = await db.devices.find({"id": {"$in": acc.get("bngs") or []}}, {"_id": 0}).to_list(50)
+        sem = asyncio.Semaphore(3)
+
+        async def one(d):
+            async with sem:
+                try:
+                    _iplog_rt["bngs"][d["id"]] = await _iplog_bng(d, cfg)
+                except Exception as e:
+                    msg = f"{type(e).__name__}: {str(e)[:200]}"
+                    logger.warning(f"registro de IPs {d.get('name')}: {msg}")
+                    await db.config.update_one({"key": f"iplog_bng:{d['id']}"}, {"$set": {"key": f"iplog_bng:{d['id']}", "bng": d["name"],
+                                                                                         "error": msg, "error_at": datetime.now(timezone.utc)}}, upsert=True)
+        await asyncio.gather(*[one(d) for d in devs])
+    finally:
+        _iplog_rt["running"] = False
+
+
+async def _iplog_loop():
+    await asyncio.sleep(120)
+    try:
+        await db.ip_sessions.create_index("expire_at", expireAfterSeconds=0)
+        await db.ip_sessions.create_index([("bng_id", 1), ("end_seen", 1)])
+        await db.ip_sessions.create_index([("ipv4", 1), ("first_seen", -1)])
+        await db.ip_sessions.create_index([("pds", 1), ("first_seen", -1)])
+        await db.ip_sessions.create_index([("wan6", 1), ("first_seen", -1)], sparse=True)
+        await db.ip_sessions.create_index([("user_l", 1), ("first_seen", -1)])
+        await db.ip_sessions.create_index("id", unique=True)
+        await db.iplog_audit.create_index("at", expireAfterSeconds=5 * 365 * 86400)
+    except Exception as e:
+        logger.warning(f"registro de IPs (índices): {e}")
+    while True:
+        cfg = await _iplog_cfg()
+        t0 = time.monotonic()
+        if cfg["enabled"]:
+            try:
+                await _iplog_run()
+            except Exception as e:
+                logger.warning(f"registro de IPs: {e}")
+        await asyncio.sleep(max(30, int(cfg["poll_min"]) * 60 - (time.monotonic() - t0)))
+
+
+def _iplog_parse_at(at: str, tz: str) -> datetime:
+    s = (at or "").strip()
+    if not s:
+        return datetime.now(timezone.utc)
+    try:
+        d = datetime.fromisoformat(s.replace("Z", "+00:00"))
+    except ValueError:
+        raise HTTPException(400, "Data e hora inválidas (ex.: 2026-12-22T10:30)")
+    if d.tzinfo is None:
+        d = d.replace(tzinfo=ZoneInfo(tz))
+    return d.astimezone(timezone.utc)
+
+
+def _iplog_sess_out(s: dict, how: Optional[str]) -> dict:
+    iso = lambda v: ipl.aw(v).isoformat() if isinstance(v, datetime) else v   # noqa: E731
+    return {"match": how, "user": s.get("user"), "user_truncated": s.get("user_truncated"), "bng": s.get("bng"), "ipv4": s.get("ipv4"),
+            "pds": s.get("pds") or [], "wan6": s.get("wan6") or "", "mac": s.get("mac"), "interface": s.get("interface"), "vlan": s.get("vlan"),
+            "start": iso(s.get("start")), "start_exact": bool(s.get("start_exact")), "first_seen": iso(s.get("first_seen")),
+            "prev_poll": iso(s.get("prev_poll")), "last_seen": iso(s.get("last_seen")), "end_seen": iso(s.get("end_seen")),
+            "online": s.get("end_seen") is None, "acct_session": s.get("acct_session") or ""}
+
+
+async def _iplog_sessions_at(q: dict, t: datetime) -> Tuple[List[dict], List[dict]]:
+    """Sessões que batem no instante t (com a certeza) e, se nenhuma bater, as mais próximas antes/depois."""
+    cand = await db.ip_sessions.find({"$and": [q, {"first_seen": {"$lte": t + timedelta(hours=2)}},
+                                               {"$or": [{"end_seen": None}, {"end_seen": {"$gte": t - timedelta(hours=2)}}]}]},
+                                     {"_id": 0}).sort("first_seen", -1).to_list(200)
+    hits = [(s, ipl.session_match(s, t)) for s in cand]
+    hits = [_iplog_sess_out(s, h) for s, h in hits if h]
+    hits.sort(key=lambda x: x["match"] != "certo")
+    near = []
+    if not hits:
+        before = await db.ip_sessions.find({"$and": [q, {"first_seen": {"$lte": t}}]}, {"_id": 0}).sort("first_seen", -1).to_list(2)
+        after = await db.ip_sessions.find({"$and": [q, {"first_seen": {"$gt": t}}]}, {"_id": 0}).sort("first_seen", 1).to_list(2)
+        near = [_iplog_sess_out(s, None) for s in before + after]
+    return hits, near
+
+
+@api.get("/iplog/search")
+async def iplog_search(ip: str, at: str = "", port: int = 0, user: dict = Depends(get_current_user)):
+    """IP (v4 privado/público ou v6) + data/hora (+ porta, para IP público do CGNAT) -> cliente."""
+    _no_viewer(user)
+    cfg = await _iplog_cfg()
+    ip = (ip or "").strip()
+    kind = ipl.ip_kind(ip)
+    if not kind:
+        raise HTTPException(400, "IP inválido")
+    ip = str(ipaddress.ip_address(ip))
+    t = _iplog_parse_at(at, cfg["tz"])
+    await db.iplog_audit.insert_one({"at": datetime.now(timezone.utc), "user_id": user["id"], "email": user.get("email"), "ip": ip,
+                                     "port": port or None, "when": t})
+    out: Dict[str, Any] = {"ip": ip, "kind": kind, "at": t.isoformat(), "port": port or None, "sessions": [], "near": [], "blocks": []}
+    if kind == "ipv6":
+        out["sessions"], out["near"] = await _iplog_sessions_at({"$or": [{"pds": {"$in": ipl.v6_candidates(ip)}}, {"wan6": ip}]}, t)
+        return out
+    out["sessions"], out["near"] = await _iplog_sessions_at({"ipv4": ip}, t)
+    if kind == "ipv4-public":
+        bq: Dict[str, Any] = {"nat_ip": ip, "alloc_at": {"$lte": t}, "$or": [{"free_at": None}, {"free_at": {"$gte": t}}]}
+        if port:
+            bq.update(p1={"$lte": port}, p2={"$gte": port})
+        blocks = await db.cgn_blocks.find(bq, {"_id": 0}).sort("alloc_at", -1).to_list(300 if not port else 20)
+        names = {d["id"]: d["name"] async for d in db.devices.find({"id": {"$in": list({b.get("cgnat_id") for b in blocks})}},
+                                                                   {"_id": 0, "id": 1, "name": 1})}
+        res = []
+        for b in blocks[:60 if not port else 20]:
+            ss, near = await _iplog_sessions_at({"ipv4": b["inside"]}, t)
+            res.append({"inside": b["inside"], "nat_ip": b["nat_ip"], "ports": f"{b['p1']}-{b['p2']}" if b["p2"] != b["p1"] else str(b["p1"]),
+                        "proto": b.get("proto") or "", "cgnat": names.get(b.get("cgnat_id"), ""), "alloc_at": ipl.aw(b["alloc_at"]).isoformat(),
+                        "free_at": ipl.aw(b["free_at"]).isoformat() if b.get("free_at") else None, "free_implicit": bool(b.get("free_implicit")),
+                        "sessions": ss, "near": near})
+        out["blocks"] = res
+        out["blocks_total"] = len(blocks)
+        if not blocks:
+            f = (await db.cgn_blocks.find_one({}, {"_id": 0, "alloc_at": 1}, sort=[("alloc_at", 1)]) or {}).get("alloc_at")
+            out["cgn_first"] = ipl.aw(f).isoformat() if f else None
+    return out
+
+
+@api.get("/iplog/login")
+async def iplog_login(q: str, user: dict = Depends(get_current_user)):
+    """Histórico de IPs de um login (os últimos 200)."""
+    _no_viewer(user)
+    q = (q or "").strip().lower()
+    if len(q) < 3:
+        raise HTTPException(400, "Digite pelo menos 3 letras do login")
+    await db.iplog_audit.insert_one({"at": datetime.now(timezone.utc), "user_id": user["id"], "email": user.get("email"), "login": q})
+    docs = await db.ip_sessions.find({"user_l": q}, {"_id": 0}).sort("first_seen", -1).to_list(200)
+    if not docs:
+        docs = await db.ip_sessions.find({"user_l": {"$regex": "^" + re.escape(q)}}, {"_id": 0}).sort("first_seen", -1).to_list(200)
+    return {"sessions": [_iplog_sess_out(s, None) for s in docs]}
+
+
+@api.get("/iplog/status")
+async def iplog_status(user: dict = Depends(get_current_user)):
+    _no_viewer(user)
+    cfg = await _iplog_cfg()
+    bngs = await db.config.find({"key": {"$regex": "^iplog_bng:"}}, {"_id": 0}).to_list(50)
+    acc = await _access_cfg()
+    ids = acc.get("bngs") or []
+    bngs = [b for b in bngs if b["key"].split(":", 1)[1] in ids]
+    cgn = await db.config.find_one({"key": "iplog_cgn_status"}, {"_id": 0}) or {}
+    first = await db.ip_sessions.find_one({}, {"_id": 0, "first_seen": 1}, sort=[("first_seen", 1)])
+    return {"settings": cfg if user.get("role") == "admin" else {k: cfg[k] for k in ("poll_min", "retention_days", "tz")},
+            "is_admin": user.get("role") == "admin", "running": _iplog_rt["running"], "bngs": bngs, "bng_configured": len(ids),
+            "cgnat_configured": len(acc.get("cgnats") or []), "cgn": cgn,
+            "open_sessions": await db.ip_sessions.count_documents({"end_seen": None}),
+            "first_seen": ipl.aw(first["first_seen"]).isoformat() if first else None,
+            "blocks_open": await db.cgn_blocks.count_documents({"free_at": None})}
+
+
+class IpLogSettingsIn(BaseModel):
+    enabled: bool = True
+    poll_min: int = 5
+    verbose_budget: int = 150
+    retention_days: int = 365
+    tz: str = "America/Sao_Paulo"
+    cgn_enabled: bool = True
+    cgn_port: int = 65014
+    cgn_allow: List[str] = []
+
+
+@api.put("/iplog/settings")
+async def iplog_settings(body: IpLogSettingsIn, _: dict = Depends(require_admin)):
+    try:
+        ZoneInfo(body.tz)
+    except Exception:
+        raise HTTPException(400, "Fuso horário inválido (ex.: America/Sao_Paulo)")
+    allow = []
+    for x in body.cgn_allow[:20]:
+        try:
+            allow.append(str(ipaddress.ip_address(str(x).strip())))
+        except ValueError:
+            raise HTTPException(400, f"IP inválido na lista de origens do A10: {x}")
+    d = {"key": "iplog", "enabled": body.enabled, "poll_min": max(2, min(60, body.poll_min)), "verbose_budget": max(0, min(1000, body.verbose_budget)),
+         "retention_days": max(365, min(1825, body.retention_days)), "tz": body.tz, "cgn_enabled": body.cgn_enabled,
+         "cgn_port": max(1025, min(65535, body.cgn_port)), "cgn_allow": allow}
+    await db.config.update_one({"key": "iplog"}, {"$set": d}, upsert=True)
+    return await _iplog_cfg()
+
+
+@api.post("/iplog/poll")
+async def iplog_poll(user: dict = Depends(get_current_user)):
+    _no_viewer(user)
+    if not _iplog_rt["running"]:
+        _bg(_iplog_run())
+    return {"running": True}
+
+
+@api.post("/iplog/test-line")
+async def iplog_test_line(body: dict, user: dict = Depends(get_current_user)):
+    """Testa como o BastiON entende uma linha do log de CGN do A10."""
+    _no_viewer(user)
+    return {"result": ipl.parse_cgn_line(str(body.get("line") or "")[:2000])}
 
 
 # ----- índice de logins PPPoE: achar o cliente por parte do nome ("emerson" → emersonrodrigues, emerson.silva…) -----

@@ -21,6 +21,7 @@ load_dotenv(ROOT_DIR / ".env")
 
 import incidents  # noqa: E402
 import logparse as lp  # noqa: E402
+import cgnlogd  # noqa: E402
 
 log = logging.getLogger("logd")
 RCVBUF = 8 * 1024 * 1024
@@ -90,6 +91,7 @@ class LogCollector:
         self.listen: dict = {}
         self.stats = {"syslog": 0, "trap": 0, "dropped": 0, "invalid": 0, "v3": 0, "community": 0}
         self.ttl_days = None
+        self.cgn = cgnlogd.CgnLog(db, lp.parse_syslog)     # logs de CGN do A10 por TCP (Registro de IPs)
 
     # ---------- equipamentos ----------
     async def refresh_devices(self):
@@ -370,14 +372,19 @@ class LogCollector:
         await self._safe("equipamentos", self.refresh_devices())
         await self._safe("config", self.reload())
         await self._safe("abertos", self.restore_open())
+        await self._safe("cgn índices", self.cgn.ensure_indexes())
+        await self._safe("cgn", self.cgn.reload())
         n = 0
         while True:
             await asyncio.sleep(1)
             n += 1
             await self._safe("flush", self.flush())
+            await self._safe("cgn flush", self.cgn.flush())
             if n % 30 == 0:
                 await self._safe("config", self.reload())
                 await self._safe("fontes", self.write_sources())
+                await self._safe("cgn", self.cgn.reload())
+                await self._safe("cgn status", self.cgn.write_status())
             if n % 60 == 0:
                 await self._safe("equipamentos", self.refresh_devices())
                 self.actions.extend(self.engine.sweep())

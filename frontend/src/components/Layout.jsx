@@ -42,6 +42,7 @@ const MENU = [
   ] },
   { group: "accessnet", icon: Cable, label: "Rede de Acesso", items: [
     { to: "/acesso/cliente", icon: UserSearch, label: "Ficha do cliente", testid: "nav-access-client" },
+    { to: "/acesso/ips", icon: History, label: "Registro de IPs", testid: "nav-iplog" },
     { to: "/gpon", icon: Cable, label: "OLTs e PONs (GPON)", testid: "nav-gpon" },
     { to: "/olt-script", icon: Cpu, label: "Script de OLT", testid: "nav-oltgen" },
   ] },

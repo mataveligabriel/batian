@@ -4,6 +4,7 @@ export const MODULES = [
   { key: "incidents", label: "Incidentes", path: "/incidents", desc: "alarmes da rede (Zabbix, LibreNMS, BastiON) e incidentes de segurança do SOC; reconhecer e resolver" },
   { key: "ipam", label: "Inventário e IPAM", path: "/ipam", desc: "prefixos, IPs em uso, blocos livres, inventário e NetBox" },
   { key: "compliance", label: "Conformidade", path: "/compliance", desc: "regras de configuração e inventário de firmware" },
+  { key: "iplog", label: "Registro de IPs", path: "/acesso/ips", desc: "quem estava com cada IP (BNG) e porta do CGNAT, por data e hora; toda busca fica registrada" },
   { key: "gpon", label: "Rede de Acesso (GPON e Ficha do cliente)", path: "/gpon", desc: "sinal e estado das ONUs, queda em massa, ficha do cliente com diagnóstico (OLT + PPPoE)" },
   { key: "bgpmon", label: "Monitor BGP", path: "/bgp-monitor", desc: "sessões BGP e sequestro/vazamento dos prefixos" },
   { key: "bgpdoc", label: "Documentação BGP", path: "/bgp-doc", desc: "grupos, communities, prefixos, pares e config BGP padrão" },

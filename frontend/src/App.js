@@ -24,6 +24,7 @@ import OpsPanels from "@/pages/OpsPanels";
 import Rpki from "@/pages/Rpki";
 import Rdp from "@/pages/Rdp";
 import RemoteAccess from "@/pages/RemoteAccess";
+import IpLog from "@/pages/IpLog";
 import RemoteView from "@/pages/RemoteView";
 import Agents from "@/pages/Agents";
 import SshKey from "@/pages/SshKey";
@@ -114,6 +115,7 @@ function App() {
             <Route path="/servidor" element={<ProtectedRoute adminOnly><ServerHealth /></ProtectedRoute>} />
             <Route path="/gpon" element={<Gpon />} />
             <Route path="/acesso/cliente" element={<AccessClient />} />
+            <Route path="/acesso/ips" element={<IpLog />} />
             <Route path="/compliance" element={<Compliance />} />
             <Route path="/soc/commands" element={<CmdPolicy />} />
             <Route path="/soc/siem" element={<Siem />} />
