@@ -94,7 +94,7 @@ export default function IpLog() {
   const a10cfg = `cgnv6 server SYSLOG-BASTION ${window.location.hostname}\n  health-check-disable\n  port ${cfg?.cgn_port || 65014} tcp\n    health-check-disable\n!\ncgnv6 service-group SYSLOG tcp\n  member SYSLOG-BASTION ${cfg?.cgn_port || 65014}`;
 
   return (
-    <div className="space-y-4" data-testid="iplog-page">
+    <div className="p-4 md:p-6 flex-1 min-h-0 overflow-y-auto space-y-4" data-testid="iplog-page">
       <div>
         <h1 className="text-xl font-semibold text-slate-100">Registro de IPs</h1>
         <p className="text-sm text-slate-400 mt-1 max-w-3xl">Quem estava com um IP numa data e hora. IP privado ou IPv6: direto pelas sessões do BNG.
@@ -118,7 +118,7 @@ export default function IpLog() {
         {res.sessions.length > 0 && <div className="space-y-2">{res.kind === "ipv4-public" && <div className="text-xs text-slate-400">IP público direto no cliente (sem CGNAT):</div>}
           {res.sessions.map((s, i) => <Session key={i} s={s} />)}</div>}
         {res.kind !== "ipv4-public" && !res.sessions.length && <Near list={res.near} />}
-        {res.kind === "ipv4-private" && <div className="rounded-md border border-line p-3 space-y-2 text-xs" data-testid="iplog-nat">
+        {(res.kind === "ipv4-private" || (res.nat || []).length > 0) && <div className="rounded-md border border-line p-3 space-y-2 text-xs" data-testid="iplog-nat">
           <div className="text-sm text-slate-200">Saía para a internet por (CGNAT)</div>
           {(res.nat || []).length ? (res.nat || []).map((b, i) => <div key={i} className="text-slate-300">
             IP público <span className="font-mono text-slate-100">{b.nat_ip}</span> · portas <span className="font-mono text-slate-100">{b.ports}</span> {b.proto}
@@ -141,7 +141,7 @@ export default function IpLog() {
               {" "}→ IP privado <span className="font-mono text-slate-100">{b.inside}</span> · bloco de {fmt(b.alloc_at)} até {b.free_at ? fmt(b.free_at) : "agora"}{b.free_implicit ? " (fim pela realocação do bloco)" : ""}</div>
             {b.sessions.length ? b.sessions.map((s, j) => <Session key={j} s={s} />) : <Near list={b.near} />}
           </div>)}
-          {!res.blocks.length && !res.sessions.length && <div className="text-sm text-slate-400">Nenhum bloco de portas registrado para este IP público nesse instante.
+          {!res.blocks.length && !res.sessions.length && !(res.nat || []).length && <div className="text-sm text-slate-400">Nenhum bloco de portas registrado para este IP público nesse instante.
             {res.cgn_first ? ` O registro do CGNAT começa em ${fmt(res.cgn_first)}.` : " O BastiON ainda não recebeu log de CGN do A10 (veja abaixo como ligar)."}</div>}
         </div>}
       </Card>}

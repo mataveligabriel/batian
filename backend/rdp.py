@@ -97,9 +97,21 @@ def clamp_size(w, h) -> Tuple[int, int]:
     return w - w % 2, h - h % 2
 
 
+def drive_path(session_id: str) -> str:
+    """Pasta da sessão dentro do container do guacd (some quando o guacd é recriado no update)."""
+    sid = re.sub(r"[^0-9a-f]", "", (session_id or "").lower())[:32] or "x"
+    return f"/tmp/bastion-rdp-{sid}"
+
+
 def rdp_params(host: str, port: int, username: str, password: str, domain: str, width: int, height: int,
-               security: str = "any", layout: str = "pt-br-qwerty", admin: bool = False) -> Dict[str, str]:
-    return {
+               security: str = "any", layout: str = "pt-br-qwerty", admin: bool = False, session_id: str = "",
+               files: bool = True) -> Dict[str, str]:
+    drive = {}
+    if files and session_id:
+        # unidade "BastiON" no computador remoto: o que o técnico envia cai nela; o que for copiado para a pasta
+        # Download dela vai para o navegador do técnico. Uma pasta por sessão (não mistura arquivos de sessões).
+        drive = {"enable-drive": "true", "drive-name": "BastiON", "drive-path": drive_path(session_id), "create-drive-path": "true"}
+    return {**drive,
         "hostname": host, "port": str(port), "username": username, "password": password, "domain": domain,
         "security": security if security in SECURITY else "any", "ignore-cert": "true",
         "width": str(width), "height": str(height), "dpi": "96", "color-depth": "24",

@@ -224,7 +224,8 @@ def parse_cgn_line(msg: str) -> Optional[dict]:
     if t:
         act = _A10_ACT.get(t.group(1).upper())
         p1, p2 = int(t.group(5)), int(t.group(6))
-        if not act or not (0 < p1 <= p2 <= 65535) or not _private(t.group(3)):
+        # o lado de dentro é o que vem antes do "->", seja qual for a faixa (há rede usando 100.133.x, fora do 100.64/10)
+        if not act or not (0 < p1 <= p2 <= 65535) or _reserved(t.group(3)) or _reserved(t.group(4)):
             return None
         return {"action": act, "proto": _A10_PROTO.get(t.group(2).upper(), t.group(2).upper()), "inside": t.group(3), "nat_ip": t.group(4), "p1": p1, "p2": p2}
     act = "free" if _FREE.search(m) else "alloc" if _ALLOC.search(m) else None

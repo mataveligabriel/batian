@@ -66,7 +66,7 @@ export default function RemoteAccess() {
   };
 
   return (
-    <div className="space-y-4" data-testid="remote-page">
+    <div className="p-4 md:p-6 flex-1 min-h-0 overflow-y-auto space-y-4" data-testid="remote-page">
       <div>
         <h1 className="text-xl font-semibold text-slate-100 flex items-center gap-2"><ScreenShare className="h-5 w-5" />Acesso Remoto</h1>
         <p className="text-sm text-slate-400 mt-1 max-w-3xl">Mande o agente para a pessoa, ela executa e passa o ID que aparece na tela. Cada acesso precisa da permissão dela,

@@ -4149,7 +4149,7 @@ async def ws_rdp(ws: WebSocket, ticket: str, token: str = Query(...), w: int = Q
             tun = webproxy.Tunnel(wrapper)
             host, port = "127.0.0.1", await tun.local(t["host"], t["port"])
         await g.open(rdp.rdp_params(host, port, t["username"], t["password"], t["domain"], width, height,
-                                    t["security"], t["layout"], t["admin"]), width, height)
+                                    t["security"], t["layout"], t["admin"], session_id=session_id), width, height)
         t["password"] = ""
 
         async def down():
@@ -18473,8 +18473,9 @@ async def iplog_search(ip: str, at: str = "", port: int = 0, user: dict = Depend
         out["sessions"], out["near"] = await _iplog_sessions_at({"$or": [{"pds": {"$in": cands}}, {"wan6": ip}]}, t)
         return out
     out["sessions"], out["near"] = await _iplog_sessions_at({"ipv4": ip}, t)
-    if kind == "ipv4-private":
-        # por qual IP público e portas esse IP privado saía para a internet naquele instante (log de CGN do A10)
+    if kind.startswith("ipv4"):
+        # por qual IP público e portas esse IP interno saía para a internet naquele instante (log de CGN do A10).
+        # Vale para qualquer IPv4: há rede com o lado de dentro do CGNAT fora do 100.64/10 (ex.: 100.133.x)
         nb = await db.cgn_blocks.find({"inside": ip, "alloc_at": {"$lte": t}, "$or": [{"free_at": None}, {"free_at": {"$gte": t}}]},
                                       {"_id": 0}).sort("alloc_at", -1).to_list(50)
         names = {d["id"]: d["name"] async for d in db.devices.find({"id": {"$in": list({b.get("cgnat_id") for b in nb})}},
