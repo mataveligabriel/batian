@@ -60,6 +60,12 @@ export default function IpLog() {
   const [cfg, setCfg] = useState(null);
   const [line, setLine] = useState("");
   const [lineRes, setLineRes] = useState(undefined);
+  const [live, setLive] = useState(null);           // consulta ao A10 agora (IP privado -> IP público)
+  const askA10 = async (addr) => {
+    setLive({ busy: true });
+    try { setLive((await api.post("/accessnet/cgnat/publics", { ip: addr })).data); }
+    catch (er) { setLive(null); toast.error(formatApiError(er)); }
+  };
   const pub = useMemo(() => isPublicV4(ip.trim()), [ip]);
 
   const loadSt = async () => { try { const r = (await api.get("/iplog/status")).data; setSt(r); setCfg(c => c || { ...r.settings, cgn_allow: (r.settings.cgn_allow || []).join(", ") }); } catch (e) { toast.error(formatApiError(e)); } };
@@ -69,6 +75,7 @@ export default function IpLog() {
     e?.preventDefault();
     if (!ip.trim()) return;
     setBusy(true);
+    setLive(null);
     try { setRes((await api.get("/iplog/search", { params: { ip: ip.trim(), at: `${date}T${time.length === 5 ? `${time}:00` : time}`, port: pub && port ? Number(port) : 0 } })).data); }
     catch (er) { toast.error(formatApiError(er)); setRes(null); } finally { setBusy(false); }
   };
@@ -111,6 +118,22 @@ export default function IpLog() {
         {res.sessions.length > 0 && <div className="space-y-2">{res.kind === "ipv4-public" && <div className="text-xs text-slate-400">IP público direto no cliente (sem CGNAT):</div>}
           {res.sessions.map((s, i) => <Session key={i} s={s} />)}</div>}
         {res.kind !== "ipv4-public" && !res.sessions.length && <Near list={res.near} />}
+        {res.kind === "ipv4-private" && <div className="rounded-md border border-line p-3 space-y-2 text-xs" data-testid="iplog-nat">
+          <div className="text-sm text-slate-200">Saía para a internet por (CGNAT)</div>
+          {(res.nat || []).length ? (res.nat || []).map((b, i) => <div key={i} className="text-slate-300">
+            IP público <span className="font-mono text-slate-100">{b.nat_ip}</span> · portas <span className="font-mono text-slate-100">{b.ports}</span> {b.proto}
+            <span className="text-slate-500"> · {b.cgnat || "A10"} · bloco de {fmt(b.alloc_at)} até {b.free_at ? fmt(b.free_at) : "agora"}</span></div>)
+            : <div className="text-slate-500">Nenhum bloco de portas registrado para este IP nesse horário{res.cgn_first ? ` (o registro do CGNAT começa em ${fmt(res.cgn_first)})` : " — o BastiON ainda não está gravando o log de CGN do A10"}.</div>}
+          <div className="flex items-center gap-2 pt-1">
+            <Button size="sm" variant="secondary" disabled={live?.busy} onClick={() => askA10(res.ip)} data-testid="iplog-a10-now">{live?.busy ? "Consultando o A10…" : "Consultar o A10 agora"}</Button>
+            <span className="text-slate-500">mostra o IP público e as portas que ele usa neste momento (não serve para horário passado)</span></div>
+          {live && !live.busy && (live.items || []).map((it, i) => <div key={i} className="text-slate-300">
+            <span className="text-slate-500">{it.cgnat}: </span>{it.error ? <span className="text-red-400">{it.error}</span>
+              : it.found ? <>IP público <span className="font-mono text-slate-100">{(it.nat_ips || []).join(", ")}</span>
+                {(it.port_ranges || []).length ? <> · portas <span className="font-mono text-slate-100">{it.port_ranges.join(" · ")}</span></> : null}
+                {it.sessions != null ? <span className="text-slate-500"> · {it.sessions} sessões</span> : null}</>
+              : <span className="text-slate-500">não está neste CGNAT</span>}</div>)}
+        </div>}
         {res.kind === "ipv4-public" && <div className="space-y-3">
           {!res.port && res.blocks.length > 0 && <div className="text-xs text-amber-300">Sem a porta, aparecem todos os clientes que usavam este IP público nesse instante ({res.blocks_total}). Informe a porta de origem para chegar a um só.</div>}
           {res.blocks.map((b, i) => <div key={i} className="rounded-md border border-line p-3 space-y-2">

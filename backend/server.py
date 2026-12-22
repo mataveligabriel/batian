@@ -18169,7 +18169,7 @@ def now_brt() -> datetime:
     return datetime.now(ZoneInfo("America/Sao_Paulo")).replace(tzinfo=None)
 
 
-async def _bng_run(dev: dict, cmds: List[str], timeout: int = 90) -> List[str]:
+async def _bng_run(dev: dict, cmds: List[str], timeout: int = 90, idle: float = 6.0) -> List[str]:
     """Roda comandos de leitura no BNG numa sessão só; responde 'y' quando o Huawei pergunta [Y/N]."""
     outs = []
     cli = await _connect_device(dev)
@@ -18178,7 +18178,7 @@ async def _bng_run(dev: dict, cmds: List[str], timeout: int = 90) -> List[str]:
         for c in cmds:
             # BNG grande (NE20 com milhares de usuários) demora segundos para começar a responder: espera até 6 s de
             # silêncio (a leitura termina antes, assim que o prompt volta)
-            out = await sh.run(c, timeout=timeout, idle=6.0) or ""
+            out = await sh.run(c, timeout=timeout, idle=idle) or ""
             for _ in range(2):          # confirmação ("[Y/N]", "(y/n)", "Continue?")
                 if not re.search(r"(\[\s*y\s*/\s*n\s*\]|\(\s*y\s*/\s*n\s*\)|continue\s*\?)[^\n]*$", out.strip()[-80:], re.I):
                     break
@@ -18324,6 +18324,9 @@ async def _iplog_bng(dev: dict, cfg: dict) -> dict:
     for k, pd in pd_upd:
         await db.ip_sessions.update_one({"bng_id": dev["id"], "key": k, "end_seen": None}, {"$addToSet": {"pds": pd}})
     await db.ip_sessions.update_many({"bng_id": dev["id"], "end_seen": None}, {"$set": {"last_seen": now}})
+    await db.config.update_one({"key": f"iplog_bng:{dev['id']}"}, {"$set": {"key": f"iplog_bng:{dev['id']}", "bng": dev["name"], "last_ok": now,
+                                                                         "users": len(rows), "new": len(new), "gone": len(gone), "error": "",
+                                                                         "took": round((datetime.now(timezone.utc) - now).total_seconds(), 1)}}, upsert=True)
     # detalhe (hora exata de entrada, login inteiro, IPv6 da WAN): primeiro quem acabou de entrar, depois o que ficou da 1ª leitura
     done = 0
     budget = int(cfg["verbose_budget"])
@@ -18332,8 +18335,8 @@ async def _iplog_bng(dev: dict, cfg: dict) -> dict:
                                          {"_id": 0, "id": 1, "uid": 1, "user": 1, "user_truncated": 1, "ipv4": 1, "prev_poll": 1, "verbose_tries": 1}
                                          ).sort("first_seen", -1).to_list(budget)
         if pend:
-            outs = await asyncio.wait_for(_bng_run(dev, [ipl.verbose_cmd(p["uid"], p["user"], p.get("user_truncated")) for p in pend], timeout=60),
-                                          60 + 8 * len(pend))
+            outs = await asyncio.wait_for(_bng_run(dev, [ipl.verbose_cmd(p["uid"], p["user"], p.get("user_truncated")) for p in pend],
+                                                   timeout=30, idle=2.0), 60 + 4 * len(pend))
             for p, o in zip(pend, outs):
                 v = ipl.parse_hw_verbose(o, cfg["tz"])
                 upd: Dict[str, Any] = {"verbose_tries": int(p.get("verbose_tries") or 0) + 1}
@@ -18448,18 +18451,39 @@ async def iplog_search(ip: str, at: str = "", port: int = 0, user: dict = Depend
     _no_viewer(user)
     cfg = await _iplog_cfg()
     ip = (ip or "").strip()
+    net = None
+    if "/" in ip:
+        try:
+            net = ipaddress.ip_network(ip, strict=False)
+        except ValueError:
+            raise HTTPException(400, "IP ou prefixo inválido")
+        ip = str(net.network_address)
     kind = ipl.ip_kind(ip)
     if not kind:
-        raise HTTPException(400, "IP inválido")
+        raise HTTPException(400, "IP inválido (ex.: 100.64.1.10, 2804:…::1 ou o prefixo 2804:…::/56)")
     ip = str(ipaddress.ip_address(ip))
     t = _iplog_parse_at(at, cfg["tz"])
     await db.iplog_audit.insert_one({"at": datetime.now(timezone.utc), "user_id": user["id"], "email": user.get("email"), "ip": ip,
                                      "port": port or None, "when": t})
     out: Dict[str, Any] = {"ip": ip, "kind": kind, "at": t.isoformat(), "port": port or None, "sessions": [], "near": [], "blocks": []}
     if kind == "ipv6":
-        out["sessions"], out["near"] = await _iplog_sessions_at({"$or": [{"pds": {"$in": ipl.v6_candidates(ip)}}, {"wan6": ip}]}, t)
+        cands = ipl.v6_candidates(ip)
+        if net is not None and net.prefixlen <= 64:      # prefixo: o próprio PD e os maiores que o contêm
+            cands = [c for c in cands if int(c.split("/")[1]) <= net.prefixlen] + [str(net)]
+        out["sessions"], out["near"] = await _iplog_sessions_at({"$or": [{"pds": {"$in": cands}}, {"wan6": ip}]}, t)
         return out
     out["sessions"], out["near"] = await _iplog_sessions_at({"ipv4": ip}, t)
+    if kind == "ipv4-private":
+        # por qual IP público e portas esse IP privado saía para a internet naquele instante (log de CGN do A10)
+        nb = await db.cgn_blocks.find({"inside": ip, "alloc_at": {"$lte": t}, "$or": [{"free_at": None}, {"free_at": {"$gte": t}}]},
+                                      {"_id": 0}).sort("alloc_at", -1).to_list(50)
+        names = {d["id"]: d["name"] async for d in db.devices.find({"id": {"$in": list({b.get("cgnat_id") for b in nb})}},
+                                                                   {"_id": 0, "id": 1, "name": 1})}
+        out["nat"] = [{"nat_ip": b["nat_ip"], "ports": f"{b['p1']}-{b['p2']}" if b["p2"] != b["p1"] else str(b["p1"]), "proto": b.get("proto") or "",
+                       "cgnat": names.get(b.get("cgnat_id"), ""), "alloc_at": ipl.aw(b["alloc_at"]).isoformat(),
+                       "free_at": ipl.aw(b["free_at"]).isoformat() if b.get("free_at") else None} for b in nb]
+        f = (await db.cgn_blocks.find_one({}, {"_id": 0, "alloc_at": 1}, sort=[("alloc_at", 1)]) or {}).get("alloc_at")
+        out["cgn_first"] = ipl.aw(f).isoformat() if f else None
     if kind == "ipv4-public":
         bq: Dict[str, Any] = {"nat_ip": ip, "alloc_at": {"$lte": t}, "$or": [{"free_at": None}, {"free_at": {"$gte": t}}]}
         if port:

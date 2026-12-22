@@ -1951,3 +1951,5 @@ Módulo de permissão próprio "Registro de IPs" (dados de cliente). **Toda busc
 - **Busca:** IP privado/IPv6 → sessão do BNG; IP público + porta → bloco do A10 → IP privado → sessão do BNG. "Histórico de IPs de um login" lista as sessões do login.
 - **Retenção:** 365 dias por padrão (mínimo 365 = Marco Civil para registros de conexão; até 1825), por TTL em `ip_sessions.expire_at` / `cgn_blocks.expire_at`. Sessões abertas não expiram.
 - Só vale a partir do deploy: não há como recuperar quem tinha cada IP antes disso.
+- Registro de IPs: a busca aceita prefixo (ex.: o PD `2804:…::/56`); o status do BNG é gravado logo depois da lista (antes do verbose) e o verbose espera só 2 s de silêncio por comando.
+- Registro de IPs: busca por IP privado mostra também por qual IP público e portas ele saía (log de CGN) e tem "Consultar o A10 agora" (consulta ao vivo, só para o momento atual).
