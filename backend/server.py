@@ -6596,9 +6596,22 @@ async def _avail_poll_links(maps: Dict[str, dict], cfg: dict):
         if not dev:
             return
         async with sem:
+            aliases: Dict[int, str] = {}
             try:
-                vals = await asyncio.wait_for(snmp_service.poll_status(await _snmp_client(dev), sorted(set(idxs))), timeout=25)
+                cli = await _snmp_client(dev)
+                vals = await asyncio.wait_for(snmp_service.poll_status(cli, sorted(set(idxs))), timeout=25)
                 err = ""
+                # descrição da porta (ifAlias): a cada 6 h, ou logo quando ainda não tem
+                stale = [i for i in set(idxs) if not (prev.get(f"{dev_id}|{i}") or {}).get("alias_at")
+                         or (datetime.now(timezone.utc) - datetime.fromisoformat(prev[f"{dev_id}|{i}"]["alias_at"])).total_seconds() > 6 * 3600]
+                if stale:
+                    try:
+                        av = await asyncio.wait_for(cli.get([f"{snmp_service.IF_ALIAS}.{i}" for i in stale]), timeout=10)
+                        for i in stale:
+                            a = av.get(f"{snmp_service.IF_ALIAS}.{i}")
+                            aliases[i] = (a.decode("utf-8", "replace") if isinstance(a, bytes) else str(a or "")).strip()[:120]
+                    except Exception:
+                        pass
             except Exception as e:
                 vals, err = {}, ("SNMP sem resposta" if isinstance(e, asyncio.TimeoutError) else f"SNMP: {e}")[:150]
         for i in set(idxs):
@@ -6606,6 +6619,8 @@ async def _avail_poll_links(maps: Dict[str, dict], cfg: dict):
             v = vals.get(i) or {}
             p = prev.get(k) or {}
             upd = {"key": k, "device_id": dev_id, "if_index": i, "checked_at": now, "error": err}
+            if i in aliases:
+                upd.update(alias=aliases[i], alias_at=now)
             if v.get("oper") is not None:
                 upd.update(oper=v["oper"], admin=v.get("admin"), speed_mbps=v.get("speed_mbps") or p.get("speed_mbps"))
                 if v.get("in_octets") is not None or v.get("out_octets") is not None:     # tráfego para a animação das linhas
@@ -6632,6 +6647,9 @@ async def _avail_poll_links(maps: Dict[str, dict], cfg: dict):
         for k, new, dev, ref, since in events:
             down = new == "down"
             name = ref.get("if_name") or f"if{ref['if_index']}"
+            al = ((await db.avail_ifs.find_one({"key": k}, {"_id": 0, "alias": 1})) or {}).get("alias") or ""
+            if al:
+                name += f" ({al})"
             where = ", ".join(dict.fromkeys(ref["names"]))[:120]
             try:
                 await automation.send_alert(db, f"{'🔴' if down else '🟢'} Rota {'caiu' if down else 'voltou'}: {dev['name']} · {name}",
@@ -7096,6 +7114,7 @@ async def _avail_live_data(map_id: str, maps: Dict[str, dict], show_hosts: bool 
         dev = names.get(k.split("|")[0]) or {}
         alarms.append({"kind": "link", "state": "down", "name": l.get("label") or dev.get("name", "?"),
                        "if_name": (l.get("snmp") or {}).get("if_name") or k.split("|")[1], "device_name": dev.get("name", ""),
+                       "alias": st.get("alias") or "",
                        "speed_mbps": st.get("speed_mbps"), "since": st.get("since"), "admin": st.get("admin"),
                        "map_id": mid, "map_name": maps[mid]["name"], "link_id": l.get("id")})
     rank = {"down": 0, "warn": 1}
@@ -22944,7 +22963,8 @@ async def _ops_build(p: dict, u: dict) -> dict:
                     if availmap.link_state(st0) != "down" or st0.get("admin") == "down" or l["snmp"]["device_id"] not in ldn:
                         continue
                     down.append({"id": f"availif:{k}", "source": "avail", "source_label": "Disponibilidade", "severity": "high",
-                                 "title": f"enlace {nm(mid, l.get('from'))} ↔ {nm(mid, l.get('to'))} DOWN · {l['snmp'].get('if_name') or ''}".strip(),
+                                 "title": (f"enlace {nm(mid, l.get('from'))} ↔ {nm(mid, l.get('to'))} DOWN · {l['snmp'].get('if_name') or ''}".strip()
+                                           + (f" ({st0['alias']})" if st0.get("alias") else "")),
                                  "device_id": l["snmp"]["device_id"], "device_name": ldn.get(l["snmp"]["device_id"], ""),
                                  "created_at": st0.get("since"), "status": "open", "link": True})
             out.setdefault("avail_down", {})[w["id"]] = down

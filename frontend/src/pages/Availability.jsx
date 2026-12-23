@@ -669,6 +669,7 @@ export function AlarmPanel({ live, mapId, onPick, onClose, wide }) {
                   {a.kind === "link" ? `porta DOWN · ${a.if_name}${a.speed_mbps ? ` · ${spd(a.speed_mbps)}` : ""}${a.admin === "down" ? " · shutdown" : ""}`
                     : a.state === "down" ? "sem resposta ao ping" : `${a.loss ? `perda de pacote · ${Math.round(a.loss)}%` : "instável"}${a.ms != null ? ` · ${Math.round(a.ms)} ms` : ""}`}
                 </span>
+                {a.kind === "link" && a.alias && <span className="block text-[11px] truncate" style={{ color: C.ink }} title={`Descrição da porta: ${a.alias}`}>{a.alias}</span>}
                 {sub && <span className="block text-[11px] truncate" style={{ color: C.dim }}>{sub}</span>}
               </span>
             </button>
