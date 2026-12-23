@@ -9,6 +9,10 @@ import { DeviceSelect } from "@/components/TagSelect";
 import { AccessTabs, useAccessTag } from "@/components/AccessTabs";
 import { ClientDashboard } from "@/components/ClientDashboard";
 import { cleanMac, isMac } from "@/lib/mac";
+
+// IPv4, IPv6 ou prefixo IPv6 (2804:…::/56): não pode virar "MAC" na limpeza do campo
+const looksIp = (v) => /^\d{1,3}(\.\d{1,3}){3}(\/\d{1,2})?$/.test(v || "")
+  || (/^[0-9a-f:]+(\/\d{1,3})?$/i.test(v || "") && (v.includes("::") || (v.match(/:/g) || []).length === 7));   // MAC tem 5 ":"
 import { Search, Loader2, UserSearch, Cable, Router, AlertTriangle, CheckCircle2, Info, XCircle, Settings2, RefreshCw, X, ChevronDown, ChevronRight, Network } from "lucide-react";
 
 // Ficha do cliente (Rede de Acesso): acha a ONU pelo login PPPoE / serial / nome, consulta a OLT e o BNG agora
@@ -81,7 +85,7 @@ function CgnatLookup({ tag }) {
   return (
     <div className="space-y-2" data-testid="cgnat-lookup">
       <form onSubmit={go} className="flex gap-2 items-center">
-        <span className="text-xs text-slate-400">IP público de um cliente CGNAT:</span>
+        <span className="text-xs text-slate-400">IP do cliente no CGNAT → IP público:</span>
         <Input value={ip} onChange={e => setIp(e.target.value)} placeholder="100.64.x.x" className="h-8 w-44 bg-sunken border-line font-mono text-xs" />
         <Button type="submit" size="sm" disabled={busy} className="h-8 bg-brand hover:bg-brand-strong">{busy ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : "Consultar"}</Button>
       </form>
@@ -274,9 +278,10 @@ export default function AccessClient() {
   const at = useAccessTag();
   useEffect(() => { setFound(null); setRes(null); setCur(null); }, [at.tag]);
   const search = async (text) => {
-    const t = cleanMac((text ?? q).trim());
+    const raw = (text ?? q).trim();
+    const t = looksIp(raw) ? raw : cleanMac(raw);
     if (!t) return;
-    if (isMac(t)) {                       // MAC do roteador: acha a ONU direto nas OLTs
+    if (!looksIp(t) && isMac(t)) {                       // MAC do roteador: acha a ONU direto nas OLTs
       setQ(t); setSp({ q: t }); setFound([]); setRes(null);
       setCur({ o: null, login: "", mac: t }); setBusy("diag");
       try { setRes((await api.post("/accessnet/client", { tag: at.tag, mac: t })).data); }
@@ -288,9 +293,10 @@ export default function AccessClient() {
       // parte do login/nome: lista os clientes (ONUs + logins vistos nos BNGs) para escolher
       const r = (await api.get("/accessnet/find", { params: { q: t, tag: at.tag } })).data;
       setFound(r.items || []); setIdx(r);
+      if (r.hint) toast(r.hint, { duration: 9000 });
       if (r.exact) pickItem(r.exact, t);
       else if ((r.items || []).length === 1) pickItem(r.items[0], t);
-      else if (!(r.items || []).length && /^[\w.@+-]{1,64}$/.test(t)) open(null, t);       // nada no índice: consulta o PPPoE exato
+      else if (!(r.items || []).length && !r.by_ip && /^[\w.@+-]{1,64}$/.test(t)) open(null, t);       // nada no índice: consulta o PPPoE exato
     } catch (e) { toast.error(formatApiError(e)); } finally { setBusy(b => (b === "search" ? "" : b)); }
   };
   const pickItem = (it, t) => (it.onu ? open(it.onu, it.login || t) : open(null, it.login || t));
@@ -306,7 +312,7 @@ export default function AccessClient() {
       <div className="flex items-start justify-between flex-wrap gap-3 mb-4">
         <div>
           <h1 className="font-heading text-2xl sm:text-[1.75rem] font-semibold tracking-tight text-slate-100 flex items-center gap-2"><UserSearch className="w-6 h-6 text-brand-soft" />Ficha do cliente</h1>
-          <p className="text-sm text-slate-400 mt-1 max-w-3xl">Digite o login PPPoE, o serial, o nome da ONU ou o MAC do roteador. O BastiON consulta a OLT e o BNG agora e diz o que está acontecendo: fibra, energia, sinal ou PPPoE.</p>
+          <p className="text-sm text-slate-400 mt-1 max-w-3xl">Digite o login PPPoE, o IP (IPv4 ou IPv6), o serial, o nome da ONU ou o MAC do roteador. O BastiON consulta a OLT e o BNG agora e diz o que está acontecendo: fibra, energia, sinal ou PPPoE.</p>
         </div>
         {admin && <Button variant="outline" onClick={() => setCfg(v => !v)} className="h-9 border-line text-slate-200" data-testid="access-cfg-btn"><Settings2 className="w-4 h-4 mr-1" />BNGs e CGNATs</Button>}
       </div>
@@ -314,7 +320,7 @@ export default function AccessClient() {
       {cfg && <div className="mb-3"><Settings onClose={() => setCfg(false)} /></div>}
       <form onSubmit={e => { e.preventDefault(); search(); }} className="flex gap-2 mb-4 max-w-2xl">
         <div className="relative flex-1"><Search className="w-4 h-4 absolute left-3 top-1/2 -translate-y-1/2 text-slate-500" />
-          <Input value={q} onChange={e => setQ(cleanMac(e.target.value))} placeholder="login PPPoE, serial (ZTEG…), nome da ONU ou MAC do roteador" className="h-10 pl-9 bg-sunken border-line" autoFocus data-testid="access-q" /></div>
+          <Input value={q} onChange={e => setQ(looksIp(e.target.value.trim()) ? e.target.value : cleanMac(e.target.value))} placeholder="login PPPoE, IP do cliente, serial (ZTEG…), nome da ONU ou MAC do roteador" className="h-10 pl-9 bg-sunken border-line" autoFocus data-testid="access-q" /></div>
         <Button type="submit" disabled={!!busy} className="h-10 bg-brand hover:bg-brand-strong" data-testid="access-go">{busy === "search" ? <Loader2 className="w-4 h-4 animate-spin" /> : "Diagnosticar"}</Button>
       </form>
       {found && found.length > 1 && !cur && (() => {
@@ -322,7 +328,7 @@ export default function AccessClient() {
         return (
           <div className="rounded-lg border border-line bg-surface max-w-4xl mb-4" data-testid="access-matches">
             <div className="flex items-center gap-2 px-3 py-2 border-b border-line">
-              <span className="text-sm text-slate-200 flex-1">{found.length} cliente(s) com "{q.trim()}" — escolha um</span>
+              <span className="text-sm text-slate-200 flex-1">{found.length} cliente(s) {idx?.by_ip ? `que usaram o IP ${idx.by_ip} (o conectado agora vem primeiro)` : `com "${q.trim()}"`} — escolha um</span>
               {found.length > 8 && <Input value={fq} onChange={e => setFq(e.target.value)} placeholder="filtrar a lista…" className="h-8 w-48 bg-sunken border-line text-xs" />}
             </div>
             <div className="max-h-[26rem] overflow-y-auto divide-y divide-line">

@@ -123,3 +123,10 @@ def test_log_a10_nat_otr():
 def test_a10_interno_fora_do_100_64():
     r = L.parse_cgn_line("NAT-OTR-T: 100.133.0.2 -> 203.0.113.58:42240,42495")
     assert r["inside"] == "100.133.0.2" and r["nat_ip"] == "203.0.113.58" and r["p1"] == 42240
+
+
+def test_a10_gre_porta_unica():
+    r = L.parse_cgn_line("NAT-GRE-C: 100.64.5.150:54262 -> 203.0.113.49:25126")
+    assert r == {"action": "alloc", "proto": "GRE", "inside": "100.64.5.150", "nat_ip": "203.0.113.49", "p1": 25126, "p2": 25126}
+    assert L.parse_cgn_line("NAT-GRE-F: 100.64.5.150:54262 -> 203.0.113.49:25126")["action"] == "free"
+    assert L.parse_cgn_line("NAT-OTR-T: 100.68.16.193 -> 203.0.113.148:22528,23039")["p2"] == 23039     # o formato de bloco continua

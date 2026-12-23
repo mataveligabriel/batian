@@ -18654,6 +18654,68 @@ async def access_logins_refresh(user: dict = Depends(get_current_user)):
     return {"running": True}
 
 
+def _access_find_ip_parse(q: str) -> Optional[Tuple[str, str]]:
+    """IPv4/IPv6 (ou prefixo IPv6) digitado na Ficha do cliente -> (tipo, ip normalizado)."""
+    t = q.strip()
+    try:
+        if "/" in t:
+            n = ipaddress.ip_network(t, strict=False)
+            return ("ipv6-prefix" if n.version == 6 else "ipv4", str(n) if n.version == 6 else str(n.network_address))
+        a = ipaddress.ip_address(t)
+        return ("ipv6" if a.version == 6 else "ipv4", str(a))
+    except ValueError:
+        return None
+
+
+async def _access_find_ip(ipr: Tuple[str, str], tag: str, user: dict, bng_ids: List[str]) -> dict:
+    """IP -> login de quem está (ou esteve por último) com ele, pelas sessões do Registro de IPs e pelo índice de logins."""
+    kind, ip = ipr
+    if kind == "ipv4":
+        q: Dict[str, Any] = {"ipv4": ip}
+    elif kind == "ipv6-prefix":
+        net = ipaddress.ip_network(ip)
+        cands = [c for c in ipl.v6_candidates(str(net.network_address)) if int(c.split("/")[1]) <= net.prefixlen] + [str(net)]
+        q = {"pds": {"$in": cands}}
+    else:
+        q = {"$or": [{"pds": {"$in": ipl.v6_candidates(ip)}}, {"wan6": ip}]}
+    q = {"$and": [q, {"bng_id": {"$in": bng_ids}}]} if bng_ids else q
+    sess = await db.ip_sessions.find(q, {"_id": 0}).sort("first_seen", -1).to_list(20)
+    seen, rows = set(), []
+    for s0 in sorted(sess, key=lambda x: (x.get("end_seen") is not None, -(ipl.aw(x.get("first_seen")) or datetime.min.replace(tzinfo=timezone.utc)).timestamp())):
+        lg = s0.get("user") or ""
+        if not lg or lg.lower() in seen:
+            continue
+        seen.add(lg.lower())
+        rows.append({"login": lg, "online": s0.get("end_seen") is None, "ip": s0.get("ipv4"), "mac": s0.get("mac"), "bng": s0.get("bng"),
+                     "last_seen": ipl.aw(s0.get("last_seen")).isoformat() if s0.get("last_seen") else None,
+                     "since": ipl.aw(s0.get("start")).isoformat() if s0.get("start") else None, "pds": s0.get("pds") or [], "onu": None})
+    if kind == "ipv4" and not rows and bng_ids:          # ainda sem Registro de IPs: o índice de logins (leitura de 30 min)
+        async for l in db.access_logins.find({"bng_id": {"$in": bng_ids}, "ip": ip}, {"_id": 0}).sort("last_seen", -1).limit(5):
+            if l["login_l"] in seen:
+                continue
+            seen.add(l["login_l"])
+            rows.append({"login": l["login"], "online": bool(l.get("online")), "ip": l.get("ip"), "mac": l.get("mac"), "bng": l.get("bng"),
+                         "last_seen": _bb_iso(l.get("last_seen")) if l.get("last_seen") else None, "onu": None})
+    if rows:
+        ids = await _gpon_olt_ids(user, tag)
+        by = {}
+        async for o in db.gpon_onus.find({"olt_id": {"$in": ids}, "pppoe": {"$in": [r["login"] for r in rows]}}, {"_id": 0}):
+            for lg in o.get("pppoe") or []:
+                by.setdefault(lg.lower(), o)
+        for r in rows:
+            r["onu"] = by.get(r["login"].lower())
+    hint = ""
+    if not rows:
+        if kind == "ipv4" and ipl.ip_kind(ip) == "ipv4-public":
+            hint = ("Nenhum cliente com esse IP no BNG. Se for um IP público do CGNAT, ele é dividido por vários clientes: "
+                    "use Registro de IPs com a data, a hora e a porta para achar quem era.")
+        else:
+            hint = "Nenhum cliente com esse IP nas leituras do BNG (o Registro de IPs guarda a partir da ativação)."
+    online = [r for r in rows if r["online"]]
+    return {"items": rows, "exact": online[0] if len(online) == 1 else (rows[0] if len(rows) == 1 else None), "by_ip": ip, "hint": hint,
+            "index_at": _login_idx_rt.get("at"), "index_running": _login_idx_rt["running"], "index_count": 0}
+
+
 @api.get("/accessnet/find")
 async def access_find(q: str, tag: str = "", user: dict = Depends(get_current_user)):
     """Busca por parte do login, nome/descrição da ONU ou serial: lista os clientes para escolher.
@@ -18662,9 +18724,12 @@ async def access_find(q: str, tag: str = "", user: dict = Depends(get_current_us
     q = q.strip()
     if len(q) < 3:
         raise HTTPException(400, "Digite pelo menos 3 caracteres")
-    onus = await gpon_search(q, tag, user)
     cfg = await _access_cfg()
     bng_ids = [d["id"] for d in await _access_devs(user, cfg.get("bngs") or [], tag)]
+    ipr = _access_find_ip_parse(q)
+    if ipr:
+        return await _access_find_ip(ipr, tag, user, bng_ids)
+    onus = await gpon_search(q, tag, user)
     words = [w for w in re.split(r"\s+", q.lower()) if w][:4]          # "emerson rodrigues" casa emersonrodrigues e emerson.rodrigues
     lq = {"bng_id": {"$in": bng_ids}, "$and": [{"login_l": {"$regex": re.escape(w)}} for w in words]}
     logins = await db.access_logins.find(lq, {"_id": 0}).sort([("online", -1), ("login_l", 1)]).to_list(300) if bng_ids else []

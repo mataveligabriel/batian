@@ -211,6 +211,9 @@ def _reserved(ip: str) -> bool:
 #   NAT-<x>TR-<proto>: O = bloco aberto (alocado); F/C/D/R = liberado; proto T = TCP, U = UDP, I = ICMP
 _A10_TR = re.compile(r"NAT-([A-Z])TR-([A-Z])\s*:\s*(\d{1,3}(?:\.\d{1,3}){3})(?::\d+)?\s*->\s*(\d{1,3}(?:\.\d{1,3}){3})\s*:\s*(\d{1,5})\s*[,\-~]\s*(\d{1,5})", re.I)
 _A10_ACT = {"O": "alloc", "F": "free", "C": "free", "D": "free", "R": "free"}
+# "NAT-GRE-C: 100.64.5.150:54262 -> 203.0.113.49:25126" (sessão de um protocolo com porta única): C = criada, F/D = liberada
+_A10_PS = re.compile(r"NAT-(GRE|TCP|UDP|ICMP|ESP|PPTP|[A-Z]{2,5})-([A-Z])\s*:\s*(\d{1,3}(?:\.\d{1,3}){3})(?::\d+)?\s*->\s*(\d{1,3}(?:\.\d{1,3}){3})\s*:\s*(\d{1,5})(?:\s*[,\-~]\s*(\d{1,5}))?", re.I)
+_A10_PS_ACT = {"C": "alloc", "A": "alloc", "O": "alloc", "F": "free", "D": "free", "R": "free"}
 _A10_PROTO = {"T": "TCP", "U": "UDP", "I": "ICMP"}
 
 
@@ -228,6 +231,14 @@ def parse_cgn_line(msg: str) -> Optional[dict]:
         if not act or not (0 < p1 <= p2 <= 65535) or _reserved(t.group(3)) or _reserved(t.group(4)):
             return None
         return {"action": act, "proto": _A10_PROTO.get(t.group(2).upper(), t.group(2).upper()), "inside": t.group(3), "nat_ip": t.group(4), "p1": p1, "p2": p2}
+    t = _A10_PS.search(m)
+    if t and not re.match(r"[A-Z]TR$", t.group(1), re.I):
+        act = _A10_PS_ACT.get(t.group(2).upper())
+        p1 = int(t.group(5))
+        p2 = int(t.group(6)) if t.group(6) else p1
+        if not act or not (0 < p1 <= p2 <= 65535) or _reserved(t.group(3)) or _reserved(t.group(4)):
+            return None
+        return {"action": act, "proto": t.group(1).upper(), "inside": t.group(3), "nat_ip": t.group(4), "p1": p1, "p2": p2}
     act = "free" if _FREE.search(m) else "alloc" if _ALLOC.search(m) else None
     if not act:
         return None
