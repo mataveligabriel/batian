@@ -1963,3 +1963,13 @@ Módulo de permissão próprio "Registro de IPs" (dados de cliente). **Toda busc
 - Ficha do cliente: busca também por IP (IPv4, IPv6 ou prefixo PD). Acha o login pelas sessões do Registro de IPs (o conectado agora primeiro; senão quem teve por último) e, antes dele existir, pelo índice de logins. IP público do CGNAT sem cliente direto: avisa para usar o Registro de IPs com porta. O campo do CGNAT foi renomeado para "IP do cliente no CGNAT → IP público".
 - Registro de IPs: lê também `NAT-GRE-C/F: <privado>:<porta> -> <público>:<porta>` (sessão GRE com porta única; C = criada, F = liberada).
 - Mapa de disponibilidade: porta DOWN mostra a **descrição da porta** (ifAlias, lida por SNMP a cada 6 h) no painel de incidentes, no aviso do Telegram e no bloco de incidentes dos Painéis.
+
+## 118. DWDM (Monitoramento > DWDM)
+
+Módulo de permissão "DWDM". Abas por fabricante: **ZTE** (pronto), Padtec e Huawei (em breve).
+
+- **ZTE Z7000/C2D por SNMP** (a community do cadastro do equipamento): a cada 2 min lê a OTN-MIB `3902.3.6000.522` (Rx, Tx, temperatura do módulo, BER pré-FEC, FEC), a temperatura das placas (`.522.2.1.3`) e a tabela de alarmes ativos da ZXR10-ALARM-MIB (`3902.3.302.1.1`: nível, início, descrição, comentário). Mesmos OIDs do template `ZTE DWDM Z7000 C2D SNMP` do Zabbix.
+- **Placas reconhecidas pelos tipos de porta** (planilha MIB description C2D): MQB4U (LINHA + C1–C4), OAU / OAU (OM) (AR/BR, IN, OUT, RX + espectro dos canais OM acesos), OADMU4 (IN, A1–A4, EXP), SOPU2 (SIG, A/B), WSUU/T20 (IN/OUT).
+- **Estado da porta:** normal · Rx abaixo do normal (mediana de 24 h menos 3 dB) · sem luz (≤ −40 dBm) · laser desligado · BER/FEC (BER pré-FEC acima do crítico ou blocos novos não corrigidos) · temperatura alta · **sem uso** (porta que nunca teve luz não vira alarme). Limites em Configurar.
+- **Histórico:** uma leitura por porta a cada ~5 min em `dwdm_samples` (30 dias, configurável); gráfico com Rx, Tx, linha do normal, da queda e de sem luz (6 h, 24 h, 7 e 30 dias). Alarmes que entram e saem ficam em `dwdm_alarm_log` ("resolvidos nas últimas 48 h").
+- **Link sem login:** "link sem login" no topo (admin) → `/optico/<token>` (só leitura, sem IP dos equipamentos). "novo link" invalida o anterior.

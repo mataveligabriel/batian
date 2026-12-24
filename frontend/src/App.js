@@ -25,6 +25,8 @@ import Rpki from "@/pages/Rpki";
 import Rdp from "@/pages/Rdp";
 import RemoteAccess from "@/pages/RemoteAccess";
 import IpLog from "@/pages/IpLog";
+import Dwdm from "@/pages/Dwdm";
+import DwdmPublic from "@/pages/DwdmPublic";
 import RemoteView from "@/pages/RemoteView";
 import Agents from "@/pages/Agents";
 import SshKey from "@/pages/SshKey";
@@ -87,6 +89,8 @@ function App() {
   if (disp) return <AvailPublic token={disp[1]} />;
   const ops = window.location.pathname.match(/^\/ops\/([\w-]{20,100})\/?$/);   // painel de operação sem login
   if (ops) return <OpsPublic token={ops[1]} />;
+  const optico = window.location.pathname.match(/^\/optico\/([\w-]{20,100})\/?$/);   // tela de DWDM sem login
+  if (optico) return <DwdmPublic token={optico[1]} />;
   const wall = window.location.pathname.match(/^\/wall\/([\w-]{20,100})\/?$/);   // tela de gráficos sem login
   if (wall) return <DashWall token={wall[1]} />;
   return (
@@ -111,6 +115,7 @@ function App() {
             <Route path="/bgp-monitor" element={<Bgp />} />
             <Route path="/bgp-doc" element={<BgpDoc />} />
             <Route path="/disponibilidade" element={<Availability />} />
+            <Route path="/dwdm" element={<Dwdm />} />
             <Route path="/kmz" element={<KmzMaps />} />
             <Route path="/servidor" element={<ProtectedRoute adminOnly><ServerHealth /></ProtectedRoute>} />
             <Route path="/gpon" element={<Gpon />} />

@@ -30,6 +30,7 @@ const MENU = [
     { to: "/maps", icon: Network, label: "Mapas de rede", testid: "nav-maps" },
     { to: "/paineis", icon: LayoutDashboard, label: "Painéis de operação", testid: "nav-ops" },
     { to: "/disponibilidade", icon: Radar, label: "Disponibilidade", testid: "nav-avail" },
+    { to: "/dwdm", icon: Waves, label: "DWDM", testid: "nav-dwdm" },
     { to: "/kmz", icon: Globe, label: "Mapas KMZ", testid: "nav-kmz" },
     { to: "/servidor", icon: Cpu, label: "Servidor do BastiON", adminOnly: true, testid: "nav-server" },
     { to: "/dashboards", icon: Gauge, label: "Dashboards", testid: "nav-dashboards" },

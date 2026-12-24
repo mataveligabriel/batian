@@ -285,6 +285,7 @@ async def startup():
     _bg_tasks.append(asyncio.create_task(_bb_loop()))
     _bg_tasks.append(asyncio.create_task(_login_index_loop()))
     _bg_tasks.append(asyncio.create_task(_iplog_loop()))
+    _bg_tasks.append(asyncio.create_task(_dwdm_loop()))
     _bg_tasks.append(asyncio.create_task(_wall_loop()))
     _bg_tasks.append(asyncio.create_task(_siem_loop()))
     _bg_tasks.append(asyncio.create_task(_ti_loop()))
@@ -18287,6 +18288,305 @@ async def _bng_lookup(user: dict, login: str, tag: str = "") -> dict:
             raw = f"não consegui ler os registros do AAA: {e}"
     raw = "\n\n".join(f"== {t['bng']} · {t['command']}\n{t['output']}" for t in tries) + ("\n\n== registros do AAA\n" + raw if raw else "")
     return {"configured": True, "online": False, "reasons": reasons, "raw": raw, "bngs": [d["name"] for d in devs], "errors": errors[:5]}
+
+
+# ---------- DWDM (Monitoramento > DWDM): ZTE Z7000/C2D por SNMP; Padtec e Huawei depois ----------
+import dwdm as dwmod
+
+DWDM_DEFAULTS = {"zte": [], "padtec": [], "huawei": [], "interval_s": 120, "keep_days": 30, "th": dict(dwmod.DEFAULTS)}
+_dwdm_rt: Dict[str, Any] = {"running": False}
+
+
+async def _dwdm_cfg() -> dict:
+    d = await db.config.find_one({"key": "dwdm"}, {"_id": 0}) or {}
+    th = {**dwmod.DEFAULTS, **(d.get("th") or {})}
+    return {**DWDM_DEFAULTS, **{k: v for k, v in d.items() if k in DWDM_DEFAULTS}, "th": th, "share": d.get("share") or {}}
+
+
+async def _dwdm_walk(cli, base: str, timeout: float = 60) -> Dict[str, Any]:
+    return await asyncio.wait_for(cli.walk(base), timeout)
+
+
+async def _dwdm_poll_zte(dev: dict, cfg: dict):
+    now = datetime.now(timezone.utc)
+    prev = await db.dwdm_state.find_one({"device_id": dev["id"]}, {"_id": 0}) or {}
+    th = cfg["th"]
+    try:
+        cli = await _snmp_client(dev)
+        otn_w: Dict[str, Any] = {}
+        for col in dwmod.OTN_COLS:
+            try:
+                otn_w.update(await _dwdm_walk(cli, f"{dwmod.OTN}.{col}"))
+            except asyncio.TimeoutError:
+                if col in (8, 9):
+                    raise
+        if not otn_w:
+            raise RuntimeError("a tabela OTN (OTN-MIB 3902.3.6000.522) veio vazia — o equipamento é um ZTE Z7000/C2D com SNMP liberado?")
+        try:
+            board_w = await _dwdm_walk(cli, dwmod.BOARD_TEMP, 30)
+        except Exception:
+            board_w = {}
+        alarm_w: Dict[str, Any] = {}
+        for col in dwmod.ALARM_COLS:
+            try:
+                alarm_w.update(await _dwdm_walk(cli, f"{dwmod.ALARM}.{col}", 30))
+            except Exception:
+                pass
+    except Exception as e:
+        msg = f"{type(e).__name__}: {str(e)[:200]}" if str(e) else ("SNMP sem resposta" if isinstance(e, asyncio.TimeoutError) else type(e).__name__)
+        await db.dwdm_state.update_one({"device_id": dev["id"]}, {"$set": {"device_id": dev["id"], "name": dev["name"], "vendor": "zte",
+                                                                           "error": msg, "error_at": now.isoformat()}}, upsert=True)
+        return
+    otn = dwmod.parse_otn(otn_w)
+    lit = dict(prev.get("lit") or {})
+    for idx, p in otn.items():
+        if (p.get("rx") is not None and p["rx"] > th["los"]) or (p.get("tx") is not None and p["tx"] > th["tx_off"]):
+            lit[idx] = True
+    base = dict(prev.get("base") or {})
+    base_at = prev.get("base_at")
+    if not base_at or (now - datetime.fromisoformat(base_at)).total_seconds() > 3600:
+        # Rx "normal" de cada porta: mediana das últimas 24 h (para avisar queda de X dB sem limite fixo por porta)
+        base = {}
+        cut = now - timedelta(hours=24)
+        acc: Dict[str, List[float]] = {}
+        async for s in db.dwdm_samples.find({"dev": dev["id"], "t": {"$gte": cut}, "rx": {"$ne": None}}, {"_id": 0, "idx": 1, "rx": 1}):
+            acc.setdefault(s["idx"], []).append(s["rx"])
+        for idx, vals in acc.items():
+            if len(vals) >= 6:
+                vals.sort()
+                m = vals[len(vals) // 2]
+                if m > th["los"]:
+                    base[idx] = round(m, 2)
+        base_at = now.isoformat()
+    prev_fec = {k: v for k, v in (prev.get("prev_fec") or {}).items()}
+    res = dwmod.build(otn, dwmod.parse_boards(board_w), dwmod.parse_alarms(alarm_w), th, base, lit, prev_fec)
+    fec_now = {idx: p["fec_uncorr"] for idx, p in otn.items() if isinstance(p.get("fec_uncorr"), int)}
+    # histórico: uma amostra por porta a cada ~5 min
+    upd: Dict[str, Any] = {}
+    if not prev.get("sample_at") or (now - datetime.fromisoformat(prev["sample_at"])).total_seconds() >= 290:
+        keep = timedelta(days=int(cfg["keep_days"]))
+        docs = [{"dev": dev["id"], "idx": idx, "t": now, "rx": p.get("rx"), "tx": p.get("tx"), "exp": now + keep}
+                for idx, p in otn.items() if (p.get("rx") is not None or p.get("tx") is not None)
+                and (p["ptype"] != 35127 or (p.get("rx") or -99) > th["om_min"])]
+        if docs:
+            await db.dwdm_samples.insert_many(docs, ordered=False)
+        upd["sample_at"] = now.isoformat()
+    # alarmes: entrou / saiu (histórico do que o equipamento mostrou)
+    cur = {a["flow"]: a for a in res["alarms"]}
+    old = set(prev.get("alarm_flows") or [])
+    for f in set(cur) - old:
+        a = cur[f]
+        await db.dwdm_alarm_log.update_one({"dev": dev["id"], "flow": f, "cleared_at": None},
+                                           {"$setOnInsert": {"dev": dev["id"], "flow": f, "level": a["level"], "level_name": a["level_name"],
+                                                             "sev": a["sev"], "desc": a["desc"], "comment": a["comment"],
+                                                             "since": a["since"], "first_seen": now, "cleared_at": None,
+                                                             "exp": now + timedelta(days=int(cfg["keep_days"]) + 60)}}, upsert=True)
+    for f in old - set(cur):
+        await db.dwdm_alarm_log.update_many({"dev": dev["id"], "flow": f, "cleared_at": None}, {"$set": {"cleared_at": now}})
+    await db.dwdm_state.update_one({"device_id": dev["id"]}, {"$set": {
+        "device_id": dev["id"], "name": dev["name"], "host": dev.get("host", ""), "vendor": "zte", "at": now.isoformat(), "error": "",
+        **res, "lit": lit, "base": base, "base_at": base_at, "prev_fec": fec_now, "alarm_flows": list(cur), **upd}}, upsert=True)
+
+
+async def _dwdm_run():
+    if _dwdm_rt["running"]:
+        return
+    _dwdm_rt["running"] = True
+    try:
+        cfg = await _dwdm_cfg()
+        devs = await db.devices.find({"id": {"$in": cfg["zte"]}}, {"_id": 0}).to_list(100)
+        sem = asyncio.Semaphore(4)
+
+        async def one(d):
+            async with sem:
+                try:
+                    await _dwdm_poll_zte(d, cfg)
+                except Exception as e:
+                    logger.warning(f"DWDM {d.get('name')}: {e}")
+        await asyncio.gather(*[one(d) for d in devs])
+    finally:
+        _dwdm_rt["running"] = False
+
+
+async def _dwdm_loop():
+    await asyncio.sleep(75)
+    try:
+        await db.dwdm_samples.create_index("exp", expireAfterSeconds=0)
+        await db.dwdm_samples.create_index([("dev", 1), ("idx", 1), ("t", 1)])
+        await db.dwdm_alarm_log.create_index("exp", expireAfterSeconds=0)
+        await db.dwdm_alarm_log.create_index([("dev", 1), ("first_seen", -1)])
+        await db.dwdm_state.create_index("device_id", unique=True)
+    except Exception as e:
+        logger.warning(f"DWDM (índices): {e}")
+    while True:
+        t0 = time.monotonic()
+        cfg = await _dwdm_cfg()
+        if cfg["zte"]:
+            try:
+                await _dwdm_run()
+            except Exception as e:
+                logger.warning(f"DWDM: {e}")
+        await asyncio.sleep(max(30, int(cfg["interval_s"]) - (time.monotonic() - t0)))
+
+
+_DW_HIDE = {"_id": 0, "lit": 0, "base_at": 0, "prev_fec": 0, "alarm_flows": 0, "sample_at": 0}
+
+
+async def _dwdm_overview(vendor: str, cfg: dict) -> List[dict]:
+    ids = cfg.get(vendor) or []
+    names = {d["id"]: d async for d in db.devices.find({"id": {"$in": ids}}, {"_id": 0, "id": 1, "name": 1, "host": 1})}
+    st = {s["device_id"]: s async for s in db.dwdm_state.find({"device_id": {"$in": ids}}, {"_id": 0, "device_id": 1, "at": 1, "error": 1,
+                                                                                           "error_at": 1, "summary": 1, "alarm_count": 1})}
+    out = []
+    for i in ids:
+        d, s = names.get(i), st.get(i) or {}
+        if not d:
+            continue
+        out.append({"device_id": i, "name": d["name"], "host": d.get("host", ""), "at": s.get("at"), "error": s.get("error", ""),
+                    "error_at": s.get("error_at"), "summary": s.get("summary") or {}, "alarm_count": s.get("alarm_count") or {},
+                    "state": dwmod.worst_state(s) if s else "sem_leitura"})
+    return out
+
+
+async def _dwdm_device(dev_id: str, cfg: dict) -> dict:
+    if dev_id not in (cfg.get("zte") or []):
+        raise HTTPException(404, "DWDM não está na lista")
+    s = await db.dwdm_state.find_one({"device_id": dev_id}, _DW_HIDE)
+    if not s:
+        d = await db.devices.find_one({"id": dev_id}, {"_id": 0, "name": 1})
+        return {"device_id": dev_id, "name": (d or {}).get("name", ""), "boards": [], "alarms": [], "pending": True}
+    s["th"] = cfg["th"]
+    s["cleared"] = [{**{k: a.get(k) for k in ("flow", "level", "level_name", "sev", "desc", "comment", "since")},
+                     "first_seen": _bb_iso(a.get("first_seen")), "cleared_at": _bb_iso(a.get("cleared_at"))}
+                    async for a in db.dwdm_alarm_log.find({"dev": dev_id, "cleared_at": {"$gte": datetime.now(timezone.utc) - timedelta(days=2)}},
+                                                          {"_id": 0}).sort("cleared_at", -1).limit(50)]
+    return s
+
+
+async def _dwdm_history(dev_id: str, idx: str, hours: int, cfg: dict) -> dict:
+    if dev_id not in (cfg.get("zte") or []):
+        raise HTTPException(404, "DWDM não está na lista")
+    hours = max(1, min(int(hours), 24 * int(cfg["keep_days"])))
+    keys = [k for k in (idx or "").split(",") if re.fullmatch(r"\d+(\.\d+){4}", k)][:6]
+    step = 300 if hours <= 48 else 1800 if hours <= 24 * 7 else 7200
+    cut = datetime.now(timezone.utc) - timedelta(hours=hours)
+    out = {}
+    for k in keys:
+        acc: Dict[int, list] = {}
+        async for s in db.dwdm_samples.find({"dev": dev_id, "idx": k, "t": {"$gte": cut}}, {"_id": 0, "t": 1, "rx": 1, "tx": 1}).sort("t", 1):
+            ts = int(ipl.aw(s["t"]).timestamp()) // step * step
+            b = acc.setdefault(ts, [[], []])
+            if s.get("rx") is not None:
+                b[0].append(s["rx"])
+            if s.get("tx") is not None:
+                b[1].append(s["tx"])
+        out[k] = [[t, round(sum(r) / len(r), 2) if r else None, round(sum(x) / len(x), 2) if x else None, round(min(r), 2) if r else None]
+                  for t, (r, x) in sorted(acc.items())]
+    return {"step": step, "hours": hours, "series": out}
+
+
+@api.get("/dwdm/config")
+async def dwdm_config(user: dict = Depends(get_current_user)):
+    _no_viewer(user)
+    cfg = await _dwdm_cfg()
+    ids = cfg["zte"] + cfg["padtec"] + cfg["huawei"]
+    devs = {d["id"]: d async for d in db.devices.find({"id": {"$in": ids}}, {"_id": 0, "id": 1, "name": 1, "host": 1, "tags": 1})}
+    sh = cfg.get("share") or {}
+    return {"zte": cfg["zte"], "padtec": cfg["padtec"], "huawei": cfg["huawei"], "interval_s": cfg["interval_s"], "keep_days": cfg["keep_days"],
+            "th": cfg["th"], "devices": list(devs.values()), "is_admin": user.get("role") == "admin",
+            "share": {"enabled": bool(sh.get("enabled")), "token": sh.get("token") if user.get("role") == "admin" else None}}
+
+
+class DwdmCfgIn(BaseModel):
+    zte: List[str] = []
+    padtec: List[str] = []
+    huawei: List[str] = []
+    interval_s: int = 120
+    keep_days: int = 30
+    th: Dict[str, float] = {}
+
+
+@api.put("/dwdm/config")
+async def dwdm_config_put(body: DwdmCfgIn, user: dict = Depends(require_admin)):
+    ok = {d["id"] async for d in db.devices.find({"id": {"$in": body.zte + body.padtec + body.huawei}}, {"_id": 0, "id": 1})}
+    th = {k: float(v) for k, v in (body.th or {}).items() if k in dwmod.DEFAULTS}
+    await db.config.update_one({"key": "dwdm"}, {"$set": {"key": "dwdm", "zte": [i for i in body.zte if i in ok][:50],
+                                                          "padtec": [i for i in body.padtec if i in ok][:50],
+                                                          "huawei": [i for i in body.huawei if i in ok][:50],
+                                                          "interval_s": max(60, min(900, body.interval_s)),
+                                                          "keep_days": max(7, min(365, body.keep_days)), "th": th}}, upsert=True)
+    if not _dwdm_rt["running"]:
+        _bg(_dwdm_run())
+    return await dwdm_config(user)
+
+
+@api.post("/dwdm/share")
+async def dwdm_share(body: dict, user: dict = Depends(require_admin)):
+    """Link sem login da tela de DWDM (TV/NOC). Novo link invalida o anterior."""
+    cfg = await _dwdm_cfg()
+    sh = dict(cfg.get("share") or {})
+    if body.get("new_link") or not sh.get("token"):
+        sh["token"] = secrets.token_urlsafe(24)
+    if "enabled" in body:
+        sh["enabled"] = bool(body["enabled"])
+    await db.config.update_one({"key": "dwdm"}, {"$set": {"key": "dwdm", "share": sh}}, upsert=True)
+    return {"enabled": bool(sh.get("enabled")), "token": sh["token"]}
+
+
+@api.post("/dwdm/poll")
+async def dwdm_poll(user: dict = Depends(get_current_user)):
+    _no_viewer(user)
+    if not _dwdm_rt["running"]:
+        _bg(_dwdm_run())
+    return {"running": True}
+
+
+@api.get("/dwdm/overview")
+async def dwdm_overview(vendor: str = "zte", user: dict = Depends(get_current_user)):
+    _no_viewer(user)
+    return {"devices": await _dwdm_overview(vendor if vendor in ("zte", "padtec", "huawei") else "zte", await _dwdm_cfg()),
+            "running": _dwdm_rt["running"]}
+
+
+@api.get("/dwdm/device/{dev_id}")
+async def dwdm_device(dev_id: str, user: dict = Depends(get_current_user)):
+    _no_viewer(user)
+    return await _dwdm_device(dev_id, await _dwdm_cfg())
+
+
+@api.get("/dwdm/device/{dev_id}/history")
+async def dwdm_history(dev_id: str, idx: str, hours: int = 24, user: dict = Depends(get_current_user)):
+    _no_viewer(user)
+    return await _dwdm_history(dev_id, idx, hours, await _dwdm_cfg())
+
+
+async def _dwdm_public(token: str) -> dict:
+    cfg = await _dwdm_cfg()
+    sh = cfg.get("share") or {}
+    if not token or len(token) < 20 or not sh.get("enabled") or not secrets.compare_digest(token, sh.get("token") or ""):
+        raise HTTPException(404, "Link da tela de DWDM inválido ou desativado")
+    return cfg
+
+
+@api.get("/public/dwdm/{token}/overview")
+async def dwdm_pub_overview(token: str, vendor: str = "zte"):
+    cfg = await _dwdm_public(token)
+    devs = await _dwdm_overview(vendor if vendor in ("zte", "padtec", "huawei") else "zte", cfg)
+    for d in devs:
+        d.pop("host", None)
+    return {"devices": devs, "running": False}
+
+
+@api.get("/public/dwdm/{token}/device/{dev_id}")
+async def dwdm_pub_device(token: str, dev_id: str):
+    d = await _dwdm_device(dev_id, await _dwdm_public(token))
+    d.pop("host", None)
+    return d
+
+
+@api.get("/public/dwdm/{token}/device/{dev_id}/history")
+async def dwdm_pub_history(token: str, dev_id: str, idx: str, hours: int = 24):
+    return await _dwdm_history(dev_id, idx, hours, await _dwdm_public(token))
 
 
 # ---------- Registro de IPs: quem estava com qual IP (BNG) e qual bloco de portas do CGNAT (A10), por data e hora ----------
