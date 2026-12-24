@@ -25,9 +25,9 @@ const PERIODS = [[6, "6 h"], [24, "24 h"], [168, "7 dias"], [720, "30 dias"]];
 function PowerBar({ v, base, color }) {
   const pos = (x) => `${Math.max(0, Math.min(100, ((x + 40) / 50) * 100))}%`;
   return (
-    <div className="relative h-1.5 w-full rounded-full bg-white/[0.06]" aria-hidden>
+    <div className="relative h-1.5 w-full rounded-full bg-slate-500/15" aria-hidden>
       {v != null && <div className="absolute inset-y-0 left-0 rounded-full" style={{ width: pos(v), background: color, opacity: 0.85 }} />}
-      {base != null && <div className="absolute -top-0.5 -bottom-0.5 w-px bg-slate-200/70" style={{ left: pos(base) }} title={`normal ${dbm(base)} dBm`} />}
+      {base != null && <div className="absolute -top-1 -bottom-1 w-0.5 rounded bg-slate-300" style={{ left: pos(base) }} title={`normal ${dbm(base)} dBm`} />}
     </div>
   );
 }
@@ -49,7 +49,7 @@ function Spectrum({ chans, onPick, sel }) {
             <div className="flex items-end gap-px h-12">
               {list.map(c => (
                 <button key={c.idx} onClick={() => onPick({ idx: c.idx, name: `OM${om} canal ${c.chan}` })} title={`canal ${c.chan}: ${dbm(c.rx)} dBm`}
-                  className="flex-1 min-w-[3px] rounded-t-sm" style={{ height: `${Math.max(8, ((c.rx - lo) / Math.max(1, hi - lo)) * 100)}%`, background: sel === c.idx ? "#e2e8f0" : "#38bdf8", opacity: 0.85 }} />
+                  className="flex-1 min-w-[3px] rounded-t-sm" style={{ height: `${Math.max(8, ((c.rx - lo) / Math.max(1, hi - lo)) * 100)}%`, background: sel === c.idx ? "#f59e0b" : "#38bdf8", opacity: 0.85 }} />
               ))}
             </div>
           </div>
@@ -80,14 +80,15 @@ function Board({ b, sel, onPick }) {
           const on = sel === p.idx;
           return (
             <button key={p.idx} onClick={() => onPick(p)} title={`${ps.label}${p.base_rx != null ? ` · normal ${dbm(p.base_rx)} dBm` : ""}${p.temp != null ? ` · módulo ${p.temp} °C` : ""}${p.ber != null ? ` · BER pré-FEC ${p.ber.toExponential(1)}` : ""}`}
-              className={`w-full grid grid-cols-[4.5rem_1fr_3.6rem_3.6rem] gap-x-2 items-center py-1 rounded text-left ${on ? "bg-white/[0.07]" : "hover:bg-white/[0.04]"}`}>
+              className={`w-full grid grid-cols-[4.5rem_1fr_3.6rem_3.6rem] gap-x-2 items-center py-1 rounded text-left ${on ? "bg-slate-500/15" : "hover:bg-slate-500/10"}`}>
               <span className="text-[12px] font-mono text-slate-200 truncate flex items-center gap-1.5"><span className="w-1.5 h-1.5 rounded-full shrink-0" style={{ background: ps.c }} />{p.name}</span>
               <PowerBar v={p.rx} base={p.base_rx} color={ps.c} />
-              <span className="text-right text-[12px] font-mono tabular-nums" style={{ color: p.state === "ok" ? "#e2e8f0" : ps.c }}>{dbm(p.rx)}</span>
-              <span className="text-right text-[12px] font-mono tabular-nums text-slate-400">{dbm(p.tx)}</span>
+              <span className={`text-right text-[12px] font-mono tabular-nums ${p.state === "ok" ? "text-slate-100" : ""}`} style={p.state === "ok" ? undefined : { color: ps.c }}>{dbm(p.rx)}</span>
+              <span className="text-right text-[12px] font-mono tabular-nums text-slate-300">{dbm(p.tx)}</span>
             </button>
           );
         })}
+        {!b.ports.length && !(b.om || []).length && <div className="text-[11px] text-slate-500">sem portas ópticas (controle, energia ou ventilação) — só a temperatura</div>}
         {hidden > 0 && <div className="text-[10px] text-slate-600 pt-1">{hidden} porta(s) sem uso (nunca tiveram luz)</div>}
         <Spectrum chans={b.om || []} onPick={onPick} sel={sel} />
       </div>
@@ -119,11 +120,11 @@ function Chart({ data, th, base, hours }) {
   return (
     <div className="relative">
       <svg ref={ref} viewBox={`0 0 ${W} ${H}`} className="w-full h-[220px]" onMouseMove={move} onMouseLeave={() => setHv(null)}>
-        {ticks.map(v => <g key={v}><line x1={L} x2={W - 8} y1={Y(v)} y2={Y(v)} stroke="#1f2937" />
+        {ticks.map(v => <g key={v}><line x1={L} x2={W - 8} y1={Y(v)} y2={Y(v)} stroke="#94a3b8" strokeOpacity="0.25" />
           <text x={L - 6} y={Y(v) + 3} textAnchor="end" fontSize="10" fill="#64748b">{v.toFixed(0)}</text></g>)}
         {[0, 0.25, 0.5, 0.75, 1].map(f => { const t = t0 + (t1 - t0) * f; return <text key={f} x={X(t)} y={H - 6} textAnchor={f === 0 ? "start" : f === 1 ? "end" : "middle"} fontSize="10" fill="#64748b">{tfmt(t)}</text>; })}
         {th?.los >= lo && th?.los <= hi && <line x1={L} x2={W - 8} y1={Y(th.los)} y2={Y(th.los)} stroke="#f87171" strokeDasharray="4 4" opacity="0.7" />}
-        {base != null && <line x1={L} x2={W - 8} y1={Y(base)} y2={Y(base)} stroke="#e2e8f0" strokeDasharray="2 4" opacity="0.5" />}
+        {base != null && <line x1={L} x2={W - 8} y1={Y(base)} y2={Y(base)} stroke="#94a3b8" strokeDasharray="3 3" opacity="0.9" />}
         {base != null && th && <line x1={L} x2={W - 8} y1={Y(base - th.drop_db)} y2={Y(base - th.drop_db)} stroke="#fbbf24" strokeDasharray="2 4" opacity="0.5" />}
         <polyline points={line(2)} fill="none" stroke="#38bdf8" strokeWidth="1.5" opacity="0.8" />
         <polyline points={line(1)} fill="none" stroke="#34d399" strokeWidth="2" />
@@ -135,7 +136,7 @@ function Chart({ data, th, base, hours }) {
         <div style={{ color: "#38bdf8" }}>Tx {dbm(hv[2])} dBm</div></div>}
       <div className="flex flex-wrap gap-4 text-[11px] text-slate-500 mt-1">
         <span><span style={{ color: "#34d399" }}>━</span> Rx (recepção)</span><span><span style={{ color: "#38bdf8" }}>━</span> Tx (transmissão)</span>
-        {base != null && <span><span className="text-slate-300">┅</span> normal ({dbm(base)} dBm)</span>}
+        {base != null && <span><span style={{ color: "#94a3b8" }}>┅</span> normal ({dbm(base)} dBm)</span>}
         {base != null && th && <span><span style={{ color: "#fbbf24" }}>┅</span> queda de {th.drop_db} dB</span>}
         <span><span style={{ color: "#f87171" }}>┅</span> sem luz ({th?.los} dBm)</span>
       </div>
@@ -210,13 +211,13 @@ export default function ZteDash({ client, publicView = false, refreshKey = 0 }) 
             ["Placa mais quente", s.max_board_temp != null ? `${s.max_board_temp.toFixed(0)} °C` : "—", s.hot ? "#fb923c" : ""]].map(([l, v, c, sub]) => (
             <div key={l} className="rounded-lg border border-line bg-panel px-3 py-2">
               <div className="text-[11px] text-slate-500">{l}</div>
-              <div className="text-xl font-semibold tabular-nums" style={{ color: c || "#e2e8f0" }}>{v}</div>
+              <div className={`text-xl font-semibold tabular-nums ${c ? "" : "text-slate-100"}`} style={c ? { color: c } : undefined}>{v}</div>
               {sub && <div className="text-[10px] text-slate-600">{sub}</div>}
             </div>))}
         </div>
 
         <div className="grid gap-4 xl:grid-cols-3">
-          <div className="xl:col-span-2 grid gap-3 md:grid-cols-2 content-start">
+          <div className="xl:col-span-2 grid gap-3 md:grid-cols-2 content-start items-start">
             {boards.map(b => <Board key={`${b.shelf}-${b.slot}`} b={b} sel={port?.idx} onPick={(p) => setPort(p)} />)}
             {!boards.length && !data.error && <div className="text-sm text-slate-500">Lendo as placas…</div>}
           </div>

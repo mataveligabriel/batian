@@ -1973,3 +1973,4 @@ Módulo de permissão "DWDM". Abas por fabricante: **ZTE** (pronto), Padtec e Hu
 - **Estado da porta:** normal · Rx abaixo do normal (mediana de 24 h menos 3 dB) · sem luz (≤ −40 dBm) · laser desligado · BER/FEC (BER pré-FEC acima do crítico ou blocos novos não corrigidos) · temperatura alta · **sem uso** (porta que nunca teve luz não vira alarme). Limites em Configurar.
 - **Histórico:** uma leitura por porta a cada ~5 min em `dwdm_samples` (30 dias, configurável); gráfico com Rx, Tx, linha do normal, da queda e de sem luz (6 h, 24 h, 7 e 30 dias). Alarmes que entram e saem ficam em `dwdm_alarm_log` ("resolvidos nas últimas 48 h").
 - **Link sem login:** "link sem login" no topo (admin) → `/optico/<token>` (só leitura, sem IP dos equipamentos). "novo link" invalida o anterior.
+- DWDM: valores de Rx/Tx e números do resumo com as cores do tema (no tema claro ficavam brancos e sumiam); placas sem porta óptica ficam compactas.
