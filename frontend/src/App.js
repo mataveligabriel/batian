@@ -61,6 +61,7 @@ import Sso from "@/pages/Sso";
 import Tacacs from "@/pages/Tacacs";
 import Ftp from "@/pages/Ftp";
 import Virt from "@/pages/Virt";
+import Nas from "@/pages/Nas";
 import Ipam from "@/pages/Ipam";
 import WebAccess from "@/pages/WebAccess";
 
@@ -132,6 +133,7 @@ function App() {
             <Route path="/soc/tacacs" element={<Tacacs />} />
             <Route path="/ftp" element={<Ftp />} />
             <Route path="/virt" element={<Virt />} />
+            <Route path="/nas" element={<Nas />} />
             <Route path="/ipam" element={<Ipam />} />
             <Route path="/devices" element={<Devices />} />
             <Route path="/terminal" element={<Terminal />} />

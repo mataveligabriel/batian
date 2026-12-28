@@ -286,6 +286,7 @@ async def startup():
     _bg_tasks.append(asyncio.create_task(_login_index_loop()))
     _bg_tasks.append(asyncio.create_task(_iplog_loop()))
     _bg_tasks.append(asyncio.create_task(_dwdm_loop()))
+    _bg_tasks.append(asyncio.create_task(_nas_loop()))
     _bg_tasks.append(asyncio.create_task(_wall_loop()))
     _bg_tasks.append(asyncio.create_task(_siem_loop()))
     _bg_tasks.append(asyncio.create_task(_ti_loop()))
@@ -18288,6 +18289,705 @@ async def _bng_lookup(user: dict, login: str, tag: str = "") -> dict:
             raw = f"não consegui ler os registros do AAA: {e}"
     raw = "\n\n".join(f"== {t['bng']} · {t['command']}\n{t['output']}" for t in tries) + ("\n\n== registros do AAA\n" + raw if raw else "")
     return {"configured": True, "online": False, "reasons": reasons, "raw": raw, "bngs": [d["name"] for d in devs], "errors": errors[:5]}
+
+
+# ---------- NAS (Operação > NAS): Debian limpo gerenciado pelo BastiON por SSH ----------
+# Tudo roda no servidor NAS (pacotes, RAID, Samba/NFS/FTP/SFTP/iSCSI, limpeza). O BastiON guarda só a configuração
+# desejada e a senha do usuário sudo (criptografada no cofre); senhas dos usuários do NAS nunca são guardadas.
+import nas as nasmod
+
+_nas_locks: Dict[str, asyncio.Lock] = {}
+_nas_fail: Dict[str, int] = {}
+_nas_smart_at: Dict[str, float] = {}
+NAS_HOST_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9.\-:]{0,252}$")
+
+
+def _nas_pub(n: dict) -> dict:
+    out = {k: v for k, v in n.items() if k not in ("password", "_id")}
+    out["has_password"] = bool(n.get("password"))
+    out["settings"] = {**nasmod.DEFAULT_SETTINGS, **(n.get("settings") or {})}
+    out["busy"] = bool(_nas_locks.get(n["id"]) and _nas_locks[n["id"]].locked())
+    return out
+
+
+async def _nas_get(nid: str) -> dict:
+    n = await db.nas_servers.find_one({"id": nid}, {"_id": 0})
+    if not n:
+        raise HTTPException(404, "NAS não encontrado")
+    return n
+
+
+async def _nas_connect(n: dict, password: Optional[str] = None):
+    import asyncssh
+    pw = password if password is not None else vault.decrypt(n.get("password", ""))
+    try:
+        conn = await asyncio.wait_for(asyncssh.connect(
+            n["host"], port=int(n.get("port") or 22), username=n["username"], password=pw, known_hosts=None,
+            client_keys=None, agent_path=None, preferred_auth="password,keyboard-interactive"), 25)
+    except asyncio.TimeoutError:
+        raise nasmod.NasError(f"o servidor {n['host']} não respondeu na porta SSH {n.get('port') or 22}")
+    except asyncssh.PermissionDenied:
+        raise nasmod.NasError("o SSH recusou o usuário ou a senha")
+    except (OSError, asyncssh.Error) as e:
+        raise nasmod.NasError(f"não conectou em {n['host']}: {e}")
+    fp = conn.get_server_host_key().get_fingerprint("sha256")
+    if n.get("hostkey") and n["hostkey"] != fp:
+        conn.close()
+        raise nasmod.NasError("a chave SSH do servidor mudou desde que ele foi adicionado. Se você reinstalou o Debian, "
+                              "abra Ajustes e use \"aceitar a chave nova\"; se não, confira se o IP não aponta para outra máquina")
+    return conn, fp, pw
+
+
+async def _nas_sudo_mode(conn, pw: str) -> str:
+    r = await conn.run("id -u", check=False)
+    if str(r.stdout).strip() == "0":
+        return "root"
+    if (await conn.run("sudo -n true", check=False)).exit_status == 0:
+        return "nopass"
+    r = await conn.run("sudo -S -p '' -k true", input=pw + "\n", check=False)
+    if r.exit_status == 0:
+        return "pass"
+    raise nasmod.NasError(f"o usuário {conn.get_extra_info('username') or ''} não tem sudo neste servidor — no Debian rode, como root: "
+                          f"apt install sudo && usermod -aG sudo <usuário> (e entre de novo)")
+
+
+async def _nas_run(n: dict, script: str, on_out=None, timeout: int = 1800, password: Optional[str] = None) -> Tuple[int, str]:
+    import asyncssh
+    conn, _, pw = await _nas_connect(n, password)
+    try:
+        mode = n.get("sudo") or await _nas_sudo_mode(conn, pw)
+        cmd = {"root": "bash -s", "nopass": "sudo -n bash -s"}.get(mode, "sudo -S -p '' bash -s")
+        proc = await conn.create_process(cmd, stderr=asyncssh.STDOUT, encoding="utf-8", errors="replace")
+        proc.stdin.write((pw + "\n" if mode == "pass" else "") + script)
+        proc.stdin.write_eof()
+        buf: List[str] = []
+
+        async def reader():
+            while True:
+                chunk = await proc.stdout.read(8192)
+                if not chunk:
+                    break
+                buf.append(chunk)
+                if on_out:
+                    on_out(chunk)
+        try:
+            await asyncio.wait_for(reader(), timeout)
+        except asyncio.TimeoutError:
+            proc.terminate()
+            raise nasmod.NasError(f"a tarefa passou de {timeout // 60} min e foi interrompida")
+        await proc.wait()
+        return proc.exit_status or 0, "".join(buf)
+    finally:
+        conn.close()
+
+
+def _nas_lock(nid: str) -> asyncio.Lock:
+    return _nas_locks.setdefault(nid, asyncio.Lock())
+
+
+async def _nas_job(n: dict, kind: str, label: str, script: str, user: dict, after=None, timeout: int = 1800) -> str:
+    lock = _nas_lock(n["id"])
+    if lock.locked():
+        raise HTTPException(409, "já tem uma tarefa rodando neste NAS — espere ela terminar")
+    await lock.acquire()
+    jid = uuid.uuid4().hex[:12]
+    now = datetime.now(timezone.utc).isoformat()
+    await db.nas_jobs.insert_one({"id": jid, "nas_id": n["id"], "kind": kind, "label": label, "state": "running", "log": "",
+                                  "started_at": now, "by": user.get("email", "")})
+
+    async def run():
+        log: List[str] = []
+        done = asyncio.Event()
+
+        async def flusher():
+            while not done.is_set():
+                try:
+                    await asyncio.wait_for(done.wait(), 1.5)
+                except asyncio.TimeoutError:
+                    pass
+                await db.nas_jobs.update_one({"id": jid}, {"$set": {"log": "".join(log).replace(nasmod.MARK, "")[-200000:]}})
+        ft = asyncio.create_task(flusher())
+        ok, out = False, ""
+        try:
+            code, out = await _nas_run(n, script, on_out=log.append, timeout=timeout)
+            ok = code == 0 and nasmod.MARK in out
+            if not ok and "ERRO:" not in out:
+                log.append(f"\nERRO: a tarefa terminou com código {code}\n")
+        except nasmod.NasError as e:
+            log.append(f"\nERRO: {e}\n")
+        except Exception as e:
+            log.append(f"\nERRO: {type(e).__name__}: {str(e)[:300]}\n")
+        if after:
+            try:
+                await after(ok, out)
+            except Exception as e:
+                log.append(f"\nERRO ao registrar o resultado: {e}\n")
+                ok = False
+        done.set()
+        await ft
+        await db.nas_jobs.update_one({"id": jid}, {"$set": {"state": "ok" if ok else "error", "ended_at": datetime.now(timezone.utc).isoformat(),
+                                                            "log": "".join(log).replace(nasmod.MARK, "").rstrip()[-200000:]}})
+        lock.release()
+        try:
+            fresh = await db.nas_servers.find_one({"id": n["id"]}, {"_id": 0})
+            if fresh:
+                await _nas_poll(fresh, smart=kind in ("install", "array"))
+        except Exception:
+            pass
+    _bg(run())
+    return jid
+
+
+async def _nas_alert(n: dict, title: str, text: str):
+    if (n.get("settings") or {}).get("alerts", True) is False:
+        return
+    try:
+        await automation.send_alert(db, title, text, push_url="/nas", push_tag=f"nas-{n['id']}")
+    except Exception:
+        pass
+
+
+async def _nas_notify(n: dict, old: Dict[str, dict], new: Dict[str, dict]) -> Dict[str, dict]:
+    now = datetime.now(timezone.utc).isoformat()
+    out = {}
+    for k, a in new.items():
+        o = old.get(k)
+        out[k] = {**a, "since": (o or {}).get("since") or now}
+        if not o or o.get("level") != a["level"]:
+            await _nas_alert(n, ("🔴 NAS" if a["level"] == "crit" else "🟠 NAS"), a["text"])
+    for k, o in old.items():
+        if k not in new:
+            await _nas_alert(n, "✅ NAS normalizado", o.get("text", k))
+    return out
+
+
+async def _nas_poll(n: dict, smart: bool = False):
+    now = datetime.now(timezone.utc)
+    prev = await db.nas_state.find_one({"nas_id": n["id"]}, {"_id": 0}) or {}
+    try:
+        code, out = await _nas_run(n, nasmod.health_script(smart), timeout=180)
+        h = nasmod.parse_health(out)
+        if not h["sys"].get("os"):
+            raise nasmod.NasError((out or "").strip()[-300:] or f"leitura falhou (código {code})")
+        _nas_fail[n["id"]] = 0
+    except Exception as e:
+        msg = str(e) or type(e).__name__
+        fails = _nas_fail[n["id"]] = _nas_fail.get(n["id"], 0) + 1
+        alerts = dict(prev.get("alerts") or {})
+        if fails >= 2 and "unreach" not in alerts:
+            alerts = await _nas_notify(n, prev.get("alerts") or {}, {**{k: {"level": v["level"], "text": v["text"]} for k, v in alerts.items()},
+                                                                     "unreach": {"level": "crit", "text": f"{n['name']}: sem acesso ao servidor ({msg[:150]})"}})
+        await db.nas_state.update_one({"nas_id": n["id"]}, {"$set": {"nas_id": n["id"], "error": msg[:400], "error_at": now.isoformat(),
+                                                                     "alerts": alerts}}, upsert=True)
+        return
+    if h["has_smart"]:
+        smart_data, smart_at = h["smart"], now.isoformat()
+    else:
+        smart_data, smart_at = prev.get("smart") or {}, prev.get("smart_at")
+    h.pop("smart", None)
+    alerts = await _nas_notify(n, prev.get("alerts") or {}, nasmod.evaluate(n, h, smart_data))
+    await db.nas_state.update_one({"nas_id": n["id"]}, {"$set": {"nas_id": n["id"], "health": h, "smart": smart_data, "smart_at": smart_at,
+                                                                 "at": now.isoformat(), "error": None, "alerts": alerts}}, upsert=True)
+    if h.get("installed") != n.get("installed"):
+        await db.nas_servers.update_one({"id": n["id"]}, {"$set": {"installed": h.get("installed")}})
+
+
+async def _nas_loop():
+    await asyncio.sleep(45)
+    while True:
+        try:
+            tasks = []
+            async for n in db.nas_servers.find({}, {"_id": 0}):
+                if _nas_lock(n["id"]).locked():
+                    continue
+                smart = time.time() - _nas_smart_at.get(n["id"], 0) > 1800
+                if smart:
+                    _nas_smart_at[n["id"]] = time.time()
+                tasks.append(_nas_poll(n, smart))
+            if tasks:
+                await asyncio.gather(*tasks, return_exceptions=True)
+        except Exception as e:
+            logger.warning(f"NAS: {e}")
+        await asyncio.sleep(300)
+
+
+def _nas_err(e: Exception):
+    raise HTTPException(400, str(e))
+
+
+class NasAddIn(BaseModel):
+    name: str
+    host: str
+    port: int = 22
+    username: str
+    password: str
+
+
+class NasEditIn(BaseModel):
+    name: Optional[str] = None
+    host: Optional[str] = None
+    port: Optional[int] = None
+    username: Optional[str] = None
+    password: Optional[str] = None
+    accept_new_key: bool = False
+    settings: Optional[Dict[str, Any]] = None
+
+
+async def _nas_probe(n: dict, password: str, accept_key: bool = False) -> dict:
+    probe = {**n}
+    if accept_key:
+        probe.pop("hostkey", None)
+    conn, fp, pw = await _nas_connect(probe, password)
+    try:
+        mode = await _nas_sudo_mode(conn, pw)
+        r = await conn.run(". /etc/os-release 2>/dev/null; echo \"$PRETTY_NAME\"; hostname", check=False)
+        lines = str(r.stdout).strip().splitlines() + ["", ""]
+    finally:
+        conn.close()
+    return {"hostkey": fp, "sudo": mode, "os": lines[0], "hostname": lines[1]}
+
+
+@api.get("/nas")
+async def nas_list(user: dict = Depends(get_current_user)):
+    _no_viewer(user)
+    out = []
+    async for n in db.nas_servers.find({}, {"_id": 0}).sort("name", 1):
+        st = await db.nas_state.find_one({"nas_id": n["id"]}, {"_id": 0}) or {}
+        h = st.get("health") or {}
+        vols = nasmod.volumes(n, h) if h else []
+        out.append({**_nas_pub(n), "at": st.get("at"), "error": st.get("error"), "alerts": list((st.get("alerts") or {}).values()),
+                    "volumes": [{"name": v["name"], "state": v["state"], "usage": v.get("usage")} for v in vols]})
+    return out
+
+
+@api.post("/nas")
+async def nas_add(p: NasAddIn, user: dict = Depends(require_admin)):
+    name, host = p.name.strip(), p.host.strip()
+    if not name or len(name) > 60:
+        raise HTTPException(400, "dê um nome ao NAS")
+    if not NAS_HOST_RE.match(host):
+        raise HTTPException(400, "IP ou nome do servidor inválido")
+    if not re.match(r"^[a-z_][a-z0-9_.\-]{0,31}$", p.username.strip()):
+        raise HTTPException(400, "usuário SSH inválido")
+    if await db.nas_servers.find_one({"$or": [{"name": name}, {"host": host}]}):
+        raise HTTPException(400, "já existe um NAS com esse nome ou IP")
+    n = {"id": uuid.uuid4().hex[:12], "name": name, "host": host, "port": int(p.port or 22), "username": p.username.strip()}
+    try:
+        info = await _nas_probe(n, p.password)
+    except nasmod.NasError as e:
+        raise HTTPException(400, str(e))
+    n.update({**info, "password": vault.encrypt(p.password), "arrays": [], "shares": [], "users": [], "iscsi": [], "iscsi_drop": [],
+              "cleanup": [], "settings": dict(nasmod.DEFAULT_SETTINGS), "installed": False,
+              "created_at": datetime.now(timezone.utc).isoformat(), "by": user.get("email", "")})
+    await db.nas_servers.insert_one(dict(n))
+    _bg(_nas_poll(n, smart=True))
+    return _nas_pub(n)
+
+
+@api.put("/nas/{nid}")
+async def nas_edit(nid: str, p: NasEditIn, user: dict = Depends(require_admin)):
+    n = await _nas_get(nid)
+    upd: Dict[str, Any] = {}
+    if p.name is not None and p.name.strip():
+        upd["name"] = p.name.strip()[:60]
+    cred = {}
+    if p.host and p.host.strip() != n["host"]:
+        if not NAS_HOST_RE.match(p.host.strip()):
+            raise HTTPException(400, "IP ou nome do servidor inválido")
+        cred["host"] = p.host.strip()
+    if p.port and int(p.port) != int(n.get("port") or 22):
+        cred["port"] = int(p.port)
+    if p.username and p.username.strip() != n["username"]:
+        cred["username"] = p.username.strip()
+    if cred or p.password or p.accept_new_key:
+        pw = p.password or vault.decrypt(n.get("password", ""))
+        try:
+            info = await _nas_probe({**n, **cred}, pw, accept_key=p.accept_new_key or "host" in cred)
+        except nasmod.NasError as e:
+            raise HTTPException(400, str(e))
+        upd.update({**cred, **info})
+        if p.password:
+            upd["password"] = vault.encrypt(p.password)
+    job = None
+    if p.settings is not None:
+        s = {**nasmod.DEFAULT_SETTINGS, **(n.get("settings") or {})}
+        for k in ("workgroup", "ftp_tls"):
+            if k in p.settings:
+                s[k] = str(p.settings[k]).strip()
+        for k in ("warn_pct", "crit_pct", "temp_max"):
+            if k in p.settings:
+                s[k] = max(1, min(100, int(p.settings[k])))
+        if "alerts" in p.settings:
+            s["alerts"] = bool(p.settings["alerts"])
+        if s["ftp_tls"] not in ("off", "optional", "required"):
+            raise HTTPException(400, "opção de TLS do FTP inválida")
+        old = {**nasmod.DEFAULT_SETTINGS, **(n.get("settings") or {})}
+        if (s["workgroup"], s["ftp_tls"]) != (old["workgroup"], old["ftp_tls"]) and n.get("installed"):
+            try:
+                job = (await _nas_change({**n, **upd}, {"settings": s}, user, "ajustes"))["job_id"]
+            except nasmod.NasError as e:
+                raise HTTPException(400, str(e))
+        else:
+            upd["settings"] = s
+    if upd:
+        await db.nas_servers.update_one({"id": nid}, {"$set": upd})
+    return {**_nas_pub({**n, **upd}), "job_id": job}
+
+
+@api.delete("/nas/{nid}")
+async def nas_delete(nid: str, user: dict = Depends(require_admin)):
+    await _nas_get(nid)
+    await db.nas_servers.delete_one({"id": nid})
+    await db.nas_state.delete_one({"nas_id": nid})
+    await db.nas_jobs.delete_many({"nas_id": nid})
+    return {"ok": True}
+
+
+@api.get("/nas/{nid}")
+async def nas_detail(nid: str, user: dict = Depends(get_current_user)):
+    _no_viewer(user)
+    n = await _nas_get(nid)
+    st = await db.nas_state.find_one({"nas_id": nid}, {"_id": 0}) or {}
+    h = st.get("health") or {}
+    smart = st.get("smart") or {}
+    disks = [{**d, "smart": smart.get(d["path"])} for d in h.get("disks") or []]
+    run = await db.nas_jobs.find_one({"nas_id": nid, "state": "running"}, {"_id": 0, "id": 1, "label": 1})
+    return {"nas": _nas_pub(n), "volumes": nasmod.volumes(n, h) if h else [], "disks": disks,
+            "sys": h.get("sys") or {}, "services": h.get("services") or {}, "ips": h.get("ips") or [],
+            "installed": h.get("installed", n.get("installed")), "at": st.get("at"), "smart_at": st.get("smart_at"),
+            "error": st.get("error"), "alerts": list((st.get("alerts") or {}).values()), "running": run,
+            "levels": {k: v[1] for k, v in nasmod.LEVELS.items()}}
+
+
+@api.post("/nas/{nid}/refresh")
+async def nas_refresh(nid: str, user: dict = Depends(require_admin)):
+    n = await _nas_get(nid)
+    if _nas_lock(nid).locked():
+        raise HTTPException(409, "tem uma tarefa rodando — a leitura acontece quando ela terminar")
+    _nas_smart_at[nid] = time.time()
+    await _nas_poll(n, smart=True)
+    return await nas_detail(nid, user)
+
+
+@api.post("/nas/{nid}/install")
+async def nas_install(nid: str, user: dict = Depends(require_admin)):
+    n = await _nas_get(nid)
+
+    async def after(ok, out):
+        if ok:
+            await db.nas_servers.update_one({"id": nid}, {"$set": {"installed": True, "installed_at": datetime.now(timezone.utc).isoformat()}})
+    return {"job_id": await _nas_job(n, "install", "Preparar servidor (instalar pacotes)", nasmod.install_script(), user, after, timeout=3600)}
+
+
+async def _nas_change(n: dict, changes: dict, user: dict, label: str, pre: str = "", after_ok=None) -> dict:
+    new = {**n, **changes}
+    script = nasmod.apply_script(new, pre)
+
+    async def after(ok, out):
+        if ok:
+            await db.nas_servers.update_one({"id": n["id"]}, {"$set": {**changes, "iscsi_drop": [], "applied_at": datetime.now(timezone.utc).isoformat()}})
+            if after_ok:
+                await after_ok()
+    return {"job_id": await _nas_job(n, "apply", label, script, user, after)}
+
+
+def _nas_need_installed(n: dict):
+    if not n.get("installed"):
+        raise HTTPException(400, "prepare o servidor primeiro (botão \"Preparar servidor\") — ele instala o Samba, NFS, mdadm e o resto")
+
+
+class NasArrayIn(BaseModel):
+    name: str
+    level: str
+    fs: str = "xfs"
+    disks: List[str]
+    force: bool = False
+    confirm: str = ""
+
+
+@api.post("/nas/{nid}/arrays")
+async def nas_array_create(nid: str, p: NasArrayIn, user: dict = Depends(require_admin)):
+    n = await _nas_get(nid)
+    _nas_need_installed(n)
+    try:
+        name = nasmod.check_name(p.name, "nome do volume")
+    except nasmod.NasError as e:
+        raise HTTPException(400, str(e))
+    if p.confirm.strip().lower() != name:
+        raise HTTPException(400, f"para formatar, digite o nome do volume ({name}) na confirmação")
+    if any(a["name"] == name for a in n.get("arrays") or []):
+        raise HTTPException(400, "já existe um volume com esse nome")
+    st = await db.nas_state.find_one({"nas_id": nid}, {"_id": 0}) or {}
+    known = {d["path"]: d for d in (st.get("health") or {}).get("disks") or []}
+    chosen = []
+    for path in dict.fromkeys(p.disks):
+        d = known.get(path)
+        if not d:
+            raise HTTPException(400, f"o disco {path} não está na última leitura — clique em Atualizar")
+        if d["state"] in ("system", "nas", "used"):
+            raise HTTPException(400, f"o disco {path} não pode ser usado: {d['why']}")
+        if d["state"] == "dirty" and not p.force:
+            raise HTTPException(400, f"o disco {path} tem dados ({d['why']}) — marque \"apagar discos com dados\" se é isso mesmo")
+        chosen.append(d)
+    try:
+        script = nasmod.create_array_script(name, p.level, chosen, p.fs, force=p.force)
+    except nasmod.NasError as e:
+        raise HTTPException(400, str(e))
+    arr = {"name": name, "level": p.level, "fs": p.fs, "created_at": datetime.now(timezone.utc).isoformat(),
+           "disks": [{k: d.get(k) for k in ("path", "serial", "model", "size")} for d in chosen]}
+
+    async def after(ok, out):
+        if ok:
+            await db.nas_servers.update_one({"id": nid}, {"$push": {"arrays": arr}})
+    lbl = f"Criar volume {name} ({nasmod.LEVELS.get(p.level, ('', p.level))[1]}, {len(chosen)} disco(s), {p.fs})"
+    return {"job_id": await _nas_job(n, "array", lbl, script, user, after)}
+
+
+class NasDiskIn(BaseModel):
+    disk: str
+    force: bool = False
+    confirm: str = ""
+
+
+@api.post("/nas/{nid}/arrays/{name}/disk")
+async def nas_array_add_disk(nid: str, name: str, p: NasDiskIn, user: dict = Depends(require_admin)):
+    n = await _nas_get(nid)
+    arr = next((a for a in n.get("arrays") or [] if a["name"] == name), None)
+    if not arr:
+        raise HTTPException(404, "volume não encontrado")
+    if arr["level"] in ("single", "raid0"):
+        raise HTTPException(400, "esse volume não tem RAID com redundância — não dá para adicionar disco de reposição")
+    if p.confirm.strip().lower() != name:
+        raise HTTPException(400, f"digite o nome do volume ({name}) para confirmar")
+    st = await db.nas_state.find_one({"nas_id": nid}, {"_id": 0}) or {}
+    d = next((x for x in (st.get("health") or {}).get("disks") or [] if x["path"] == p.disk), None)
+    if not d or d["state"] in ("system", "nas", "used") or (d["state"] == "dirty" and not p.force):
+        raise HTTPException(400, f"o disco {p.disk} não está livre" + (f": {d['why']}" if d else ""))
+    script = nasmod.add_disk_script(name, f"/dev/md/{name}", d, force=p.force)
+
+    async def after(ok, out):
+        if ok:
+            await db.nas_servers.update_one({"id": nid, "arrays.name": name},
+                                            {"$push": {"arrays.$.disks": {k: d.get(k) for k in ("path", "serial", "model", "size")}}})
+    return {"job_id": await _nas_job(n, "array", f"Adicionar {p.disk} ao RAID {name}", script, user, after)}
+
+
+class NasConfirmIn(BaseModel):
+    confirm: str = ""
+
+
+@api.post("/nas/{nid}/arrays/{name}/remove")
+async def nas_array_remove(nid: str, name: str, p: NasConfirmIn, user: dict = Depends(require_admin)):
+    n = await _nas_get(nid)
+    arr = next((a for a in n.get("arrays") or [] if a["name"] == name), None)
+    if not arr:
+        raise HTTPException(404, "volume não encontrado")
+    if p.confirm.strip().lower() != name:
+        raise HTTPException(400, f"digite o nome do volume ({name}) para confirmar — os dados dele serão perdidos")
+    used = [s["name"] for s in n.get("shares") or [] if s.get("array") == name] + [l["name"] for l in n.get("iscsi") or [] if l.get("array") == name]
+    if used:
+        raise HTTPException(400, "apague antes as pastas/LUNs deste volume: " + ", ".join(used))
+    st = await db.nas_state.find_one({"nas_id": nid}, {"_id": 0}) or {}
+    h = st.get("health") or {}
+    vol = next((v for v in nasmod.volumes(n, h) if v["name"] == name), {}) if h else {}
+    disks = {d["path"]: d for d in h.get("disks") or []}
+    if arr["level"] == "single":
+        mnt = nasmod.array_mount(name)
+        d = next((x for x in disks.values() if x.get("mount") == mnt), None)
+        if not d:
+            d0 = (arr.get("disks") or [{}])[0]
+            d = disks.get(d0.get("path"))
+            if not d or (d0.get("serial") and d.get("serial") != d0.get("serial")):
+                raise HTTPException(400, "não achei com certeza qual disco é deste volume (ele não está montado) — atualize a leitura")
+        md_dev, members = None, [d["path"]]
+    else:
+        md = vol.get("md") or {}
+        md_dev = f"/dev/md/{name}"
+        members = ["/dev/" + m.split()[0] for m in (md.get("members") or []) + (md.get("failed") or [])]
+    script = nasmod.remove_array_script(name, md_dev, members)
+
+    async def after(ok, out):
+        if ok:
+            await db.nas_servers.update_one({"id": nid}, {"$pull": {"arrays": {"name": name}}})
+    return {"job_id": await _nas_job(n, "array", f"Remover volume {name}", script, user, after)}
+
+
+class NasSharesIn(BaseModel):
+    shares: List[Dict[str, Any]]
+
+
+def _nas_norm_share(s: dict) -> dict:
+    nfs = []
+    for c in s.get("nfs") or []:
+        if str(c.get("net", "")).strip():
+            nfs.append({"net": nasmod.check_net(c["net"]), "rw": bool(c.get("rw", True)), "root": bool(c.get("root", True))})
+    rw = [str(u) for u in dict.fromkeys(s.get("rw") or [])]
+    return {"name": nasmod.check_name(s.get("name", ""), "nome da pasta"), "array": str(s.get("array", "")),
+            "comment": str(s.get("comment", ""))[:60], "smb": bool(s.get("smb", True)), "recycle": bool(s.get("recycle")),
+            "rw": rw, "ro": [str(u) for u in dict.fromkeys(s.get("ro") or []) if u not in rw], "nfs": nfs}
+
+
+@api.put("/nas/{nid}/shares")
+async def nas_shares(nid: str, p: NasSharesIn, user: dict = Depends(require_admin)):
+    n = await _nas_get(nid)
+    _nas_need_installed(n)
+    try:
+        shares = [_nas_norm_share(s) for s in p.shares]
+        names = {s["name"] for s in shares}
+        cleanup = [r for r in n.get("cleanup") or [] if r.get("share") in names]
+        return await _nas_change(n, {"shares": shares, "cleanup": cleanup}, user, "Pastas compartilhadas")
+    except nasmod.NasError as e:
+        raise HTTPException(400, str(e))
+
+
+class NasUserIn(BaseModel):
+    name: str
+    password: Optional[str] = None
+    ftp: bool = False
+    sftp: bool = False
+
+
+@api.post("/nas/{nid}/users")
+async def nas_user_add(nid: str, p: NasUserIn, user: dict = Depends(require_admin)):
+    n = await _nas_get(nid)
+    _nas_need_installed(n)
+    try:
+        name = nasmod.check_name(p.name, "nome do usuário")
+        if name == (n.get("username") or "").lower():
+            raise nasmod.NasError("esse é o usuário administrador do servidor")
+        if any(u["name"] == name for u in n.get("users") or []):
+            raise nasmod.NasError("esse usuário já existe")
+        users = (n.get("users") or []) + [{"name": name, "ftp": p.ftp, "sftp": p.sftp, "created_at": datetime.now(timezone.utc).isoformat()}]
+        pre = nasmod.user_script(name, p.password or "", True, [u["name"] for u in n.get("users") or []])
+        return await _nas_change(n, {"users": users}, user, f"Criar usuário {name}", pre=pre)
+    except nasmod.NasError as e:
+        raise HTTPException(400, str(e))
+
+
+@api.put("/nas/{nid}/users/{name}")
+async def nas_user_edit(nid: str, name: str, p: NasUserIn, user: dict = Depends(require_admin)):
+    n = await _nas_get(nid)
+    users = [dict(u) for u in n.get("users") or []]
+    u = next((x for x in users if x["name"] == name), None)
+    if not u:
+        raise HTTPException(404, "usuário não encontrado")
+    u.update({"ftp": p.ftp, "sftp": p.sftp})
+    try:
+        return await _nas_change(n, {"users": users}, user, f"Acesso do usuário {name}")
+    except nasmod.NasError as e:
+        raise HTTPException(400, str(e))
+
+
+class NasPasswordIn(BaseModel):
+    password: str
+
+
+@api.post("/nas/{nid}/users/{name}/password")
+async def nas_user_password(nid: str, name: str, p: NasPasswordIn, user: dict = Depends(require_admin)):
+    n = await _nas_get(nid)
+    if not any(u["name"] == name for u in n.get("users") or []):
+        raise HTTPException(404, "usuário não encontrado")
+    try:
+        script = nasmod.wrap(nasmod.user_script(name, p.password, False, []))
+    except nasmod.NasError as e:
+        raise HTTPException(400, str(e))
+    return {"job_id": await _nas_job(n, "user", f"Trocar a senha de {name}", script, user)}
+
+
+@api.delete("/nas/{nid}/users/{name}")
+async def nas_user_delete(nid: str, name: str, user: dict = Depends(require_admin)):
+    n = await _nas_get(nid)
+    users = [u for u in n.get("users") or [] if u["name"] != name]
+    if len(users) == len(n.get("users") or []):
+        raise HTTPException(404, "usuário não encontrado")
+    shares = [{**s, "rw": [x for x in s.get("rw") or [] if x != name], "ro": [x for x in s.get("ro") or [] if x != name]} for s in n.get("shares") or []]
+    try:
+        return await _nas_change(n, {"users": users, "shares": shares}, user, f"Apagar usuário {name}")
+    except nasmod.NasError as e:
+        raise HTTPException(400, str(e))
+
+
+class NasIscsiIn(BaseModel):
+    luns: List[Dict[str, Any]]
+    delete_data: Dict[str, bool] = {}
+
+
+@api.put("/nas/{nid}/iscsi")
+async def nas_iscsi(nid: str, p: NasIscsiIn, user: dict = Depends(require_admin)):
+    n = await _nas_get(nid)
+    _nas_need_installed(n)
+    old = {l["name"]: l for l in n.get("iscsi") or []}
+    try:
+        luns = []
+        for l in p.luns:
+            nm = nasmod.check_name(l.get("name", ""), "nome do LUN")
+            size = int(l.get("size_gb") or 0)
+            if nm in old and (int(old[nm]["size_gb"]) != size or old[nm]["array"] != l.get("array")):
+                raise nasmod.NasError(f"o LUN {nm} já existe — o tamanho e o volume não mudam depois de criado")
+            luns.append({"name": nm, "array": str(l.get("array", "")), "size_gb": size, "open": bool(l.get("open")),
+                         "initiators": [i.strip() for i in l.get("initiators") or [] if str(i).strip()],
+                         "created_at": (old.get(nm) or {}).get("created_at") or datetime.now(timezone.utc).isoformat()})
+        keep = {l["name"] for l in luns}
+        drops = list(n.get("iscsi_drop") or []) + [{"name": k, "array": v["array"], "delete_data": bool(p.delete_data.get(k))}
+                                                   for k, v in old.items() if k not in keep]
+        return await _nas_change(n, {"iscsi": luns, "iscsi_drop": drops}, user, "iSCSI")
+    except (nasmod.NasError, ValueError) as e:
+        raise HTTPException(400, str(e))
+
+
+class NasCleanupIn(BaseModel):
+    rules: List[Dict[str, Any]]
+
+
+def _nas_norm_rule(r: dict) -> dict:
+    return {"id": str(r.get("id") or uuid.uuid4().hex[:8]), "share": str(r.get("share", "")), "sub": nasmod.check_sub(r.get("sub", "")),
+            "days": int(r.get("days") or 0), "pattern": str(r.get("pattern") or "").strip(), "empty_dirs": bool(r.get("empty_dirs")),
+            "on": bool(r.get("on", True))}
+
+
+@api.put("/nas/{nid}/cleanup")
+async def nas_cleanup(nid: str, p: NasCleanupIn, user: dict = Depends(require_admin)):
+    n = await _nas_get(nid)
+    _nas_need_installed(n)
+    try:
+        return await _nas_change(n, {"cleanup": [_nas_norm_rule(r) for r in p.rules]}, user, "Limpeza automática")
+    except (nasmod.NasError, ValueError) as e:
+        raise HTTPException(400, str(e))
+
+
+@api.post("/nas/{nid}/cleanup/preview")
+async def nas_cleanup_preview(nid: str, rule: Dict[str, Any], user: dict = Depends(require_admin)):
+    n = await _nas_get(nid)
+    if _nas_lock(nid).locked():
+        raise HTTPException(409, "tem uma tarefa rodando — tente de novo em seguida")
+    try:
+        r = _nas_norm_rule(rule)
+        nasmod.validate({**n, "cleanup": [r]})
+        code, out = await _nas_run(n, nasmod.cleanup_preview_script(n, r), timeout=300)
+    except (nasmod.NasError, ValueError) as e:
+        raise HTTPException(400, str(e))
+    return nasmod.parse_preview(out)
+
+
+@api.post("/nas/{nid}/cleanup/run")
+async def nas_cleanup_run(nid: str, user: dict = Depends(require_admin)):
+    n = await _nas_get(nid)
+    return {"job_id": await _nas_job(n, "cleanup", "Rodar a limpeza agora", nasmod.cleanup_run_script(), user, timeout=7200)}
+
+
+@api.get("/nas/{nid}/jobs")
+async def nas_jobs(nid: str, user: dict = Depends(get_current_user)):
+    _no_viewer(user)
+    return await db.nas_jobs.find({"nas_id": nid}, {"_id": 0, "log": 0}).sort("started_at", -1).to_list(40)
+
+
+@api.get("/nas/jobs/{jid}")
+async def nas_job(jid: str, user: dict = Depends(get_current_user)):
+    _no_viewer(user)
+    j = await db.nas_jobs.find_one({"id": jid}, {"_id": 0})
+    if not j:
+        raise HTTPException(404, "tarefa não encontrada")
+    return j
 
 
 # ---------- DWDM (Monitoramento > DWDM): ZTE Z7000/C2D por SNMP; Padtec e Huawei depois ----------

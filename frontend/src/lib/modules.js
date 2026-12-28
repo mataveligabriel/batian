@@ -14,6 +14,7 @@ export const MODULES = [
   { key: "probes", label: "Sondas ativas", path: "/probes", desc: "ping, DNS, HTTP e TCP do servidor e dos jumps" },
   { key: "opspanel", label: "Painéis de operação", path: "/paineis", desc: "telas do NOC com BNG, OLTs/PONs, incidentes, equipamentos e tráfego; link público para TV" },
   { key: "cameras", label: "Câmeras com IA", path: "/cameras", desc: "câmeras RTSP, pessoa passando ou parada, aviso no Telegram com foto" },
+  { key: "nas", label: "Servidores NAS", path: "/nas", desc: "Debian virando NAS: RAID, pastas SMB/NFS/FTP/SFTP, iSCSI, usuários, saúde dos HDs e limpeza" },
   { key: "virt", label: "Virtualização", path: "/virt", desc: "Proxmox e VMware ESXi/vCenter: hosts, VMs, storage, alarmes e ações" },
   { key: "logs", label: "Syslog e Traps", path: "/logs", desc: "logs e traps SNMP; regras que abrem incidentes" },
   { key: "devices", label: "Equipamentos", path: "/devices", desc: "cadastrar, editar, importar e testar" },

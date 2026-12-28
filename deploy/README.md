@@ -1974,3 +1974,19 @@ Módulo de permissão "DWDM". Abas por fabricante: **ZTE** (pronto), Padtec e Hu
 - **Histórico:** uma leitura por porta a cada ~5 min em `dwdm_samples` (30 dias, configurável); gráfico com Rx, Tx, linha do normal, da queda e de sem luz (6 h, 24 h, 7 e 30 dias). Alarmes que entram e saem ficam em `dwdm_alarm_log` ("resolvidos nas últimas 48 h").
 - **Link sem login:** "link sem login" no topo (admin) → `/optico/<token>` (só leitura, sem IP dos equipamentos). "novo link" invalida o anterior.
 - DWDM: valores de Rx/Tx e números do resumo com as cores do tema (no tema claro ficavam brancos e sumiam); placas sem porta óptica ficam compactas.
+
+## 119. Servidores NAS (Operação > Servidores NAS)
+
+Transforma um **Debian limpo** (com SSH e um usuário sudo) em NAS. Tudo roda no servidor NAS; o BastiON só manda os comandos por SSH e guarda a configuração.
+
+- **Adicionar servidor:** nome, IP, porta, usuário com sudo e senha. A senha fica criptografada no cofre (SSH + sudo). A chave SSH do servidor é gravada no primeiro acesso; se mudar, o BastiON recusa até você clicar em "Aceitar a chave nova" (Ajustes).
+- **Preparar servidor:** instala `mdadm xfsprogs smartmontools acl samba nfs-kernel-server vsftpd targetcli-fb ssl-cert psmisc…` com `apt` (o servidor precisa de internet/repositório).
+- **Discos e RAID:** lista os HDs. O disco do sistema e os que já estão em uso não podem ser escolhidos; disco com partições exige "apagar discos com dados". Volume = disco único ou RAID 0/1/5/6/10 (mdadm) com XFS ou ext4, montado em `/srv/nas/<volume>` (fstab com `nofail`). Antes de formatar, o script confere de novo o serial de cada disco. Para trocar disco queimado: "Adicionar ao RAID".
+- **Pastas:** cada pasta fica em `/srv/nas/<volume>/<pasta>`, com permissão por usuário (ACL): sem acesso, leitura ou escrita. SMB opcional com lixeira (`.lixeira/<usuário>`); NFS liberado por IP/rede (opção "root" para ESXi/Proxmox).
+- **Usuários:** valem para SMB, e opcionalmente FTP (vsftpd, FTPS opcional/obrigatório) e SFTP (preso em `/srv/nas/.home/<usuário>`, com uma pasta por compartilhamento liberado). Eles não têm shell no servidor. **A senha deles não é guardada no BastiON**: vai só no texto do script (stdin do SSH) e entra no `chpasswd`/`smbpasswd` pela entrada padrão.
+- **iSCSI:** LUN em arquivo (fileio, cresce conforme o uso) em `/srv/nas/<volume>/.iscsi/`, liberado por IQN do iniciador (ou qualquer iniciador, só em rede isolada). Portal na porta 3260. Ao remover, você escolhe se apaga o arquivo.
+- **Limpeza:** regras por pasta/subpasta: apagar arquivos com mais de N dias (filtro de nome opcional, ex.: `*.bak`), todo dia às 03:30 (`/etc/cron.d/bastion-nas`). "Prever" mostra quantos arquivos e quanto espaço seriam apagados.
+- **Monitor (a cada 5 min; SMART a cada 30 min):** RAID degradado/reconstruindo, SMART com falha, setores realocados/pendentes, temperatura, espaço (85/95% por padrão), serviço parado e servidor sem acesso. Avisa no Telegram quando entra e quando normaliza.
+- Arquivos gerados no NAS (sobrescritos a cada aplicação): `/etc/samba/smb.conf` (o original fica em `smb.conf.debian`), `/etc/exports.d/bastion.exports`, `/etc/vsftpd.conf`, `/etc/ssh/sshd_config.d/bastion-nas.conf`, `/etc/bastion-nas/*`, `/usr/local/sbin/bastion-nas-*`.
+- "Tirar do BastiON" não mexe em nada no servidor: os compartilhamentos continuam funcionando.
+- Coleções: `nas_servers`, `nas_state`, `nas_jobs`. Módulo de permissão: `nas`.
