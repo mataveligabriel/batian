@@ -1992,3 +1992,4 @@ Transforma um **Debian limpo** (com SSH e um usuário sudo) em NAS. Tudo roda no
 - Coleções: `nas_servers`, `nas_state`, `nas_jobs`. Módulo de permissão: `nas`.
 - NAS: disco virtual (sem SMART) não aparece mais com 0 °C.
 - Backup de VMs em NFS: se o ESXi já tem o mesmo NAS:export montado com outro nome (ex.: BASTION-teste000, criado pelo "Testar"), o BastiON usa esse datastore em vez de dar erro "already exported".
+- Backup de VMs: na rotina, o botão "discos" ao lado de cada VM lista os discos dela (lidos no host). Desmarcado = fica fora do backup. ESXi: o disco não é copiado e fica present = "FALSE" no .vmx do backup (completo, NFS e incremental CBT). Proxmox: o BastiON marca backup=0 no disco só durante o vzdump e volta como estava (guarda o original no banco para desfazer mesmo se cair no meio); se o Proxmox deixar a mudança pendente com a VM ligada, o disco vai junto e o motivo aparece no resultado. O disco raiz do container (rootfs) sempre vai.

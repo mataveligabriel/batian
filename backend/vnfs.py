@@ -182,7 +182,7 @@ async def run_progress(conn, cmd: str, progress, label: str, timeout_idle: int =
     return proc.exit_status or 0, tail.decode("utf-8", "replace")
 
 
-async def backup_esxi_nfs(conn, vm: dict, fs: HostFs, folder: str, quiesce: bool, progress) -> dict:
+async def backup_esxi_nfs(conn, vm: dict, fs: HostFs, folder: str, quiesce: bool, progress, skip=()) -> dict:
     """Completo com o NFS montado no ESXi: vmkfstools clona cada disco (com a cadeia de snapshots já consolidada)
     direto para o NAS. Uma passada só, sem gzip e sem passar pelo BastiON; funciona com os discos travados."""
     q = shlex.quote
@@ -202,6 +202,9 @@ async def backup_esxi_nfs(conn, vm: dict, fs: HostFs, folder: str, quiesce: bool
     code, vmx, err = await run(conn, f"cat {q(vmx_path)}")
     if code:
         raise BackupError(f"não li o .vmx ({err[:120]})")
+    from vbackup import vmx_drop, vmx_disk_slots
+    skipped = [f"{slot} ({posixpath.basename(f)})" for slot, f in vmx_disk_slots(vmx) if slot in set(skip or ())]
+    vmx = vmx_drop(vmx, skip)
     on = "Powered on" in (await run(conn, f"vim-cmd vmsvc/power.getstate {vid}"))[1]
     dst = fs.abs(folder)
     await run(conn, f"mkdir -p {q(dst)}")
@@ -253,7 +256,8 @@ async def backup_esxi_nfs(conn, vm: dict, fs: HostFs, folder: str, quiesce: bool
                 pass
     code, out, _ = await run(conn, f"du -sk {q(dst)}")
     kb = int(out.split()[0]) if code == 0 and out.split() and out.split()[0].isdigit() else 0
-    return {"bytes": kb * 1024, "files": files, "format": "vmx + vmdk thin (NFS)", "note": "snapshots consolidados na cópia" if had else ""}
+    return {"bytes": kb * 1024, "files": files, "format": "vmx + vmdk thin (NFS)",
+            "note": "; ".join(x for x in (["snapshots consolidados na cópia"] if had else []) + [f"disco fora do backup: {x}" for x in skipped])}
 
 
 async def backup_proxmox_nfs(conn, vm: dict, fs: HostFs, folder: str, mode: str, progress, now) -> dict:

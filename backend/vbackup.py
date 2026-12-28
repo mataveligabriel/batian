@@ -537,8 +537,14 @@ async def backup_proxmox(conn, vm: dict, sink: Sink, folder: str, mode: str, pro
 
 
 # ------------------------------------------------------------------ ESXi
-def vmx_disks(vmx: str) -> List[str]:
-    """Discos presentes do .vmx (ignora CD/DVD e o que estiver com present = FALSE)."""
+def vmx_disks(vmx: str, skip=()) -> List[str]:
+    """Discos presentes do .vmx (ignora CD/DVD, o que estiver com present = FALSE e os slots em skip, ex.: scsi0:1)."""
+    skip = {x.lower() for x in skip or ()}
+    return [f for slot, f in vmx_disk_slots(vmx) if slot not in skip]
+
+
+def vmx_disk_slots(vmx: str) -> List[tuple]:
+    """[(slot, arquivo)] dos discos presentes do .vmx: [("scsi0:0", "vm.vmdk"), ...]"""
     kv = {}
     for line in vmx.splitlines():
         m = re.match(r'\s*([\w:.]+)\s*=\s*"(.*)"\s*$', line)
@@ -552,8 +558,96 @@ def vmx_disks(vmx: str) -> List[str]:
         dev = m.group(1)
         if kv.get(f"{dev}.present", "true").lower() == "false" or "cdrom" in kv.get(f"{dev}.devicetype", "").lower():
             continue
-        out.append(v)
+        out.append((dev, v))
     return out
+
+
+def vmx_drop(vmx: str, skip) -> str:
+    """Marca os discos que ficaram fora do backup como present = "FALSE": a VM restaurada liga sem eles."""
+    for slot in skip or ():
+        pat = re.compile(rf'^(\s*{re.escape(slot)}\.present\s*=\s*)"[^"]*"\s*$', re.M | re.I)
+        if pat.search(vmx):
+            vmx = pat.sub(lambda m: m.group(1) + '"FALSE"', vmx)
+        elif re.search(rf'^\s*{re.escape(slot)}\.fileName\s*=', vmx, re.M | re.I):
+            vmx = vmx.rstrip("\n") + f'\n{slot}.present = "FALSE"\n'
+    return vmx
+
+
+def esxi_slot_of(vmx: str, file: str) -> str:
+    """Slot do .vmx (scsi0:1) do disco 'file' (ex.: "[ds] vm/vm_1.vmdk" ou o delta do snapshot vm_1-000001.vmdk)."""
+    def stem(x):
+        return re.sub(r"-\d{6}\.vmdk$", ".vmdk", posixpath.basename(x.split("] ", 1)[-1])).lower()
+    want = stem(file)
+    return next((slot for slot, f in vmx_disk_slots(vmx) if stem(f) == want), "")
+
+
+PVE_DISK_RE = re.compile(r"^((?:scsi|sata|ide|virtio|efidisk|tpmstate)\d+|rootfs|mp\d+):\s*(.+)$")
+
+
+def pve_disks(conf: str, kind: str) -> List[dict]:
+    """Discos da VM/CT a partir do 'qm config' / 'pct config' (sem CD-ROM, passthrough nem unused)."""
+    out = []
+    boot = ""
+    m = re.search(r"^boot:\s*order=([^\s]+)", conf, re.M)
+    if m:
+        boot = m.group(1).split(";")[0]
+    else:
+        m = re.search(r"^bootdisk:\s*(\S+)", conf, re.M)
+        boot = m.group(1) if m else ""
+    for line in conf.splitlines():
+        if line.startswith("["):
+            break                                  # dali para baixo são os snapshots
+        m = PVE_DISK_RE.match(line.strip())
+        if not m:
+            continue
+        key, spec = m.group(1), m.group(2)
+        if "media=cdrom" in spec or spec.split(",")[0] in ("none", "cdrom") or spec.startswith("/dev/"):
+            continue
+        sz = re.search(r"(?:^|,)size=([\d.]+)([KMGT]?)", spec)
+        size = int(float(sz.group(1)) * {"": 1, "K": 1 << 10, "M": 1 << 20, "G": 1 << 30, "T": 1 << 40}[sz.group(2)]) if sz else 0
+        native_off = bool(re.search(r"(?:^|,)backup=0(?:,|$)", spec)) or (key.startswith("mp") and not re.search(r"(?:^|,)backup=1(?:,|$)", spec))
+        out.append({"key": key, "file": spec.split(",")[0], "size": size, "boot": key == boot or key == "rootfs",
+                    "fixed": key == "rootfs", "native_off": native_off, "spec": spec})
+    return out
+
+
+async def pve_skip(conn, vm: dict, skip) -> tuple:
+    """Tira do vzdump os discos em skip marcando backup=0 na configuração (só durante este backup).
+    Devolve ([(chave, spec original)], aviso)."""
+    kind = "lxc" if vm.get("type") == "lxc" else "qemu"
+    tool = "pct" if kind == "lxc" else "qm"
+    vmid = int(vm["vmid"])
+    code, conf, err = await run(conn, f"{tool} config {vmid} --current")
+    if code:
+        raise BackupError(f"não li a configuração da VM {vmid} ({(err or conf).strip()[:150]})")
+    disks = {d["key"]: d for d in pve_disks(conf, kind)}
+    changed, notes = [], []
+    for k in skip or ():
+        d = disks.get(k)
+        if not d or d["fixed"] or d["native_off"]:
+            continue
+        spec = d["spec"]
+        new = re.sub(r"(?:^|,)backup=1(?=,|$)", "", spec) + ",backup=0"
+        c, o, e = await run(conn, f"{tool} set {vmid} --{k} {shlex.quote(new)}", 120)
+        if c:
+            notes.append(f"{k}: o Proxmox não aceitou pular o disco ({(e or o).strip()[:100]})")
+            continue
+        changed.append((k, spec))
+    if changed:
+        code, cur, _ = await run(conn, f"{tool} config {vmid} --current")
+        now = {d["key"]: d for d in pve_disks(cur, kind)}
+        pending = [k for k, _ in changed if not now.get(k, {}).get("native_off")]
+        if pending:                                 # ficou pendente (VM/CT ligado): desfaz e faz o backup com todos
+            await pve_unskip(conn, vm, [(k, sp) for k, sp in changed if k in pending])
+            changed = [(k, sp) for k, sp in changed if k not in pending]
+            notes.append(f"{', '.join(pending)}: com a VM ligada o Proxmox deixou a mudança pendente — esses discos foram no backup")
+    return changed, "; ".join(notes)
+
+
+async def pve_unskip(conn, vm: dict, changed) -> None:
+    tool = "pct" if vm.get("type") == "lxc" else "qm"
+    for k, spec in changed or ():
+        await run(conn, f"{tool} set {int(vm['vmid'])} --{k} {shlex.quote(spec)}", 120)
 
 
 def vmx_get(vmx: str, key: str) -> str:
@@ -585,7 +679,7 @@ def _parent_hint(desc: str) -> str:
 
 
 async def backup_esxi(conn, vm: dict, sink: Sink, folder: str, compress: bool, quiesce: bool, progress, consolidate: bool = False,
-                      readme: bool = True) -> dict:
+                      readme: bool = True, skip=()) -> dict:
     """vm: {name, vmx: "[datastore] pasta/vm.vmx"} (o vmid local é achado pelo caminho do .vmx).
 
     Copia o estado atual da VM. Se ela já tiver snapshots (ex.: réplicas do Veeam), vai a cadeia inteira de discos
@@ -621,6 +715,8 @@ async def backup_esxi(conn, vm: dict, sink: Sink, folder: str, compress: bool, q
     code, vmx, err = await run(conn, f"cat {shlex.quote(vmx_path)}")
     if code:
         raise BackupError(f"não li o .vmx ({err[:150]})")
+    skipped = [f"{slot} ({posixpath.basename(f)})" for slot, f in vmx_disk_slots(vmx) if slot in set(skip or ())]
+    vmx = vmx_drop(vmx, skip)
     top = [absolute(d) for d in vmx_disks(vmx)]
     chain: Dict[str, str] = {}                       # descritor -> conteúdo (atual + pais até o disco base)
     chain_of: Dict[str, List[str]] = {}              # disco do .vmx -> cadeia dele (atual ... base)
@@ -738,7 +834,7 @@ async def backup_esxi(conn, vm: dict, sink: Sink, folder: str, compress: bool, q
         code, _, _ = await run(conn, f"dd if={shlex.quote(path)} of=/dev/null bs=4096 count=1")
         return code == 0
 
-    notes: List[str] = []
+    notes: List[str] = [f"disco fora do backup: {x}" for x in skipped]
     tmpdirs: List[str] = []
     snap = False
     try:

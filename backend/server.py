@@ -22241,6 +22241,7 @@ class VbJobIn(BaseModel):
     power_off: bool = False         # ESXi: desliga a VM pelo sistema durante o backup e religa no fim
     full_every: int = 7             # completo novo a cada N cópias
     enabled: bool = True
+    skip_disks: Dict[str, List[str]] = {}   # id da VM -> discos fora do backup (ESXi: scsi0:1 · Proxmox: scsi1, virtio2, mp0)
 
 
 async def _vb_job_clean(body: VbJobIn, user: dict) -> dict:
@@ -22261,7 +22262,57 @@ async def _vb_job_clean(body: VbJobIn, user: dict) -> dict:
             "keep": max(1, min(int(body.keep or 7), 365)), "mode": body.mode if body.mode in ("snapshot", "suspend", "stop") else "snapshot",
             "compress": bool(body.compress), "quiesce": bool(body.quiesce), "enabled": bool(body.enabled),
             "parallel": max(1, min(int(body.parallel or 2), 4)), "incremental": bool(body.incremental),
-            "full_every": max(1, min(int(body.full_every or 7), 60)), "power_off": bool(body.power_off)}
+            "full_every": max(1, min(int(body.full_every or 7), 60)), "power_off": bool(body.power_off),
+            "skip_disks": {str(k)[:200]: sorted({str(x) for x in v if re.fullmatch(r"[a-z]+\d+(:\d+)?", str(x))})[:30]
+                           for k, v in (body.skip_disks or {}).items() if v}}
+
+
+class VbDisksIn(BaseModel):
+    hv_id: str
+    vm_id: str
+
+
+@api.post("/virt/backup/vm-disks")
+async def vb_vm_disks(body: VbDisksIn, user: dict = Depends(get_current_user)):
+    """Discos de uma VM (lidos no host por SSH), para escolher quais entram no backup."""
+    h = await _virt_get(user, body.hv_id)
+    st = await db.virt_status.find_one({"_id": h["id"]}) or {}
+    inv = st.get("inv") or {}
+    vm = next((v for v in inv.get("vms") or [] if v["id"] == body.vm_id), None)
+    if not vm:
+        raise HTTPException(404, "VM não encontrada (atualize o hypervisor)")
+    try:
+        addr = await _vb_address(h, inv, vm, {})
+        w = await _vb_ssh(h, addr)
+    except vbackup.BackupError as e:
+        raise HTTPException(400, str(e))
+    try:
+        if h["kind"] == "proxmox":
+            tool = "pct" if vm.get("type") == "lxc" else "qm"
+            code, conf, err = await vbackup.run(w.conn, f"{tool} config {int(vm['vmid'])} --current")
+            if code:
+                raise HTTPException(400, f"não li a configuração da VM ({(err or conf).strip()[:150]})")
+            disks = [{k: d[k] for k in ("key", "file", "size", "boot", "fixed", "native_off")} for d in vbackup.pve_disks(conf, vm.get("type"))]
+        else:
+            m = re.match(r"\[(.+?)\]\s*(.+)$", vm.get("vmx") or "")
+            if not m:
+                raise HTTPException(400, "caminho do .vmx desconhecido")
+            vmx_path = posixpath.join("/vmfs/volumes", m.group(1), m.group(2))
+            code, vmx, err = await vbackup.run(w.conn, f"cat {shlex.quote(vmx_path)}")
+            if code:
+                raise HTTPException(400, f"não li o .vmx ({err.strip()[:150]})")
+            vdir = posixpath.dirname(vmx_path)
+            disks = []
+            for i, (slot, f) in enumerate(vbackup.vmx_disk_slots(vmx)):
+                p = f if f.startswith("/") else posixpath.join(vdir, f)
+                try:
+                    size = await vnfs.disk_size(w.conn, p)
+                except Exception:
+                    size = 0
+                disks.append({"key": slot, "file": posixpath.basename(f), "size": size, "boot": i == 0, "fixed": False, "native_off": False})
+    finally:
+        await w.close()
+    return {"kind": h["kind"], "disks": disks}
 
 
 async def _vb_job_get(user: dict, jid: str) -> dict:
@@ -22497,10 +22548,18 @@ async def _vb_execute(job: dict, run: dict, only: List[str], prog):
                                     nfs_fs[addr] = await _vb_nfs_on(dest, conn)
                                 vsink = nfs_fs[addr]
                             if h["kind"] == "proxmox":
-                                if nfs:
-                                    res = await vnfs.backup_proxmox_nfs(conn, vm, vsink, folder, job.get("mode", "snapshot"), cp, when)
-                                else:
-                                    res = await vbackup.backup_proxmox(conn, vm, vsink, folder, job.get("mode", "snapshot"), cp, when)
+                                skip = (job.get("skip_disks") or {}).get(vm["id"]) or []
+                                changed, pnote = await _vb_pve_skip(h, conn, vm, skip)
+                                try:
+                                    if nfs:
+                                        res = await vnfs.backup_proxmox_nfs(conn, vm, vsink, folder, job.get("mode", "snapshot"), cp, when)
+                                    else:
+                                        res = await vbackup.backup_proxmox(conn, vm, vsink, folder, job.get("mode", "snapshot"), cp, when)
+                                finally:
+                                    await _vb_pve_unskip(h, conn, vm, changed)
+                                extra = [f"disco fora do backup: {k}" for k, _ in changed] + ([pnote] if pnote else [])
+                                if extra:
+                                    res["note"] = "; ".join(x for x in [res.get("note", "")] + extra if x)
                             elif job.get("power_off") and vm.get("state") == "running":
                                 code_, out_, _ = await vbackup.run(conn, "vim-cmd vmsvc/getallvms")
                                 vid_ = vtransfer.find_esxi_vmid(out_, vm)
@@ -22661,6 +22720,10 @@ async def _vb_cbt_backup(h: dict, vm: dict, conn, sink, vm_folder: str, folder: 
                 raise _CbtFallback("ESXi sem licença: a API de backup é bloqueada")
             raise vbackup.BackupError(str(e))
         snap = b["snap"]
+        skip = set((job.get("skip_disks") or {}).get(vm["id"]) or [])
+        skipped = [d for d in b["disks"] if vbackup.esxi_slot_of(vmx, d["file"]) in skip] if skip else []
+        b["disks"] = [d for d in b["disks"] if d not in skipped]
+        vmx = vbackup.vmx_drop(vmx, skip)
         prev = await vcbt.last_point(sink, vm_folder)
         why_full = vcbt.need_full(prev, b["disks"], int(job.get("full_every") or 7))
         await sink.makedirs(folder)
@@ -22751,7 +22814,8 @@ async def _vb_cbt_backup(h: dict, vm: dict, conn, sink, vm_folder: str, folder: 
         total = sum(x["bytes"] for x in disks_out)
         changed = sum(x["changed"] for x in disks_out)
         return {"bytes": total, "files": files + ["point.json"], "format": f"CBT {'completo' if why_full else 'incremental'}",
-                "note": (f"completo: {why_full}" if why_full else f"incremental sobre {prev['stamp']}") + f" · {vbackup._gb(changed)} lidos do disco"}
+                "note": (f"completo: {why_full}" if why_full else f"incremental sobre {prev['stamp']}") + f" · {vbackup._gb(changed)} lidos do disco"
+                + "".join(f"; disco fora do backup: {posixpath.basename(vcbt.ds_path(d['file']))}" for d in skipped)}
     finally:
         if snap:
             stage("removendo o snapshot do backup")
@@ -22794,9 +22858,33 @@ async def _vb_esxi_backup(h: dict, vm: dict, conn, sink, vm_folder: str, folder:
 
 
 async def _vb_esxi_full(vm, conn, sink, folder, job, prog):
+    skip = (job.get("skip_disks") or {}).get(vm["id"]) or []
     if isinstance(sink, vnfs.HostFs) and sink.conn is conn:
-        return await vnfs.backup_esxi_nfs(conn, vm, sink, folder, bool(job.get("quiesce")), prog)
-    return await vbackup.backup_esxi(conn, vm, sink, folder, job.get("compress", True), job.get("quiesce", False), prog)
+        return await vnfs.backup_esxi_nfs(conn, vm, sink, folder, bool(job.get("quiesce")), prog, skip=skip)
+    return await vbackup.backup_esxi(conn, vm, sink, folder, job.get("compress", True), job.get("quiesce", False), prog, skip=skip)
+
+
+async def _vb_pve_skip(h: dict, conn, vm: dict, skip: list):
+    """Proxmox: marca backup=0 nos discos fora do backup só durante o vzdump. Guarda o original no banco antes, para
+    desfazer mesmo se o BastiON cair no meio."""
+    key = f"pveskip:{h['id']}:{vm['id']}"
+    left = await db.vbackup_state.find_one({"_id": key})
+    if left and left.get("changed"):                 # sobra de um backup interrompido: volta como era
+        await vbackup.pve_unskip(conn, vm, [tuple(x) for x in left["changed"]])
+        await db.vbackup_state.delete_one({"_id": key})
+    if not skip:
+        return [], ""
+    changed, note = await vbackup.pve_skip(conn, vm, skip)
+    if changed:
+        await db.vbackup_state.update_one({"_id": key}, {"$set": {"changed": [list(x) for x in changed]}}, upsert=True)
+    return changed, note
+
+
+async def _vb_pve_unskip(h: dict, conn, vm: dict, changed):
+    if not changed:
+        return
+    await vbackup.pve_unskip(conn, vm, changed)
+    await db.vbackup_state.delete_one({"_id": f"pveskip:{h['id']}:{vm['id']}"})
 
 
 # ---------- Restaurar backup / copiar / migrar VM entre servidores ----------

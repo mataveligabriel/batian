@@ -110,13 +110,50 @@ function DestDialog({ cur, agents, hvs, onClose, onSaved }) {
 
 // ------------------------------------------------------------------ rotina
 const EMPTY_JOB = { name: "", hv_id: "", dest_id: "", vms: [], all: false, exclude: [], days: [0, 1, 2, 3, 4, 5, 6], time: "01:00", keep: 7, mode: "snapshot",
-  compress: true, quiesce: false, enabled: true, parallel: 2, incremental: true, full_every: 7, power_off: false };
+  compress: true, quiesce: false, enabled: true, parallel: 2, incremental: true, full_every: 7, power_off: false, skip_disks: {} };
+
+// Discos de uma VM: desmarcar = fica fora do backup desta rotina
+function VmDisks({ hvId, vm, skip, onChange, onClose }) {
+  const [d, setD] = useState(null);
+  const [err, setErr] = useState("");
+  useEffect(() => {
+    setD(null); setErr("");
+    api.post("/virt/backup/vm-disks", { hv_id: hvId, vm_id: vm.id }).then((r) => setD(r.data)).catch((e) => setErr(formatApiError(e)));
+  }, [hvId, vm.id]);
+  const pve = d?.kind === "proxmox";
+  const toggle = (k, on) => onChange(on ? skip.filter((x) => x !== k) : [...new Set([...skip, k])]);
+  return (
+    <div className="border-t border-line p-2 space-y-1" data-testid="vb-vm-disks">
+      <div className="flex items-center gap-2 text-xs text-slate-400"><HardDrive className="w-3.5 h-3.5" />Discos de <b className="text-slate-200">{vm.name}</b> — desmarque os que não entram no backup
+        <button className="ml-auto text-slate-500 hover:text-slate-300" onClick={onClose}>fechar</button></div>
+      {err ? <div className="text-xs text-red-300">{err}</div> : !d ? <Loader2 className="w-4 h-4 animate-spin text-slate-500 m-1" /> : !d.disks.length ? <div className="text-xs text-slate-500">Nenhum disco encontrado.</div>
+        : d.disks.map((x) => {
+          const on = x.fixed || (!x.native_off && !skip.includes(x.key));
+          return (
+            <label key={x.key} className={`flex items-center gap-2 text-sm px-1 ${x.fixed || x.native_off ? "opacity-70" : "cursor-pointer"}`}>
+              <input type="checkbox" checked={on} disabled={x.fixed || x.native_off} onChange={(e) => toggle(x.key, e.target.checked)} data-testid={`vb-disk-${x.key}`} />
+              <span className="font-mono text-xs text-slate-400 w-20 shrink-0">{x.key}</span>
+              <span className={`flex-1 min-w-0 truncate ${on ? "text-slate-200" : "line-through text-slate-500"}`} title={x.file}>{x.file}</span>
+              <span className="text-xs text-slate-400 font-mono shrink-0">{x.size ? bytes(x.size) : ""}</span>
+              {x.boot && <span className="text-[10px] rounded px-1 border border-line text-slate-400">sistema</span>}
+              {x.native_off && <span className="text-[10px] text-slate-500">{x.key.startsWith("mp") ? "ponto de montagem sem backup no Proxmox" : "marcado 'sem backup' no Proxmox"}</span>}
+              {x.fixed && <span className="text-[10px] text-slate-500">sempre vai</span>}
+            </label>
+          );
+        })}
+      {d && d.disks.some((x) => x.boot && skip.includes(x.key)) && <div className="text-xs text-amber-300">O disco do sistema está fora: a VM restaurada não vai dar boot.</div>}
+      {d && <div className="text-[11px] text-slate-500">{pve ? "No Proxmox o BastiON marca o disco como \"sem backup\" só durante o vzdump e volta como estava no fim. Com a VM ligada algumas versões deixam isso pendente — aí o disco vai junto e o motivo aparece no resultado."
+        : "O disco fora do backup fica desligado (present = FALSE) no .vmx do backup: a VM restaurada liga sem ele."}</div>}
+    </div>
+  );
+}
 
 function JobDialog({ cur, hvs, dests, onClose, onSaved, onEditHv }) {
   const [f, setF] = useState(cur ? { ...EMPTY_JOB, ...cur } : { ...EMPTY_JOB, hv_id: hvs[0]?.id || "", dest_id: dests[0]?.id || "" });
   const [vms, setVms] = useState(null);
   const [q, setQ] = useState("");
   const [busy, setBusy] = useState(false);
+  const [diskVm, setDiskVm] = useState(null);
   const s = (k) => (e) => setF((p) => ({ ...p, [k]: e?.target ? e.target.value : e }));
   const hv = hvs.find((h) => h.id === f.hv_id);
   useEffect(() => {
@@ -144,7 +181,7 @@ function JobDialog({ cur, hvs, dests, onClose, onSaved, onEditHv }) {
         <div className="grid sm:grid-cols-3 gap-3">
           <div><label className={lbl}>Nome</label><Input value={f.name} onChange={s("name")} placeholder="VMs de produção" className="bg-sunken border-line" data-testid="vb-job-name" /></div>
           <div><label className={lbl}>Hypervisor</label>
-            <select value={f.hv_id} onChange={(e) => setF((p) => ({ ...p, hv_id: e.target.value, vms: [], exclude: [] }))} className={`${sel} w-full`} data-testid="vb-job-hv">
+            <select value={f.hv_id} onChange={(e) => { setDiskVm(null); setF((p) => ({ ...p, hv_id: e.target.value, vms: [], exclude: [], skip_disks: {} })); }} className={`${sel} w-full`} data-testid="vb-job-hv">
               {hvs.map((h) => <option key={h.id} value={h.id}>{h.name}</option>)}</select></div>
           <div><label className={lbl}>Destino</label>
             <select value={f.dest_id} onChange={s("dest_id")} className={`${sel} w-full`} data-testid="vb-job-dest">
@@ -169,9 +206,15 @@ function JobDialog({ cur, hvs, dests, onClose, onSaved, onEditHv }) {
                   <input type="checkbox" checked={f[key].includes(v.id)} onChange={() => toggle(v.id)} />
                   <span className={`flex-1 min-w-0 truncate ${f.all && f.exclude.includes(v.id) ? "line-through text-slate-500" : "text-slate-200"}`} title={v.name}>{v.name}</span>
                   {(pve || multiHost) && <span className="text-[11px] text-slate-500 font-mono shrink-0 max-w-[40%] truncate" title={v.host}>{pve ? `${v.vmid} · ` : ""}{shortHost(v.host)}</span>}
+                  {(f.all ? !f.exclude.includes(v.id) : f.vms.includes(v.id)) && (
+                    <button type="button" onClick={(e) => { e.preventDefault(); setDiskVm(diskVm?.id === v.id ? null : v); }} data-testid={`vb-vm-disks-${v.vmid}`}
+                      className={`text-[11px] shrink-0 px-1 rounded border ${(f.skip_disks?.[v.id] || []).length ? "border-amber-700 text-amber-300" : "border-line text-slate-500 hover:text-slate-300"}`}>
+                      {(f.skip_disks?.[v.id] || []).length ? `−${f.skip_disks[v.id].length} disco(s)` : "discos"}</button>)}
                 </label>
               ))}
           </div>
+          {diskVm && <VmDisks hvId={f.hv_id} vm={diskVm} skip={f.skip_disks?.[diskVm.id] || []} onClose={() => setDiskVm(null)}
+            onChange={(sk) => setF((p) => { const m = { ...(p.skip_disks || {}) }; if (sk.length) m[diskVm.id] = sk; else delete m[diskVm.id]; return { ...p, skip_disks: m }; })} />}
         </div>
         <div className="grid sm:grid-cols-[1fr_100px_120px] gap-3 items-end">
           <div><label className={lbl}>Dias</label>
