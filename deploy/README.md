@@ -1990,3 +1990,5 @@ Transforma um **Debian limpo** (com SSH e um usuário sudo) em NAS. Tudo roda no
 - Arquivos gerados no NAS (sobrescritos a cada aplicação): `/etc/samba/smb.conf` (o original fica em `smb.conf.debian`), `/etc/exports.d/bastion.exports`, `/etc/vsftpd.conf`, `/etc/ssh/sshd_config.d/bastion-nas.conf`, `/etc/bastion-nas/*`, `/usr/local/sbin/bastion-nas-*`.
 - "Tirar do BastiON" não mexe em nada no servidor: os compartilhamentos continuam funcionando.
 - Coleções: `nas_servers`, `nas_state`, `nas_jobs`. Módulo de permissão: `nas`.
+- NAS: disco virtual (sem SMART) não aparece mais com 0 °C.
+- Backup de VMs em NFS: se o ESXi já tem o mesmo NAS:export montado com outro nome (ex.: BASTION-teste000, criado pelo "Testar"), o BastiON usa esse datastore em vez de dar erro "already exported".

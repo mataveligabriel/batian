@@ -18,12 +18,30 @@ async def is_esxi(conn) -> bool:
     return code == 0
 
 
+def same_export(listing: str, host: str, share: str):
+    """Na saída de 'esxcli storage nfs list', acha o volume que já aponta para host:share -> (nome, acessível)."""
+    want = share.rstrip("/") or "/"
+    for line in (listing or "").splitlines():
+        p = line.split()
+        if len(p) >= 3 and p[1] == host and (p[2].rstrip("/") or "/") == want:
+            acc = next((t for t in p[3:] if t in ("true", "false")), "true")
+            return p[0], acc == "true"
+    return None
+
+
 async def mount(conn, host: str, share: str, dest_id: str) -> str:
     """Monta (se ainda não estiver) e devolve a pasta raiz do NFS no host."""
     name = ds_name(dest_id)
     q = shlex.quote
     if await is_esxi(conn):
         code, out, _ = await run(conn, "esxcli storage nfs list")
+        # o mesmo NAS:export já montado com outro nome (ex.: o "Testar" antes de salvar o destino criou BASTION-teste000):
+        # o ESXi não deixa montar de novo, então usa o que já existe (ou remonta com o nome certo se estiver inacessível)
+        other = same_export(out, host, share)
+        if other and other[0] != name:
+            if other[1]:
+                return f"/vmfs/volumes/{other[0]}"
+            await run(conn, f"esxcli storage nfs remove -v {q(other[0])}", 60)
         if not re.search(rf"^{re.escape(name)}\s", out, re.M):
             code, out, err = await run(conn, f"esxcli storage nfs add -H {q(host)} -s {q(share)} -v {q(name)}", 120)
             if code:

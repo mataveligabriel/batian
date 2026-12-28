@@ -759,7 +759,7 @@ def parse_smart(text: str) -> Optional[dict]:
     if "smart_status" in j:
         out["passed"] = bool(j["smart_status"].get("passed"))
     t = (j.get("temperature") or {}).get("current")
-    if t is not None:
+    if t:   # disco virtual (VMware/Proxmox) responde 0
         out["temp"] = t
     poh = (j.get("power_on_time") or {}).get("hours")
     if poh is not None:
@@ -774,7 +774,8 @@ def parse_smart(text: str) -> Optional[dict]:
         out["media_errors"] = _i(nv.get("media_errors"))
         out["critical_warning"] = _i(nv.get("critical_warning"))
         out["wear_pct"] = _i(nv.get("percentage_used"))
-        out.setdefault("temp", nv.get("temperature"))
+        if nv.get("temperature"):
+            out.setdefault("temp", nv.get("temperature"))
     return out
 
 
