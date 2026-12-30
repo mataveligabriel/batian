@@ -23,6 +23,7 @@ export const MODULES = [
   { key: "winbox", label: "Winbox", path: "/winbox", desc: "túnel do Winbox até os MikroTik (jump servers)" },
   { key: "rdp", label: "Área de Trabalho Remota", path: "/rdp", desc: "sessões RDP (Windows) pelo navegador" },
   { key: "remote", label: "Acesso Remoto", path: "/remote", desc: "computadores Windows pelo agente do BastiON (estilo AnyDesk)" },
+  { key: "mtr", label: "MTR", path: "/mtr", desc: "rota e perda salto a salto (estilo WinMTR) do BastiON, de VPN ou de jump" },
   { key: "dwdm", label: "DWDM", path: "/dwdm", desc: "placas DWDM: potência por porta, histórico e alarmes; link sem login" },
   { key: "maps", label: "Mapas de rede", path: "/maps", desc: "mapas, tráfego, alarmes e análise" },
   { key: "te", label: "Engenharia de tráfego", path: "/te", desc: "OSPF/SPF, LSP (CSPF), simulação e otimização de custos" },

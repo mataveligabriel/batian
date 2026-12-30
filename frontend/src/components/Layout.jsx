@@ -10,7 +10,7 @@ import { ChangePasswordDialog } from "@/components/ChangePasswordDialog";
 import { AccountSecurity } from "@/components/AccountSecurity";
 import {
   ChevronDown, LayoutDashboard, Server, TerminalSquare, Play, Radio, KeyRound,
-  Cctv, History, Users as UsersIcon, LogOut, Palette, Settings as SettingsIcon, Siren, ShieldCheck, Archive, ChevronsLeft, ChevronsRight, Network, Gauge, Menu, X, Waves, Globe, Telescope, FileBadge, MonitorUp, ScreenShare, Cpu, Router, Waypoints, ScrollText, Activity, BadgeCheck, Wrench, Share2, Cable, ClipboardCheck, Binary, Send, UserX, Radar, ShieldAlert, Bug, Fingerprint, FolderUp, Boxes, BookMarked, HardDrive,
+  Cctv, History, Users as UsersIcon, LogOut, Palette, Settings as SettingsIcon, Siren, ShieldCheck, Archive, ChevronsLeft, ChevronsRight, Network, Gauge, Menu, X, Waves, Globe, Telescope, FileBadge, MonitorUp, ScreenShare, Cpu, Router, Waypoints, ScrollText, Activity, BadgeCheck, Wrench, Share2, Cable, ClipboardCheck, Binary, Send, UserX, Radar, ShieldAlert, Bug, Fingerprint, FolderUp, Boxes, BookMarked, HardDrive, Route as RouteIcon,
   UserSearch,
 } from "lucide-react";
 import { PushToggle, InstallHint } from "@/components/PushToggle";
@@ -31,6 +31,7 @@ const MENU = [
     { to: "/paineis", icon: LayoutDashboard, label: "Painéis de operação", testid: "nav-ops" },
     { to: "/disponibilidade", icon: Radar, label: "Disponibilidade", testid: "nav-avail" },
     { to: "/dwdm", icon: Waves, label: "DWDM", testid: "nav-dwdm" },
+    { to: "/mtr", icon: RouteIcon, label: "MTR", testid: "nav-mtr" },
     { to: "/kmz", icon: Globe, label: "Mapas KMZ", testid: "nav-kmz" },
     { to: "/servidor", icon: Cpu, label: "Servidor do BastiON", adminOnly: true, testid: "nav-server" },
     { to: "/dashboards", icon: Gauge, label: "Dashboards", testid: "nav-dashboards" },

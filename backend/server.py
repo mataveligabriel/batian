@@ -18291,6 +18291,190 @@ async def _bng_lookup(user: dict, login: str, tag: str = "") -> dict:
     return {"configured": True, "online": False, "reasons": reasons, "raw": raw, "bngs": [d["name"] for d in devs], "errors": errors[:5]}
 
 
+# ---------- MTR contínuo (Monitoramento > MTR): estilo WinMTR, do BastiON, de uma VPN ou de um jump ----------
+import mtrlive
+
+_mtr: Dict[str, dict] = {}            # sessões em memória (rodam até alguém parar; somem ao reiniciar o BastiON)
+MTR_MAX_PER_USER = 12
+
+
+class MtrStartIn(BaseModel):
+    target: str
+    source: str = "local"             # local | vpn:<id> | agent:<id>
+    proto: str = "icmp"
+    port: int = 0
+    ipv: str = ""
+    interval: float = 1.0
+    size: int = 64
+    max_hops: int = 30
+    dns: bool = True
+
+
+def _mtr_pub(s: dict, full: bool = False) -> dict:
+    out = {k: s[k] for k in ("id", "target", "source", "source_label", "opts", "state", "error", "started_at", "stopped_at", "by")}
+    snap = s["stats"].snapshot(s.get("stopped_ts") or None)
+    out["cycles"], out["elapsed"] = snap["cycles"], snap["elapsed"]
+    dest = snap["hops"][-1] if snap["hops"] else None
+    out["dest"] = {"loss": dest["loss"], "avg": dest["avg"], "host": dest["host"]} if dest else None
+    if full:
+        out["hops"] = snap["hops"]
+        out["notes"] = s["stats"].errors
+        out["text"] = mtrlive.report_text(s["target"], s["source_label"], snap)
+    return out
+
+
+def _mtr_get(user: dict, sid: str) -> dict:
+    s = _mtr.get(sid)
+    if not s or (s["owner"] != user["id"] and user.get("role") != "admin"):
+        raise HTTPException(404, "MTR não encontrado")
+    return s
+
+
+async def _mtr_run(s: dict, args: List[str], agent_hops: Optional[list]):
+    st = s["stats"]
+    try:
+        if agent_hops is None:
+            proc = await asyncio.create_subprocess_exec(*args, stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE,
+                                                        stderr=asyncio.subprocess.STDOUT)
+            s["_kill"] = proc.kill
+            while True:
+                line = await proc.stdout.readline()
+                if not line:
+                    break
+                st.feed(line.decode("utf-8", "replace"))
+            code = await proc.wait()
+        else:
+            w = SSHClientWrapper(agent_hops)
+            await w.connect()
+            s["_ssh"] = w
+            proc = await w.conn.create_process(mtrlive.shell_cmd(args), encoding="utf-8", errors="replace")
+            s["_kill"] = proc.close
+            async for line in proc.stdout:
+                st.feed(line)
+            await proc.wait()
+            code = proc.exit_status
+        if s["state"] == "running":
+            s["state"] = "error" if st.lines == 0 else "stopped"
+            s["error"] = (" | ".join(st.errors) or f"o mtr terminou (código {code})") if st.lines == 0 else ""
+    except FileNotFoundError:
+        s["state"], s["error"] = "error", "o mtr não está instalado no servidor do BastiON (rode o update.sh: a imagem nova já traz o mtr-tiny)"
+    except asyncio.CancelledError:
+        raise
+    except Exception as e:
+        if s["state"] == "running":
+            s["state"], s["error"] = "error", f"{type(e).__name__}: {str(e)[:300]}"
+    finally:
+        s["stopped_at"] = s.get("stopped_at") or datetime.now(timezone.utc).isoformat()
+        s["stopped_ts"] = s.get("stopped_ts") or time.time()
+        w = s.pop("_ssh", None)
+        if w:
+            try:
+                await w.close()
+            except Exception:
+                pass
+
+
+@api.get("/mtr/sources")
+async def mtr_sources(user: dict = Depends(get_current_user)):
+    _no_viewer(user)
+    vpns = []
+    for p in await db.vpn_profiles.find(_scope(user), {"_id": 0, "id": 1, "name": 1}).sort("name", 1).to_list(200):
+        st = await db.vpn_status.find_one({"_id": p["id"]}, {"_id": 0, "state": 1, "iface": 1}) or {}
+        vpns.append({"id": p["id"], "name": p["name"], "up": st.get("state") == "up", "iface": st.get("iface")})
+    agents = [{"id": a["id"], "name": a["name"], "status": a.get("status", "")}
+              for a in await db.agents.find(_scope(user), {"_id": 0, "id": 1, "name": 1, "status": 1}).sort("name", 1).to_list(500)]
+    return {"vpns": vpns, "agents": agents}
+
+
+@api.post("/mtr")
+async def mtr_start(body: MtrStartIn, user: dict = Depends(get_current_user)):
+    _no_viewer(user)
+    mine = [s for s in _mtr.values() if s["owner"] == user["id"] and s["state"] == "running"]
+    if len(mine) >= MTR_MAX_PER_USER:
+        raise HTTPException(400, f"você já tem {len(mine)} MTR rodando — pare algum antes")
+    iface, hops, label, min_iv = "", None, "este servidor (BastiON)", 0.2
+    kind, _, ref = (body.source or "local").partition(":")
+    if kind == "vpn":
+        p = await _get_vpn_for(user, ref)
+        st = await db.vpn_status.find_one({"_id": ref}, {"_id": 0}) or {}
+        if st.get("state") != "up" or not st.get("iface"):
+            raise HTTPException(400, f"a VPN {p['name']} está desconectada — conecte antes (Agentes Remotos → VPNs)")
+        iface, label = st["iface"], f"VPN {p['name']} ({st['iface']})"
+    elif kind == "agent":
+        a = await _get_agent_for(user, ref)
+        try:
+            chain = await _agent_chain(a["id"])
+        except VpnDown as e:
+            raise HTTPException(400, str(e))
+        priv, _, _ = await _get_ssh_key()
+        hops = [_agent_hop(x, priv) for x in chain]
+        hops[-1].shared = False                      # o mtr roda numa conexão só dele
+        label, min_iv = f"jump {a['name']}", 1.0     # usuário comum não pode intervalo < 1 s no mtr
+    elif kind != "local":
+        raise HTTPException(400, "origem inválida")
+    try:
+        args = mtrlive.build_args(body.target, body.proto, body.port, body.ipv, body.interval, body.size, body.max_hops, body.dns,
+                                  iface, min_interval=min_iv)
+    except mtrlive.MtrError as e:
+        raise HTTPException(400, str(e))
+    old = sorted((x for x in _mtr.values() if x["owner"] == user["id"] and x["state"] != "running"), key=lambda x: x["started_at"])
+    for x in old[:max(0, len(old) - 30)]:
+        _mtr.pop(x["id"], None)
+    sid = uuid.uuid4().hex[:10]
+    iv = float(args[args.index("-i") + 1])
+    s = {"id": sid, "owner": user["id"], "by": user.get("email", ""), "target": args[-1], "source": body.source or "local",
+         "source_label": label, "state": "running", "error": "", "started_at": datetime.now(timezone.utc).isoformat(),
+         "stopped_at": None, "opts": {"proto": body.proto, "port": body.port, "ipv": body.ipv, "interval": iv, "size": body.size,
+                                      "max_hops": body.max_hops, "dns": body.dns},
+         "stats": mtrlive.MtrStats(iv)}
+    _mtr[sid] = s
+    s["_task"] = _bg(_mtr_run(s, args, hops))
+    logger.info(f"MTR {sid}: {user.get('email')} -> {args[-1]} a partir de {label}")
+    return _mtr_pub(s, True)
+
+
+@api.get("/mtr")
+async def mtr_list(user: dict = Depends(get_current_user)):
+    _no_viewer(user)
+    return [_mtr_pub(s) for s in sorted(_mtr.values(), key=lambda x: x["started_at"], reverse=True) if s["owner"] == user["id"]]
+
+
+@api.get("/mtr/{sid}")
+async def mtr_get(sid: str, user: dict = Depends(get_current_user)):
+    _no_viewer(user)
+    return _mtr_pub(_mtr_get(user, sid), True)
+
+
+@api.post("/mtr/{sid}/stop")
+async def mtr_stop(sid: str, user: dict = Depends(get_current_user)):
+    _no_viewer(user)
+    s = _mtr_get(user, sid)
+    if s["state"] == "running":
+        s["state"] = "stopped"
+        s["stopped_at"] = datetime.now(timezone.utc).isoformat()
+        s["stopped_ts"] = time.time()
+        k = s.get("_kill")
+        try:
+            if k:
+                k()
+        except Exception:
+            pass
+        async def watchdog(t):
+            await asyncio.sleep(10)
+            if t and not t.done():
+                t.cancel()
+        _bg(watchdog(s.get("_task")))
+        await asyncio.sleep(0.3)
+    return _mtr_pub(s, True)
+
+
+@api.delete("/mtr/{sid}")
+async def mtr_delete(sid: str, user: dict = Depends(get_current_user)):
+    await mtr_stop(sid, user)
+    _mtr.pop(sid, None)
+    return {"ok": True}
+
+
 # ---------- NAS (Operação > NAS): Debian limpo gerenciado pelo BastiON por SSH ----------
 # Tudo roda no servidor NAS (pacotes, RAID, Samba/NFS/FTP/SFTP/iSCSI, limpeza). O BastiON guarda só a configuração
 # desejada e a senha do usuário sudo (criptografada no cofre); senhas dos usuários do NAS nunca são guardadas.

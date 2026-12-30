@@ -1993,3 +1993,14 @@ Transforma um **Debian limpo** (com SSH e um usuário sudo) em NAS. Tudo roda no
 - NAS: disco virtual (sem SMART) não aparece mais com 0 °C.
 - Backup de VMs em NFS: se o ESXi já tem o mesmo NAS:export montado com outro nome (ex.: BASTION-teste000, criado pelo "Testar"), o BastiON usa esse datastore em vez de dar erro "already exported".
 - Backup de VMs: na rotina, o botão "discos" ao lado de cada VM lista os discos dela (lidos no host). Desmarcado = fica fora do backup. ESXi: o disco não é copiado e fica present = "FALSE" no .vmx do backup (completo, NFS e incremental CBT). Proxmox: o BastiON marca backup=0 no disco só durante o vzdump e volta como estava (guarda o original no banco para desfazer mesmo se cair no meio); se o Proxmox deixar a mudança pendente com a VM ligada, o disco vai junto e o motivo aparece no resultado. O disco raiz do container (rootfs) sempre vai.
+
+## 120. MTR contínuo (Monitoramento > MTR)
+
+Igual ao WinMTR: rota até o destino e, por salto, enviados, recebidos, % de perda, melhor/média/pior/último e jitter. **Fica rodando até clicar em Parar.**
+
+- **Origem:** este servidor (BastiON); uma **VPN** conectada (o mtr sai pela interface dela, `-I ppp0/bvpnN`); ou um **jump** (o mtr roda no jump por SSH, pela mesma cadeia de agentes do terminal — precisa do pacote `mtr-tiny` no jump; intervalo mínimo 1 s).
+- Opções: ICMP, UDP ou TCP (com porta), IPv4/IPv6, intervalo, tamanho do pacote, máximo de saltos e DNS liga/desliga.
+- Vários MTR ao mesmo tempo (até 12 rodando por usuário). Eles continuam rodando com a tela fechada ou em outra aba do BastiON; somem se o BastiON for reiniciado/atualizado.
+- Perda só conta depois de 5 s sem resposta (a sonda ainda no caminho não aparece como perda).
+- Copiar texto/HTML e exportar TXT/HTML no formato do WinMTR, para colar em chamado.
+- A imagem do backend passa a instalar `mtr-tiny` (rode o update.sh, que reconstrói a imagem). Módulo de permissão: `mtr`.

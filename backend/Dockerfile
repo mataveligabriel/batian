@@ -8,6 +8,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends build-essential
 # o serviço de VPN informa na tela quais tipos estão disponíveis.
 RUN apt-get update && for p in openvpn pptp-linux xl2tpd strongswan strongswan-starter libstrongswan-standard-plugins libcharon-extauth-plugins; do \
       apt-get install -y --no-install-recommends "$p" || echo "!! pacote $p indisponível nesta imagem"; done; rm -rf /var/lib/apt/lists/*
+# MTR contínuo (Monitoramento > MTR): mtr-tiny traz o mtr-packet com permissão de raw socket
+RUN apt-get update && for p in mtr-tiny iputils-ping; do apt-get install -y --no-install-recommends "$p" || echo "!! pacote $p indisponível nesta imagem"; done; rm -rf /var/lib/apt/lists/*
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 # voz do servidor para os alertas dos mapas (opcional: se falhar, o mapa usa a voz do navegador)
