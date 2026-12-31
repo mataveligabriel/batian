@@ -55,6 +55,14 @@ export default function Provision() {
   const [list, setList] = useState([]);
   const [tpl, setTpl] = useState(false);
   const [open, setOpen] = useState(null);
+  const [ifs, setIfs] = useState({});           // id do PE -> interfaces (SNMP, cache do BastiON)
+  const loadIfs = (id, refresh = false) => {
+    if (!id || (ifs[id] && !refresh)) return;
+    setIfs((p) => ({ ...p, [id]: "loading" }));
+    api.get(`/devices/${id}/interfaces${refresh ? "?refresh=true" : ""}`)
+      .then((r) => setIfs((p) => ({ ...p, [id]: (r.data.interfaces || []).filter((x) => x.name && !/^(null|inloopback|loopback|lo\d|vlanif|nve|tunnel)/i.test(x.name)).sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true })) })))
+      .catch((e) => { setIfs((p) => ({ ...p, [id]: [] })); toast.error(`Interfaces do PE: ${formatApiError(e)}`); });
+  };
   const loadList = () => api.get("/prov/services").then((r) => setList(r.data)).catch(() => {});
   useEffect(() => { api.get("/devices").then((r) => setDevs(r.data.filter((d) => ["huawei", "datacom", "juniper", "cisco"].includes(d.device_type)))).catch(() => {}); loadList(); }, []);
   const body = () => ({ ...f, endpoints: f.endpoints.map(({ _g, ...e }) => ({ ...e, vlan: Number(e.vlan) })) });
@@ -85,8 +93,16 @@ export default function Provision() {
           <div key={i} className="flex flex-wrap items-center gap-2">
             <select value={e._g || ""} onChange={(x) => { setPlan(null); setF({ ...f, endpoints: f.endpoints.map((y, j) => (j === i ? { ...y, _g: x.target.value, device_id: x.target.value && y.device_id && !(devs.find((d) => d.id === y.device_id)?.tags || []).includes(x.target.value) ? "" : y.device_id } : y)) }); }}
               className={`${sel} w-44`} title="filtrar os PEs pelo grupo" data-testid={`prov-group-${i}`}><option value="">todos os grupos</option>{groups.map((g) => <option key={g} value={g}>{g} ({inGroup(g).length})</option>)}</select>
-            <select value={e.device_id} onChange={(x) => updEp(i, "device_id", x.target.value)} className={`${sel} w-56`}><option value="">— PE{e._g ? ` de ${e._g}` : ""} —</option>{inGroup(e._g).map((d) => <option key={d.id} value={d.id}>{d.name}</option>)}</select>
-            <Input value={e.iface} onChange={(x) => updEp(i, "iface", x.target.value)} placeholder="GigabitEthernet0/3/1" className={`${inp} h-9 w-56 font-mono`} />
+            <select value={e.device_id} onChange={(x) => { updEp(i, "device_id", x.target.value); loadIfs(x.target.value); }} className={`${sel} w-56`}><option value="">— PE{e._g ? ` de ${e._g}` : ""} —</option>{inGroup(e._g).map((d) => <option key={d.id} value={d.id}>{d.name}</option>)}</select>
+            {e.device_id && Array.isArray(ifs[e.device_id]) && ifs[e.device_id].length > 0 ? (
+              <select value={e.iface} onChange={(x) => updEp(i, "iface", x.target.value)} className={`${sel} w-64 font-mono text-xs`} data-testid={`prov-iface-${i}`}>
+                <option value="">— interface —</option>
+                {ifs[e.device_id].map((x) => <option key={x.index} value={x.name}>{x.name}{x.alias ? ` — ${x.alias}` : ""}{x.speed_mbps ? ` · ${x.speed_mbps >= 1000 ? `${x.speed_mbps / 1000}G` : `${x.speed_mbps}M`}` : ""}{x.oper && x.oper !== "up" ? ` · ${x.oper}` : ""}</option>)}
+              </select>
+            ) : (
+              <Input value={e.iface} onChange={(x) => updEp(i, "iface", x.target.value)} placeholder={ifs[e.device_id] === "loading" ? "lendo interfaces…" : "GigabitEthernet0/3/1"} className={`${inp} h-9 w-56 font-mono`} />
+            )}
+            {e.device_id && <button type="button" title="ler as interfaces de novo (SNMP)" className="text-xs text-slate-500 hover:text-slate-200" onClick={() => loadIfs(e.device_id, true)}>↻</button>}
             <Input value={e.vlan} onChange={(x) => updEp(i, "vlan", x.target.value)} placeholder="VLAN" className={`${inp} h-9 w-24`} />
             {f.kind !== "l3vpn" && <Input value={e.peer_ip} onChange={(x) => updEp(i, "peer_ip", x.target.value)} placeholder="loopback do outro PE (vazio = IP cadastrado)" className={`${inp} h-9 w-72 font-mono`} />}
             {f.kind === "l3vpn" && <Input value={e.ip} onChange={(x) => updEp(i, "ip", x.target.value)} placeholder="IP/máscara (ex.: x.x.x.1/30)" className={`${inp} h-9 w-56 font-mono`} />}

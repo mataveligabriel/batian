@@ -2073,3 +2073,4 @@ Os mesmos comandos nos três lugares — **Comandos** (menu, abaixo de Status), 
 - Pergunta livre = Assistente IA (no Google Chat e na tela Comandos, só leitura).
 - **Google Chat** (admin → Comandos → Google Chat): app HTTP no Google Cloud apontando para `https://<seu BastiON>/api/public/gchat`; o BastiON confere o token do Google (número do projeto ou URL do endpoint). Para lembretes, vigias, /ts e pergunta livre (mensagens que chegam depois) cole a chave JSON de uma conta de serviço do projeto (fica no cofre). Quem escreve precisa ter o mesmo e-mail de um usuário do BastiON.
 - Provisionamento: cada ponta tem o seletor de grupo antes do PE (filtra a lista de PEs pelo grupo/tag do equipamento).
+- Provisionamento: ao escolher o PE, a porta vira uma lista com as interfaces dele (nome, descrição, velocidade, estado; lidas por SNMP e guardadas). ↻ lê de novo; sem SNMP, continua o campo de texto.
