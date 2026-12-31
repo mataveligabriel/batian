@@ -294,6 +294,7 @@ async def startup():
     _bg_tasks.append(asyncio.create_task(_iperf_server_loop()))
     _bg_tasks.append(asyncio.create_task(_iperf_sched_loop()))
     _bg_tasks.append(asyncio.create_task(_mac_loop()))
+    _bg_tasks.append(asyncio.create_task(_nc_loop()))
     _bg_tasks.append(asyncio.create_task(_wall_loop()))
     _bg_tasks.append(asyncio.create_task(_siem_loop()))
     _bg_tasks.append(asyncio.create_task(_ti_loop()))
@@ -19623,6 +19624,744 @@ async def prov_cfg_put(body: Dict[str, Any], user: dict = Depends(require_admin)
         raise HTTPException(400, "faixa de VC-ID inválida")
     await _cfg_put("prov", {"templates": tp, "vc_start": s, "vc_end": e})
     return await prov_cfg_get(user)
+
+
+# ---------- Comandos de NOC (Telegram, Google Chat e tela Comandos do app) ----------
+# Mesmos comandos nos três canais: /resumo /turno /relatorio /saturacoes /quedas /porque /comandos /executivo /caixa
+# /bordas /crc /flaps /ts /lembra /lembretes /vigia e pergunta livre (Assistente IA, só leitura). Nada altera equipamento.
+import noccmd as nc
+
+TZ_BR = ZoneInfo(os.environ.get("TZ") or "America/Sao_Paulo")
+
+
+def _loc(iso_or_dt) -> str:
+    try:
+        d = _utc(iso_or_dt).astimezone(TZ_BR)
+        return d.strftime("%d/%m %H:%M")
+    except Exception:
+        return "?"
+
+
+def _ago_s(iso_or_dt) -> float:
+    try:
+        return (datetime.now(timezone.utc) - _utc(iso_or_dt)).total_seconds()
+    except Exception:
+        return 0
+
+
+async def _nc_find_dev(user: dict, ref: str) -> Optional[dict]:
+    ref = (ref or "").strip()
+    if not ref:
+        return None
+    sc = _scope(user) if user.get("role") != "admin" else {}
+    d = await db.devices.find_one({**sc, "$or": [{"host": ref}, {"name": {"$regex": f"^{re.escape(ref)}$", "$options": "i"}}]}, {"_id": 0})
+    return d or await db.devices.find_one({**sc, "name": {"$regex": re.escape(ref), "$options": "i"}}, {"_id": 0})
+
+
+async def _nc_ifaces(dev_ids=None) -> Dict[tuple, dict]:
+    q = {"device_id": {"$in": list(dev_ids)}} if dev_ids else {}
+    out = {}
+    async for c in db.device_ifaces.find(q, {"_id": 0, "device_id": 1, "interfaces": 1}):
+        for i in c.get("interfaces") or []:
+            out[(c["device_id"], i.get("index"))] = i
+    return out
+
+
+async def _nc_util(min_pct: float = 0, dev_id: str = "") -> List[dict]:
+    """Uso agora das interfaces monitoradas (mapas/dashboards)."""
+    keys = [k for k, v in net_monitor.live.items() if not v.get("stale") and (not dev_id or k[0] == dev_id)]
+    ifs = await _nc_ifaces({k[0] for k in keys})
+    names = await _dev_names({k[0] for k in keys})
+    out = []
+    for k in keys:
+        v, i = net_monitor.live[k], ifs.get(k) or {}
+        sp = (i.get("speed_mbps") or 0) * 1e6
+        mx = max(v.get("in_bps") or 0, v.get("out_bps") or 0)
+        pct = round(100.0 * mx / sp, 1) if sp else None
+        if min_pct and (pct is None or pct < min_pct):
+            continue
+        out.append({"device_id": k[0], "device": (names.get(k[0]) or {}).get("name", k[0]), "if_index": k[1], "if_name": i.get("name") or f"if {k[1]}",
+                    "alias": i.get("alias", ""), "in": v.get("in_bps"), "out": v.get("out_bps"), "speed": sp or None, "pct": pct, "oper": v.get("oper"),
+                    "err": v.get("err") or {}})
+    return sorted(out, key=lambda x: -(x["pct"] or 0))
+
+
+def _ul(x: dict) -> str:
+    return f"{x['device']} {x['if_name']}{' (' + x['alias'] + ')' if x.get('alias') else ''} — {x['pct']}% · ↓{nc.bps(x['in'])} ↑{nc.bps(x['out'])} de {nc.bps(x['speed'])}"
+
+
+async def _nc_open_incidents(limit: int = 300) -> List[dict]:
+    return await db.incidents.find({"status": {"$in": ["open", "ack"]}, "source": {"$ne": "soc"}, "parent_id": {"$exists": False}},
+                                   {"_id": 0, "timeline": 0}).sort("created_at", 1).to_list(limit)
+
+
+def _inc_line(i: dict) -> str:
+    imp = (i.get("impact") or {}).get("customers")
+    return (f"#{i.get('number')} {i.get('title', '')[:110]} — há {nc.dur(_ago_s(i['created_at']))}"
+            + (f" · ~{imp} clientes" if imp else "") + (f" · +{i['children']} consequência(s)" if i.get("children") else "")
+            + (" · reconhecido" if i.get("status") == "ack" else ""))
+
+
+DOWN_RX = re.compile(r"^(bastion:device:|bastion:if:|bastion:agent:|gpon:mass:|impact:bng:|bgp:)")
+
+
+async def _nc_flaps(hours: float, dev_id: str = "") -> List[dict]:
+    since = datetime.now(timezone.utc) - timedelta(hours=hours)
+    q = {"ts": {"$gte": since}, "to": "down", **({"device_id": dev_id} if dev_id else {})}
+    agg: Dict[tuple, dict] = {}
+    async for e in db.if_events.find(q, {"_id": 0}):
+        a = agg.setdefault((e["device_id"], e["if_index"]), {"n": 0, "last": e["ts"]})
+        a["n"] += 1
+        a["last"] = max(a["last"], e["ts"])
+    ifs = await _nc_ifaces({k[0] for k in agg})
+    names = await _dev_names({k[0] for k in agg})
+    rows = [{"device_id": k[0], "device": (names.get(k[0]) or {}).get("name", k[0]), "if_index": k[1],
+             "if_name": (ifs.get(k) or {}).get("name") or f"if {k[1]}", "alias": (ifs.get(k) or {}).get("alias", ""), **v} for k, v in agg.items()]
+    return sorted(rows, key=lambda r: -r["n"])
+
+
+async def _nc_errors(hours: float, dev_id: str = "") -> List[dict]:
+    since = datetime.now(timezone.utc) - timedelta(hours=hours)
+    m = {"ts": {"$gte": since}, **({"device_id": dev_id} if dev_id else {})}
+    rows = await db.if_err_events.aggregate([{"$match": m}, {"$group": {"_id": {"d": "$device_id", "i": "$if_index"}, "in_err": {"$sum": "$in_err"},
+                                                                           "out_err": {"$sum": "$out_err"}, "crc": {"$sum": "$crc"}, "last": {"$max": "$ts"}}}]).to_list(2000)
+    keys = {(r["_id"]["d"], r["_id"]["i"]) for r in rows}
+    ifs = await _nc_ifaces({k[0] for k in keys})
+    names = await _dev_names({k[0] for k in keys})
+    out = []
+    for r in rows:
+        k = (r["_id"]["d"], r["_id"]["i"])
+        lv = net_monitor.live.get(k) or {}
+        out.append({"device": (names.get(k[0]) or {}).get("name", k[0]), "if_name": (ifs.get(k) or {}).get("name") or f"if {k[1]}",
+                    "alias": (ifs.get(k) or {}).get("alias", ""), "crc": r["crc"], "in_err": r["in_err"], "out_err": r["out_err"], "last": r["last"],
+                    "now": sum((lv.get("err") or {}).values()) > 0})
+    return sorted(out, key=lambda x: (not x["now"], -(x["crc"] + x["in_err"] + x["out_err"])))
+
+
+async def _nc_commands(user: dict, hours: float, target: str = "") -> List[dict]:
+    """Comandos digitados: TACACS (accounting), syslog de comando (CMDRECORD/CFGLOG/UI_CMDLINE) e o que o BastiON mandou."""
+    since = datetime.now(timezone.utc) - timedelta(hours=hours)
+    dev = await _nc_find_dev(user, target) if target and not re.fullmatch(r"[\w.\-]+@[\w.\-]+|[a-z][\w.\-]*\.[a-z][\w.\-]*", target, re.I) else None
+    if target and not dev:
+        try:
+            ipaddress.ip_address(target)
+            dev = {"id": None, "host": target, "name": target}
+        except ValueError:
+            pass
+    person = None if dev or not target else target.lower()
+    admin = user.get("role") == "admin"
+    rows: List[dict] = []
+    q: Dict[str, Any] = {"type": "acct", "at": {"$gte": since.isoformat()}, "cmd": {"$nin": [None, ""]}}
+    if dev:
+        q["$or"] = [{"device_id": dev.get("id")}, {"nas_ip": dev.get("host")}]
+    async for e in db.tacacs_events.find(q, {"_id": 0, "at": 1, "user": 1, "user_email": 1, "device_name": 1, "nas_ip": 1, "cmd": 1, "rem_addr": 1}).sort("at", -1).limit(3000):
+        rows.append({"at": e["at"], "who": e.get("user") or e.get("user_email") or "?", "dev": e.get("device_name") or e.get("nas_ip"), "cmd": e.get("cmd"),
+                     "from": e.get("rem_addr", ""), "src": "TACACS"})
+    lq: Dict[str, Any] = {"kind": "syslog", "ts": {"$gte": since}, "msg": {"$regex": nc.CMD_RX.pattern, "$options": "i"}}
+    if dev:
+        lq["$or"] = [{"device_id": dev.get("id")}, {"host": dev.get("host")}]
+    async for e in db.logs.find(lq, {"_id": 0, "ts": 1, "msg": 1, "device_name": 1, "host": 1}).sort("ts", -1).limit(2000):
+        m = re.search(r"(?:user(?:name)?[\s=:\"]+)([\w.\-@]+)", e.get("msg", ""), re.I)
+        rows.append({"at": _utc(e["ts"]).isoformat(), "who": m.group(1) if m else "?", "dev": e.get("device_name") or e.get("host"),
+                     "cmd": e.get("msg", "")[:220], "from": "", "src": "syslog"})
+    aq: Dict[str, Any] = {"at": {"$gte": since.isoformat()}}
+    if dev and dev.get("id"):
+        aq["device_id"] = dev["id"]
+    async for e in db.ai_audit.find(aq, {"_id": 0, "at": 1, "user_email": 1, "device_name": 1, "commands": 1, "kind": 1}).sort("at", -1).limit(500):
+        for c in (e.get("commands") or [])[:20]:
+            rows.append({"at": e["at"], "who": e.get("user_email") or "?", "dev": e.get("device_name"), "cmd": c, "from": "", "src": f"IA ({e.get('kind')})"})
+    if person:
+        rows = [r for r in rows if person in (r["who"] or "").lower()]
+    if not admin:
+        me = {(user.get("email") or "").lower(), (user.get("username") or "").lower(), (user.get("name") or "").lower()} - {""}
+        rows = [r for r in rows if (r["who"] or "").lower() in me or any(x and x in (r["who"] or "").lower() for x in me)]
+    return sorted(rows, key=lambda r: r["at"], reverse=True)
+
+
+# ------------------------------------------------------------------ cada comando
+async def nc_resumo(user, args, conv):
+    incs = await _nc_open_incidents()
+    sev = {}
+    for i in incs:
+        sev[i.get("severity")] = sev.get(i.get("severity"), 0) + 1
+    st = await db.status_events.find({"state": "open"}, {"_id": 0}).to_list(100)
+    offline = await db.devices.find({"status": "offline", **(_scope(user) if user.get("role") != "admin" else {})}, {"_id": 0, "name": 1, "last_seen": 1}).to_list(500)
+    sat = await _nc_util(95)
+    fl = await _nc_flaps(12)
+    cmds = await _nc_commands(user, 12)
+    who: Dict[str, int] = {}
+    for c in cmds:
+        who[c["who"]] = who.get(c["who"], 0) + 1
+    rem = await db.nc_reminders.find({"conv.id": str(conv.get("id")), "state": "pending",
+                                      "at": {"$lte": (datetime.now(timezone.utc) + timedelta(hours=12)).isoformat()}}, {"_id": 0}).sort("at", 1).to_list(10)
+    sv = " · ".join(f"{n} {k}" for k, n in sorted(sev.items(), key=lambda x: -incmod.sev_rank(x[0] or "info")))
+    return nc.card(f"Passagem de turno — {_loc(datetime.now(timezone.utc))}", f"{len(incs)} incidente(s) aberto(s){' (' + sv + ')' if sv else ''}", [
+        nc.sec(f"Clientes afetados agora ({sum(int(e.get('customers') or 0) for e in st)})",
+               [f"{e.get('region')}: ~{e.get('customers')} — {e.get('title', '')[:80]} (desde {_loc(e['started_at'])}{', previsão ' + e['forecast'] if e.get('forecast') else ''})" for e in st], "nenhuma ocorrência"),
+        nc.sec("Incidentes mais graves", [_inc_line(i) for i in sorted(incs, key=lambda i: -incmod.sev_rank(i.get("severity") or "info"))[:8]], "nenhum"),
+        nc.sec(f"Equipamentos sem resposta ({len(offline)})", [f"{d['name']}" + (f" — visto {_loc(d['last_seen'])}" if d.get("last_seen") else "") for d in offline[:8]], "nenhum"),
+        nc.sec(f"Saturação ≥ 95% ({len(sat)})", [_ul(x) for x in sat[:5]], "nenhuma"),
+        nc.sec("Flaps nas últimas 12 h", [f"{r['device']} {r['if_name']} — {r['n']}× (último {_loc(r['last'])})" for r in fl[:5]], "nenhum"),
+        nc.sec("Quem mexeu (12 h)", [f"{w}: {n} comando(s)" for w, n in sorted(who.items(), key=lambda x: -x[1])[:6]], "ninguém (pelo que chegou ao BastiON)"),
+        nc.sec("Lembretes das próximas 12 h", [f"{_loc(r['at'])} — {r['text']}" for r in rem]),
+    ])
+
+
+async def nc_saturacoes(user, args, conv):
+    pct = float(args[0]) if args and re.fullmatch(r"\d{1,3}(\.\d+)?", args[0]) else 95
+    rows = await _nc_util(pct)
+    return nc.card(f"Saturação ≥ {pct:g}% agora", f"{len(rows)} porta(s) — interfaces monitoradas nos mapas e dashboards",
+                   [nc.sec("", [_ul(x) for x in rows[:40]], "nenhuma porta acima do limite")])
+
+
+async def nc_quedas(user, args, conv):
+    incs = [i for i in await _nc_open_incidents() if DOWN_RX.match(i.get("key") or "")]
+    st = await db.status_events.find({"state": "open"}, {"_id": 0}).to_list(100)
+    return nc.card("O que está caído agora", f"{len(incs)} queda(s) · ~{sum(int(e.get('customers') or 0) for e in st)} clientes afetados", [
+        nc.sec("Quedas (mais antiga primeiro)", [_inc_line(i) for i in incs[:40]], "nada caído"),
+        nc.sec("Ocorrências para o atendimento", [f"{e.get('region')}: ~{e.get('customers')} clientes — {e.get('title', '')[:80]}" for e in st])])
+
+
+async def nc_executivo(user, args, conv):
+    incs = await _nc_open_incidents()
+    downs = [i for i in incs if DOWN_RX.match(i.get("key") or "")]
+    st = await db.status_events.find({"state": "open"}, {"_id": 0}).to_list(100)
+    sat = await _nc_util(90)
+    try:
+        cap = (await cap_links(60, user))["links"]
+    except Exception:
+        cap = []
+    soon = [l for l in cap if l.get("days_to_limit") is not None and l["days_to_limit"] < 90]
+    since = (datetime.now(timezone.utc) - timedelta(days=1)).isoformat()
+    opened = await db.incidents.count_documents({"created_at": {"$gte": since}, "source": {"$ne": "soc"}, "parent_id": {"$exists": False}})
+    return nc.card("Fotografia da rede — gestão", _loc(datetime.now(timezone.utc)), [
+        nc.sec("Agora", [f"{len(downs)} queda(s) abertas · ~{sum(int(e.get('customers') or 0) for e in st)} clientes afetados",
+                         f"{len(sat)} porta(s) acima de 90% · {len(soon)} enlace(s) enchem em menos de 3 meses",
+                         f"{opened} incidente(s) nas últimas 24 h"]),
+        nc.sec("Fora do ar há mais tempo", [_inc_line(i) for i in downs[:6]], "nada fora"),
+        nc.sec("Mais cheios agora", [_ul(x) for x in sat[:5]]),
+        nc.sec("Capacidade — enchem primeiro", [f"{l['device']} {l['if_name']}: {l['use_pct']}% hoje, enche em ~{l['days_to_limit']} dias" for l in soon[:5]])])
+
+
+async def nc_caixa(user, args, conv):
+    dev = await _nc_find_dev(user, " ".join(args))
+    if not dev:
+        return nc.card("Equipamento não encontrado", "use o nome (ou parte) ou o IP: /caixa PE01")
+    incs = await db.incidents.find({"device_id": dev["id"], "status": {"$in": ["open", "ack"]}}, {"_id": 0, "timeline": 0}).to_list(30)
+    util = await _nc_util(0, dev["id"])
+    errs = await _nc_errors(24, dev["id"])
+    fl = await _nc_flaps(24, dev["id"])
+    cmds = await _nc_commands(user, 24, dev["host"])
+    bk = await db.backups.find_one({"device_id": dev["id"], "ok": True}, {"_id": 0, "created_at": 1}, sort=[("created_at", -1)])
+    return nc.card(f"{dev['name']} ({dev.get('host')})", f"{dev.get('device_type', '')} · {'sem resposta' if dev.get('status') == 'offline' else 'respondendo'}"
+                   + (f" · {dev['latency_ms']} ms" if dev.get("latency_ms") else "") + (f" · grupos: {', '.join(dev.get('tags') or [])}" if dev.get("tags") else ""), [
+        nc.sec("Incidentes abertos", [_inc_line(i) for i in incs], "nenhum"),
+        nc.sec("Interfaces monitoradas (mais cheias)", [f"{x['if_name']}{' (' + x['alias'] + ')' if x['alias'] else ''}: {x['pct'] if x['pct'] is not None else '?'}% · ↓{nc.bps(x['in'])} ↑{nc.bps(x['out'])} · {x['oper']}" for x in util[:10]], "nenhuma interface monitorada"),
+        nc.sec("Erros nas últimas 24 h", [f"{e['if_name']}: CRC {e['crc']} · entrada {e['in_err']} · saída {e['out_err']}{' · AGORA' if e['now'] else ''}" for e in errs[:8]], "nenhum"),
+        nc.sec("Flaps 24 h", [f"{r['if_name']}: {r['n']}× (último {_loc(r['last'])})" for r in fl[:8]], "nenhum"),
+        nc.sec("Comandos 24 h", [f"{_loc(c['at'])} {c['who']}: {c['cmd'][:120]}" for c in cmds[:10]], "nenhum registrado"),
+        nc.sec("Backup", [f"último backup de configuração: {_loc(bk['created_at'])}" if bk else "sem backup de configuração"])])
+
+
+async def nc_bordas(user, args, conv):
+    want = nc.fold(args[0]) if args else "todas"
+    rows = await _nc_util(0)
+    cfg = await _cfg_get("capacity", CAP_DEFAULTS)
+    billk = {(b["device_id"], b["if_index"]): b.get("kind") for b in cfg["billing"]}
+    out: Dict[str, list] = {}
+    for x in rows:
+        k = nc.if_class(x["alias"], x["if_name"]) or ("transito" if billk.get((x["device_id"], x["if_index"])) == "transito" else None)
+        if k and (want == "todas" or k == want):
+            out.setdefault(k, []).append(x)
+    secs = []
+    for k in ("transito", "ix", "pni", "cdn"):
+        if k in out:
+            tin = sum(x["in"] or 0 for x in out[k]); tout = sum(x["out"] or 0 for x in out[k]); tsp = sum(x["speed"] or 0 for x in out[k])
+            secs.append(nc.sec(f"{k.upper()} — soma ↓{nc.bps(tin)} ↑{nc.bps(tout)} de {nc.bps(tsp)} ({round(100 * max(tin, tout) / tsp, 1) if tsp else '?'}%)",
+                               [_ul(x) for x in out[k]]))
+    return nc.card("Bordas agora", "classe pela descrição da porta (IX, trânsito, PNI, CDN/Google/Netflix/Meta…) ou pelo faturamento",
+                   secs or [nc.sec("", ["nenhuma porta de borda monitorada com essa classe — confira a descrição (ifAlias) das portas"])])
+
+
+async def nc_crc(user, args, conv):
+    dev = await _nc_find_dev(user, " ".join(args)) if args else None
+    rows = await _nc_errors(24, dev["id"] if dev else "")
+    return nc.card(f"Erros de interface{' — ' + dev['name'] if dev else ''}", "CRC (FCS), erros de entrada e saída das interfaces monitoradas · 24 h",
+                   [nc.sec("Com erro AGORA", [f"{e['device']} {e['if_name']}{' (' + e['alias'] + ')' if e['alias'] else ''}: CRC {e['crc']} · entrada {e['in_err']} · saída {e['out_err']}" for e in rows if e["now"]], "nenhuma"),
+                    nc.sec("Nas últimas 24 h", [f"{e['device']} {e['if_name']}: CRC {e['crc']} · entrada {e['in_err']} · saída {e['out_err']} (último {_loc(e['last'])})" for e in rows if not e["now"]][:30])])
+
+
+async def nc_flaps(user, args, conv):
+    hours = 24
+    if args and re.fullmatch(r"\d{1,3}h?", args[0]):
+        hours = min(168, int(args[0].rstrip("h")))
+        args = args[1:]
+    dev = await _nc_find_dev(user, " ".join(args)) if args else None
+    rows = await _nc_flaps(hours, dev["id"] if dev else "")
+    lines = []
+    for r in rows[:30]:
+        lv = net_monitor.live.get((r["device_id"], r["if_index"])) or {}
+        e = lv.get("err") or {}
+        lines.append(f"{r['device']} {r['if_name']}{' (' + r['alias'] + ')' if r['alias'] else ''}: {r['n']}× · último {_loc(r['last'])} · agora {lv.get('oper', '?')}"
+                     + (f" · erros agora CRC {e.get('crc', 0)}/entrada {e.get('in_err', 0)}" if any(e.values()) else ""))
+    return nc.card(f"Flaps — últimas {hours} h{' — ' + dev['name'] if dev else ''}", "quedas de interface monitorada (up→down)", [nc.sec("", lines, "nenhum flap")])
+
+
+async def nc_porque(user, args, conv):
+    if len(args) < 2:
+        return nc.card("Uso: /porque <equipamento A> <equipamento B>", "o que aconteceu nas 2 h antes entre os dois")
+    a, b = await _nc_find_dev(user, args[0]), await _nc_find_dev(user, args[1])
+    if not a or not b:
+        return nc.card("Equipamento não encontrado", f"{args[0] if not a else args[1]}: use o nome ou o IP")
+    since = datetime.now(timezone.utc) - timedelta(hours=2)
+    ids = [a["id"], b["id"]]
+    incs = await db.incidents.find({"device_id": {"$in": ids}, "created_at": {"$gte": since.isoformat()}}, {"_id": 0, "timeline": 0}).sort("created_at", 1).to_list(50)
+    evs = await db.if_events.find({"device_id": {"$in": ids}, "ts": {"$gte": since}}, {"_id": 0}).sort("ts", 1).to_list(100)
+    ifs = await _nc_ifaces(ids)
+    nm = {a["id"]: a["name"], b["id"]: b["name"]}
+    logs = await db.logs.find({"device_id": {"$in": ids}, "ts": {"$gte": since}, "severity": {"$lte": 5}}, {"_id": 0, "ts": 1, "device_name": 1, "msg": 1}).sort("ts", 1).to_list(60)
+    cmds = (await _nc_commands(user, 2, a["host"])) + (await _nc_commands(user, 2, b["host"]))
+    link = []
+    async for m in db.maps.find({}, {"_id": 0, "nodes": 1, "links": 1}):
+        dv = {n["id"]: n.get("device_id") for n in m.get("nodes", [])}
+        for l in m.get("links", []):
+            if {dv.get(l.get("from")), dv.get(l.get("to"))} == set(ids):
+                for side, nk in (("from_if", "from"), ("to_if", "to")):
+                    i = (l.get(side) or {}).get("index")
+                    lv = net_monitor.live.get((dv[l[nk]], i)) or {}
+                    link.append(f"{nm[dv[l[nk]]]} {(ifs.get((dv[l[nk]], i)) or {}).get('name', i)}: {lv.get('oper', '?')} · ↓{nc.bps(lv.get('in_bps'))} ↑{nc.bps(lv.get('out_bps'))}")
+    return nc.card(f"Por quê? {a['name']} ⇄ {b['name']}", "as 2 últimas horas, em ordem", [
+        nc.sec("Enlace entre eles (mapas)", link, "não achei enlace entre os dois nos mapas"),
+        nc.sec("Incidentes", [f"{_loc(i['created_at'])} #{i.get('number')} {i.get('title', '')[:120]} ({i.get('status')})" for i in incs], "nenhum"),
+        nc.sec("Interfaces (up/down)", [f"{_loc(e['ts'])} {nm.get(e['device_id'])} {(ifs.get((e['device_id'], e['if_index'])) or {}).get('name', e['if_index'])}: {e['from']}→{e['to']}" for e in evs], "nenhuma mudança"),
+        nc.sec("Syslog (aviso ou pior)", [f"{_loc(l['ts'])} {l.get('device_name')}: {l.get('msg', '')[:160]}" for l in logs[-25:]], "nada"),
+        nc.sec("Comandos", [f"{_loc(c['at'])} {c['who']} em {c['dev']}: {c['cmd'][:120]}" for c in sorted(cmds, key=lambda c: c["at"])[-15:]], "nenhum")])
+
+
+async def nc_comandos(user, args, conv):
+    hours, target = 6, ""
+    for x in args:
+        if re.fullmatch(r"\d{1,3}h?", x):
+            hours = min(720, int(x.rstrip("h")))
+        else:
+            target = x
+    rows = await _nc_commands(user, hours, target)
+    by: Dict[str, list] = {}
+    for r in rows:
+        by.setdefault(f"{r['who']} em {r['dev'] or '?'}", []).append(r)
+    secs = [nc.sec(f"{k} ({len(v)})", [f"{_loc(r['at'])} {r['cmd'][:160]}" + (f"  ← {r['from']}" if r.get("from") else "") + f"  [{r['src']}]" for r in v[:15]])
+            for k, v in sorted(by.items(), key=lambda kv: -len(kv[1]))[:15]]
+    return nc.card(f"Comandos — últimas {hours} h{' — ' + target if target else ''}", f"{len(rows)} registro(s) · TACACS, syslog de comando e IA do BastiON"
+                   + ("" if user.get("role") == "admin" else " · você vê só os seus"), secs or [nc.sec("", ["nenhum comando registrado"])])
+
+
+async def nc_relatorio(user, args, conv):
+    kind = nc.fold(args[0]) if args else ""
+    if kind.startswith("capac"):
+        cap = (await cap_links(60, user))["links"]
+        pons = await cap_pons(user)
+        return nc.card("Relatório de capacidade", "enlaces monitorados: pico diário dos últimos 60 dias", [
+            nc.sec("Enchem primeiro", [f"{l['device']} {l['if_name']}: {l['use_pct']}% · {'+' if (l['growth_month'] or 0) >= 0 else ''}{nc.bps(l['growth_month'])}/mês · enche em "
+                                       + (f"~{l['days_to_limit']} dias" if l["days_to_limit"] is not None else "—") for l in cap[:12]], "sem histórico suficiente"),
+            nc.sec(f"PONs acima de 80% ({pons['over80']} de {pons['count']})", [f"{p['olt_name']} {p['pon_name']}: {p['total']}/{pons['limit']}" for p in pons["pons"] if p["pct"] >= 80][:12])])
+    if kind.startswith("higi"):
+        devs = await db.devices.find(_scope(user) if user.get("role") != "admin" else {}, {"_id": 0, "id": 1, "name": 1, "status": 1, "snmp_status": 1, "backup_enabled": 1}).to_list(5000)
+        last = {b["device_id"]: b["created_at"] for b in await configsearch.latest_backups(db, [d["id"] for d in devs])}
+        nob = [d["name"] for d in devs if d.get("backup_enabled", True) and (not last.get(d["id"]) or _ago_s(last[d["id"]]) > 2 * 86400)]
+        snmp = [d["name"] for d in devs if d.get("snmp_status") == "fail"]
+        off = [d["name"] for d in devs if d.get("status") == "offline"]
+        return nc.card("Relatório de higiene", f"{len(devs)} equipamento(s)", [
+            nc.sec(f"Sem backup há mais de 2 dias ({len(nob)})", nob[:30], "todos em dia"),
+            nc.sec(f"SNMP falhando ({len(snmp)})", snmp[:30], "nenhum"),
+            nc.sec(f"Sem resposta ao ping ({len(off)})", off[:30], "nenhum")])
+    if kind == "sla":
+        r = await sla_report("", "", user)
+        lines = [f"{x['item']['name']}: {x['result'].get('availability')}% (meta {x['item'].get('target') or '—'}) · {x['result'].get('outages', 0)} queda(s) · {nc.dur(x['result'].get('downtime_s', 0)) if x['result'].get('downtime_s') else '0'} fora"
+                 for x in r["items"]]
+        return nc.card(f"SLA — {r['month']}", "itens cadastrados em SLA", [nc.sec("", lines, "nenhum item de SLA")])
+    if kind == "te":
+        sat = await _nc_util(70)
+        fl = await _nc_flaps(24)
+        return nc.card("Relatório de tráfego", "uso agora e estabilidade das últimas 24 h", [
+            nc.sec("Acima de 70% agora", [_ul(x) for x in sat[:15]], "nenhuma"),
+            nc.sec("Mais instáveis (24 h)", [f"{r['device']} {r['if_name']}: {r['n']} flap(s)" for r in fl[:10]], "nenhum")])
+    return nc.card("Uso: /relatorio capacidade | higiene | sla | te")
+
+
+async def nc_lembra(user, args, conv, raw: str):
+    when, text = nc.parse_when(raw, datetime.now(TZ_BR))
+    if not when or not text:
+        return nc.card("Não entendi quando", "ex.: /lembra 03:00 conferir a janela · /lembra amanhã 9h ligar para a operadora · /lembra em 2h ver o link")
+    n = await db.nc_reminders.count_documents({"conv.id": str(conv.get("id"))}) + 1
+    doc = {"id": uuid.uuid4().hex[:10], "n": n, "conv": {k: (str(v) if v is not None else None) for k, v in conv.items()}, "user_id": user["id"],
+           "by": user.get("name") or user.get("email"), "text": text[:500], "at": when.astimezone(timezone.utc).isoformat(), "state": "pending",
+           "created_at": datetime.now(timezone.utc).isoformat()}
+    await db.nc_reminders.insert_one(dict(doc))
+    return nc.card(f"⏰ Lembrete {n} marcado para {when.strftime('%d/%m %H:%M')}", text[:200])
+
+
+async def nc_lembretes(user, args, conv):
+    rows = await db.nc_reminders.find({"conv.id": str(conv.get("id")), "state": "pending"}, {"_id": 0}).sort("at", 1).to_list(50)
+    return nc.card("Lembretes desta conversa", "/cancela <n> · /adia <n> 1h", [nc.sec("", [f"{r['n']}. {_loc(r['at'])} — {r['text']} ({r['by']})" for r in rows], "nenhum")])
+
+
+async def nc_cancela(user, args, conv):
+    if not args or not args[0].isdigit():
+        return nc.card("Uso: /cancela <número do lembrete>")
+    r = await db.nc_reminders.update_one({"conv.id": str(conv.get("id")), "n": int(args[0]), "state": "pending"}, {"$set": {"state": "cancelled"}})
+    return nc.card("Lembrete cancelado" if r.modified_count else "Não achei esse lembrete pendente")
+
+
+async def nc_adia(user, args, conv):
+    if len(args) < 2 or not args[0].isdigit():
+        return nc.card("Uso: /adia <número> 1h (ou 30min, ou um horário: /adia 2 15h)")
+    r = await db.nc_reminders.find_one({"conv.id": str(conv.get("id")), "n": int(args[0]), "state": "pending"}, {"_id": 0})
+    if not r:
+        return nc.card("Não achei esse lembrete pendente")
+    d = nc.parse_delta(" ".join(args[1:]))
+    when = _utc(r["at"]) + d if d else (lambda w: w.astimezone(timezone.utc) if w else None)(nc.parse_when(" ".join(args[1:]) + " x", datetime.now(TZ_BR))[0])
+    if not when:
+        return nc.card("Não entendi o novo horário")
+    await db.nc_reminders.update_one({"id": r["id"]}, {"$set": {"at": when.isoformat()}})
+    return nc.card(f"Lembrete {r['n']} agora para {_loc(when)}", r["text"])
+
+
+async def nc_vigia(user, args, conv, raw: str):
+    """/vigia PE01 x PE02 6h  ·  /vigia PE01 voltar  ·  'avisa quando VTA x RBT ficar 12 horas sem queda'"""
+    f = nc.fold(raw)
+    m = re.search(r"(\d{1,3})\s*(?:h|horas?)", f)
+    mode = "voltar" if re.search(r"\bvolta", f) else "estavel"
+    hours = int(m.group(1)) if m else 6
+    names = [x for x in re.split(r"\s+x\s+|\s+e\s+|\s*,\s*", re.sub(r"(\d{1,3})\s*(h|horas?)\b.*$|\bvoltar?\b.*$|^(avisa quando|vigia)\s+", "", raw, flags=re.I).strip()) if x.strip()]
+    devs = []
+    for n in names[:4]:
+        d = await _nc_find_dev(user, n.strip().split()[0])
+        if d:
+            devs.append(d)
+    if not devs:
+        return nc.card("Não achei os equipamentos", "ex.: /vigia PE01 x PE02 6h · /vigia OLT-CENTRO voltar")
+    doc = {"id": uuid.uuid4().hex[:10], "conv": {k: (str(v) if v is not None else None) for k, v in conv.items()}, "user_id": user["id"],
+           "by": user.get("name") or user.get("email"), "devices": [d["id"] for d in devs], "names": [d["name"] for d in devs], "mode": mode,
+           "hours": hours, "since": datetime.now(timezone.utc).isoformat(), "state": "watching"}
+    await db.nc_watches.insert_one(dict(doc))
+    what = " x ".join(doc["names"])
+    return nc.card(f"👀 Vigiando {what}", f"aviso aqui quando {'voltar (responder e sem interface caída)' if mode == 'voltar' else f'ficar {hours} h sem queda nem flap'} — conta a partir de agora")
+
+
+COMMANDS = {"resumo": nc_resumo, "turno": nc_resumo, "saturacoes": nc_saturacoes, "saturacao": nc_saturacoes, "quedas": nc_quedas,
+            "executivo": nc_executivo, "caixa": nc_caixa, "bordas": nc_bordas, "crc": nc_crc, "flaps": nc_flaps, "porque": nc_porque,
+            "comandos": nc_comandos, "relatorio": nc_relatorio, "lembretes": nc_lembretes, "cancela": nc_cancela, "adia": nc_adia}
+
+TS_PROMPT = ("Troubleshooting de circuito de cliente (somente leitura). {campos}\n"
+             "Verifique nas duas pontas, com as ferramentas: estado e erros da interface/sub-interface, sinal óptico, estado do PW/VSI/l2vc "
+             "(ou da VRF e da rota, se L3), MAC aprendido e logs recentes da porta. Compare os dois lados. Termine com: diagnóstico provável, "
+             "o que já foi descartado e o próximo passo para o NOC.")
+
+
+async def nc_handle(user: dict, text: str, conv: dict) -> Optional[dict]:
+    """{card} | {ai: prompt} | None (não é comando: vai para a IA como pergunta livre)."""
+    cmd, args, raw = nc.parse_command(text)
+    f = nc.fold(text)
+    if not cmd:
+        if re.match(r"^(me\s+)?(lembra|lembre|lembrete)\b", f):
+            return {"card": await nc_lembra(user, [], conv, re.sub(r"^(me\s+)?(lembra|lembre|lembrete)\s*(de\s+|que\s+|as\s+)?", "", text, flags=re.I))}
+        if f.startswith("avisa quando") or f.startswith("me avisa quando"):
+            return {"card": await nc_vigia(user, [], conv, re.sub(r"^(me\s+)?avisa quando\s+", "", text, flags=re.I))}
+        return None
+    if cmd in ("menu", "comandosnoc", "ajudanoc", "help", "ajuda", "start"):
+        return {"card": nc.help_card()}
+    if cmd in ("lembra", "lembrete"):
+        return {"card": await nc_lembra(user, args, conv, raw)}
+    if cmd in ("vigia", "avisa"):
+        return {"card": await nc_vigia(user, args, conv, raw)}
+    if cmd == "ts":
+        fields = nc.parse_ts(raw.replace(" | ", "\n"))
+        if not fields.get("a"):
+            return {"card": nc.card("/ts — uma linha por campo", "", [nc.sec("Exemplo", ["/ts", "Circuito: CIR-0001", "Serviço: VPWS 200M", "Ponta A: PE-EXEMPLO GigabitEthernet0/3/1.1234",
+                                                                                         "Ponta B: PE-EXEMPLO2 GigabitEthernet0/2/0.1234", "Relato: cliente sem navegação desde 10h"])])}
+        campos = "; ".join(f"{k}: {v}" for k, v in fields.items())
+        return {"ai": TS_PROMPT.format(campos=campos), "ack": nc.card("🔎 Analisando o circuito", campos[:300] + " — a resposta chega em 1 a 3 minutos")}
+    fn = COMMANDS.get(cmd)
+    if not fn:
+        return None if cmd not in ("comandos",) else None
+    try:
+        return {"card": await fn(user, args, conv)}
+    except HTTPException as e:
+        return {"card": nc.card("Não deu", str(e.detail))}
+    except Exception as e:
+        logger.warning(f"comando /{cmd}: {e}")
+        return {"card": nc.card(f"/{cmd} falhou", f"{type(e).__name__}: {str(e)[:200]}")}
+
+
+# ------------------------------------------------------------------ entrega (lembretes, vigias, IA) nos três canais
+async def _nc_deliver(conv: dict, c: Optional[dict] = None, text: str = ""):
+    ch = conv.get("channel")
+    try:
+        if ch == "telegram":
+            extra = {"message_thread_id": int(conv["thread"])} if conv.get("thread") else {}
+            await assistant.send(int(conv["id"]), nc.render_text(c) if c else text, **extra)
+        elif ch == "gchat":
+            body = nc.render_gchat(c) if c else {"text": text[:30000]}
+            await _gchat_post(conv["id"], body, conv.get("thread"))
+        elif ch == "app":
+            await db.nc_app_msgs.insert_one({"user_id": conv["id"], "at": datetime.now(timezone.utc).isoformat(), "from": "bastion",
+                                             **({"card": c} if c else {"text": text})})
+    except Exception as e:
+        logger.warning(f"comandos: entrega em {ch} falhou: {e}")
+
+
+class NocAgent(ai_assistant.AgentCore):
+    """Assistente IA para o Google Chat e a tela Comandos: responde na conversa de origem, só leitura."""
+    channel = "web"
+
+    async def out_text(self, ctx: dict, text: str, final: bool):
+        if text.strip():
+            await _nc_deliver(ctx["conv"], text=text)
+
+    async def out_proposal(self, ctx: dict, pid: str, text: str, data: dict) -> dict:
+        await _nc_deliver(ctx["conv"], text="(Mudança em equipamento não é feita por aqui — use o Assistente IA do BastiON.)\n" + text[:1500])
+        return {}
+
+    async def save_conv(self, ctx: dict, messages: list):
+        await db.nc_conv.update_one({"_id": ctx["conv_key"]}, {"$set": {"messages": messages[-30:], "at": datetime.now(timezone.utc).isoformat()}}, upsert=True)
+
+
+noc_agent = NocAgent(db, _connect_device, snmp_client=lambda dev: _snmp_client(dev))
+
+
+async def _nc_ai(user: dict, conv: dict, prompt: str):
+    key = f"{conv.get('channel')}:{conv.get('id')}:{conv.get('thread') or ''}"
+    lock = noc_agent._locks.setdefault(key, asyncio.Lock())
+    async with lock:
+        s = {**(await ai_assistant.get_ai_settings(db)), "ai_allow_changes": False}
+        doc = await db.nc_conv.find_one({"_id": key}) or {}
+        messages = doc.get("messages") or []
+        ai_assistant._append_user(messages, prompt)
+        try:
+            await noc_agent.run_agent({"user": user, "settings": s, "conv": conv, "conv_key": key}, messages)
+        except Exception as e:
+            await _nc_deliver(conv, text=f"A IA não respondeu: {str(e)[:200]}")
+
+
+async def _nc_loop():
+    await asyncio.sleep(50)
+    try:
+        await db.nc_reminders.create_index([("state", 1), ("at", 1)])
+        await db.if_events.create_index([("device_id", 1), ("ts", -1)])
+        await db.if_events.create_index("ts", expireAfterSeconds=60 * 86400)
+        await db.if_err_events.create_index([("device_id", 1), ("ts", -1)])
+        await db.if_err_events.create_index("ts", expireAfterSeconds=30 * 86400)
+        await db.nc_app_msgs.create_index([("user_id", 1), ("at", -1)])
+    except Exception:
+        pass
+    while True:
+        try:
+            now = datetime.now(timezone.utc)
+            async for r in db.nc_reminders.find({"state": "pending", "at": {"$lte": now.isoformat()}}, {"_id": 0}):
+                await db.nc_reminders.update_one({"id": r["id"]}, {"$set": {"state": "done"}})
+                await _nc_deliver(r["conv"], nc.card(f"⏰ Lembrete {r['n']}", f"{r['text']} — marcado por {r['by']}"))
+            async for w in db.nc_watches.find({"state": "watching"}, {"_id": 0}):
+                if _ago_s(w["since"]) > 14 * 86400:
+                    await db.nc_watches.update_one({"id": w["id"]}, {"$set": {"state": "expired"}})
+                    await _nc_deliver(w["conv"], nc.card(f"Vigia de {' x '.join(w['names'])} encerrada", "passou 14 dias sem a condição"))
+                    continue
+                devs = await db.devices.find({"id": {"$in": w["devices"]}}, {"_id": 0, "id": 1, "status": 1}).to_list(10)
+                down_if = await db.incidents.count_documents({"device_id": {"$in": w["devices"]}, "status": {"$in": ["open", "ack"]}, "key": {"$regex": "^bastion:(if|device):"}})
+                if w["mode"] == "voltar":
+                    ok = devs and all(d.get("status") != "offline" for d in devs) and not down_if
+                    msg = "voltou: respondendo e sem interface monitorada caída"
+                else:
+                    last = await db.if_events.find_one({"device_id": {"$in": w["devices"]}, "ts": {"$gte": _utc(w["since"])}}, {"_id": 0, "ts": 1}, sort=[("ts", -1)])
+                    ref = max(_utc(w["since"]), _utc(last["ts"])) if last else _utc(w["since"])
+                    ok = not down_if and all(d.get("status") != "offline" for d in devs) and (now - ref) >= timedelta(hours=w["hours"])
+                    msg = f"está há {w['hours']} h sem queda nem flap"
+                if ok:
+                    await db.nc_watches.update_one({"id": w["id"]}, {"$set": {"state": "done", "done_at": now.isoformat()}})
+                    await _nc_deliver(w["conv"], nc.card(f"✅ {' x '.join(w['names'])} {msg}", f"pedido por {w['by']} em {_loc(w['since'])}"))
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            logger.warning(f"lembretes/vigias: {e}")
+        await asyncio.sleep(30)
+
+
+# ------------------------------------------------------------------ Telegram
+async def _nc_telegram(user: dict, text: str, conv: dict) -> Optional[dict]:
+    r = await nc_handle(user, text, conv)
+    if r and r.get("ai"):
+        return {"ai": r["ai"], "text": nc.render_text(r["ack"])}
+    return {"text": nc.render_text(r["card"])} if r else None
+
+assistant.noc_command = _nc_telegram
+
+
+# ------------------------------------------------------------------ tela Comandos (app)
+@api.get("/noccmd/messages")
+async def nc_app_messages(user: dict = Depends(get_current_user)):
+    _no_viewer(user)
+    rows = await db.nc_app_msgs.find({"user_id": user["id"]}, {"_id": 0}).sort("at", -1).to_list(80)
+    return {"messages": rows[::-1], "help": nc.HELP}
+
+
+@api.post("/noccmd")
+async def nc_app_send(body: Dict[str, Any], user: dict = Depends(get_current_user)):
+    _no_viewer(user)
+    text = str(body.get("text") or "").strip()[:4000]
+    if not text:
+        raise HTTPException(400, "mensagem vazia")
+    conv = {"channel": "app", "id": user["id"]}
+    now = datetime.now(timezone.utc).isoformat()
+    await db.nc_app_msgs.insert_one({"user_id": user["id"], "at": now, "from": "me", "text": text})
+    r = await nc_handle(user, text, conv)
+    if r and r.get("card"):
+        await _nc_deliver(conv, r["card"])
+        return {"ok": True, "pending": False}
+    prompt = r["ai"] if r else text
+    if r and r.get("ack"):
+        await _nc_deliver(conv, r["ack"])
+    _bg(_nc_ai(user, conv, prompt))
+    return {"ok": True, "pending": True}
+
+
+@api.delete("/noccmd/messages")
+async def nc_app_clear(user: dict = Depends(get_current_user)):
+    await db.nc_app_msgs.delete_many({"user_id": user["id"]})
+    await db.nc_conv.delete_one({"_id": f"app:{user['id']}:"})
+    return {"ok": True}
+
+
+# ------------------------------------------------------------------ Google Chat (app HTTP)
+GCHAT_DEFAULTS = {"enabled": False, "audience": "", "service_account": ""}
+_gchat_cache: Dict[str, Any] = {"certs": {}, "certs_at": 0.0, "token": "", "token_exp": 0.0}
+
+
+async def _gchat_cfg() -> dict:
+    return await _cfg_get("gchat", GCHAT_DEFAULTS)
+
+
+async def _gchat_verify(auth: str, cfg: dict) -> bool:
+    """Bearer do Google: projeto (aud = número do projeto, iss chat@system) ou URL do endpoint (ID token do Google)."""
+    import jwt as pyjwt
+    from cryptography import x509
+    tok = (auth or "").removeprefix("Bearer ").strip()
+    if not tok or not cfg.get("audience"):
+        return False
+    by_url = cfg["audience"].startswith("http")
+    url = ("https://www.googleapis.com/oauth2/v1/certs" if by_url
+           else "https://www.googleapis.com/service_accounts/v1/metadata/x509/chat@system.gserviceaccount.com")
+    if time.time() - _gchat_cache["certs_at"] > 3600 or url not in _gchat_cache["certs"]:
+        async with httpx.AsyncClient(timeout=10) as c:
+            _gchat_cache["certs"][url] = (await c.get(url)).json()
+            _gchat_cache["certs_at"] = time.time()
+    try:
+        kid = pyjwt.get_unverified_header(tok).get("kid")
+    except pyjwt.PyJWTError:
+        return False
+    pem = _gchat_cache["certs"][url].get(kid)
+    if not pem:
+        return False
+    key = x509.load_pem_x509_certificate(pem.encode()).public_key()
+    try:
+        claims = pyjwt.decode(tok, key=key, algorithms=["RS256"], audience=cfg["audience"])
+    except pyjwt.PyJWTError:
+        return False
+    if by_url:
+        return claims.get("iss") in ("https://accounts.google.com", "accounts.google.com") and claims.get("email") == "chat@system.gserviceaccount.com"
+    return claims.get("iss") == "chat@system.gserviceaccount.com"
+
+
+async def _gchat_token() -> str:
+    import jwt as pyjwt
+    if _gchat_cache["token"] and _gchat_cache["token_exp"] > time.time() + 60:
+        return _gchat_cache["token"]
+    cfg = await _gchat_cfg()
+    sa = json.loads(vault.decrypt(cfg.get("service_account") or "") or "{}")
+    if not sa.get("private_key"):
+        raise RuntimeError("conta de serviço do Google Chat não configurada")
+    now = int(time.time())
+    assertion = pyjwt.encode({"iss": sa["client_email"], "scope": "https://www.googleapis.com/auth/chat.bot", "aud": "https://oauth2.googleapis.com/token",
+                              "iat": now, "exp": now + 3600}, sa["private_key"], algorithm="RS256")
+    async with httpx.AsyncClient(timeout=15) as c:
+        r = (await c.post("https://oauth2.googleapis.com/token", data={"grant_type": "urn:ietf:params:oauth:grant-type:jwt-bearer", "assertion": assertion})).json()
+    if not r.get("access_token"):
+        raise RuntimeError(f"Google não deu o token: {r.get('error_description') or r.get('error')}")
+    _gchat_cache.update(token=r["access_token"], token_exp=time.time() + int(r.get("expires_in", 3600)))
+    return r["access_token"]
+
+
+async def _gchat_post(space: str, body: dict, thread: Optional[str] = None):
+    if not re.fullmatch(r"spaces/[\w\-]+", space or ""):
+        raise RuntimeError("espaço inválido")
+    if thread:
+        body = {**body, "thread": {"name": thread}}
+    async with httpx.AsyncClient(timeout=20) as c:
+        r = await c.post(f"https://chat.googleapis.com/v1/{space}/messages", params={"messageReplyOption": "REPLY_MESSAGE_FALLBACK_TO_NEW_THREAD"} if thread else {},
+                         headers={"Authorization": f"Bearer {await _gchat_token()}"}, json=body)
+        if r.status_code >= 300:
+            raise RuntimeError(f"Google Chat {r.status_code}: {r.text[:200]}")
+
+
+@api.post("/public/gchat")
+async def gchat_event(request: Request):
+    cfg = await _gchat_cfg()
+    if not cfg["enabled"]:
+        raise HTTPException(404, "desligado")
+    if not await _gchat_verify(request.headers.get("authorization", ""), cfg):
+        raise HTTPException(401, "token do Google inválido")
+    ev = await request.json()
+    typ = ev.get("type") or ((ev.get("chat") or {}).get("messagePayload") and "MESSAGE")
+    msg = ev.get("message") or ((ev.get("chat") or {}).get("messagePayload") or {}).get("message") or {}
+    space = (ev.get("space") or msg.get("space") or {}).get("name", "")
+    who = (ev.get("user") or msg.get("sender") or {}).get("email", "").lower()
+    if typ == "ADDED_TO_SPACE":
+        return nc.render_gchat(nc.help_card())
+    if typ != "MESSAGE":
+        return {}
+    user = await db.users.find_one({"email": {"$regex": f"^{re.escape(who)}$", "$options": "i"}}, USER_PUBLIC) if who else None
+    if not user or user.get("disabled"):
+        return {"text": f"O e-mail {who or '?'} não é usuário do BastiON — peça ao administrador para cadastrar."}
+    text = (msg.get("argumentText") or msg.get("text") or "").strip()
+    conv = {"channel": "gchat", "id": space, "thread": (msg.get("thread") or {}).get("name")}
+    r = await nc_handle(user, text, conv)
+    if r and r.get("card"):
+        return nc.render_gchat(r["card"])
+    if not cfg.get("service_account"):
+        return {"text": "Pergunta livre e /ts precisam da conta de serviço do Google Chat configurada no BastiON (Configurações → Comandos)."}
+    _bg(_nc_ai(user, conv, r["ai"] if r else text))
+    return nc.render_gchat(r["ack"]) if r and r.get("ack") else {"text": "🔎 Vou ver e respondo aqui em seguida."}
+
+
+@api.get("/noccmd/gchat")
+async def gchat_cfg_get(user: dict = Depends(require_admin)):
+    cfg = await _gchat_cfg()
+    sa = {}
+    try:
+        sa = json.loads(vault.decrypt(cfg.get("service_account") or "") or "{}")
+    except Exception:
+        pass
+    base = (os.environ.get("PUBLIC_URL") or (f"https://{os.environ['BASTION_DOMAIN']}" if os.environ.get("BASTION_DOMAIN") else "")).rstrip("/")
+    return {"enabled": cfg["enabled"], "audience": cfg["audience"], "has_service_account": bool(sa.get("private_key")),
+            "service_account_email": sa.get("client_email", ""), "endpoint": f"{base}/api/public/gchat" if base else "/api/public/gchat"}
+
+
+@api.put("/noccmd/gchat")
+async def gchat_cfg_put(body: Dict[str, Any], user: dict = Depends(require_admin)):
+    cfg = await _gchat_cfg()
+    upd = {"enabled": bool(body.get("enabled")), "audience": str(body.get("audience") or "").strip()[:300]}
+    if body.get("service_account"):
+        try:
+            sa = json.loads(body["service_account"])
+            assert sa.get("private_key") and sa.get("client_email")
+        except Exception:
+            raise HTTPException(400, "cole o JSON da chave da conta de serviço (com private_key e client_email)")
+        upd["service_account"] = vault.encrypt(json.dumps(sa))
+    elif body.get("clear_service_account"):
+        upd["service_account"] = ""
+    else:
+        upd["service_account"] = cfg.get("service_account", "")
+    await _cfg_put("gchat", upd)
+    _gchat_cache.update(token="", token_exp=0)
+    return await gchat_cfg_get(user)
 
 
 # ---------- MTR contínuo (Monitoramento > MTR): estilo WinMTR, do BastiON, de uma VPN ou de um jump ----------

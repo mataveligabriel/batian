@@ -30,6 +30,7 @@ export const MODULES = [
   { key: "mac", label: "Rastreio de MAC/IP", path: "/mac", desc: "onde está um MAC/IP, IP duplicado, MAC trocando de porta" },
   { key: "fiber", label: "Rompimento de fibra", path: "/fibra", desc: "ponto provável do rompimento pelo OTDR na rota do KMZ" },
   { key: "prov", label: "Provisionamento L2/L3", path: "/provisionamento", desc: "VPWS/VPLS/L3VPN nos PEs com desfazer automático" },
+  { key: "noccmd", label: "Comandos de NOC", path: "/comandos", desc: "/resumo, /quedas, /caixa… no app, no Telegram e no Google Chat" },
   { key: "mtr", label: "MTR", path: "/mtr", desc: "rota e perda salto a salto (estilo WinMTR) do BastiON, de VPN ou de jump" },
   { key: "dwdm", label: "DWDM", path: "/dwdm", desc: "placas DWDM: potência por porta, histórico e alarmes; link sem login" },
   { key: "maps", label: "Mapas de rede", path: "/maps", desc: "mapas, tráfego, alarmes e análise" },

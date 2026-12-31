@@ -13,7 +13,7 @@ const inp = "bg-sunken border-line";
 const sel = "h-9 rounded-md border border-line bg-sunken px-2 text-sm text-slate-200";
 const KINDS = { vpws: "VPWS (ponto a ponto)", vpls: "VPLS (multiponto)", l3vpn: "L3VPN (VRF)" };
 const STATE = { applied: ["aplicado", "text-emerald-500"], failed: ["falhou (desfeito)", "text-red-400"], applying: ["aplicando", "text-sky-400"], removed: ["removido", "text-slate-500"], remove_failed: ["falha ao remover", "text-red-400"] };
-const EP = { device_id: "", iface: "", vlan: "", peer_ip: "", ip: "" };
+const EP = { device_id: "", iface: "", vlan: "", peer_ip: "", ip: "", _g: "" };
 
 function Templates({ onClose }) {
   const [d, setD] = useState(null);
@@ -57,7 +57,9 @@ export default function Provision() {
   const [open, setOpen] = useState(null);
   const loadList = () => api.get("/prov/services").then((r) => setList(r.data)).catch(() => {});
   useEffect(() => { api.get("/devices").then((r) => setDevs(r.data.filter((d) => ["huawei", "datacom", "juniper", "cisco"].includes(d.device_type)))).catch(() => {}); loadList(); }, []);
-  const body = () => ({ ...f, endpoints: f.endpoints.map((e) => ({ ...e, vlan: Number(e.vlan) })) });
+  const body = () => ({ ...f, endpoints: f.endpoints.map(({ _g, ...e }) => ({ ...e, vlan: Number(e.vlan) })) });
+  const groups = [...new Set(devs.flatMap((d) => d.tags || []))].sort((a, b) => a.localeCompare(b));
+  const inGroup = (g) => devs.filter((d) => !g || (d.tags || []).includes(g)).sort((a, b) => a.name.localeCompare(b.name));
   const preview = async () => { setBusy("preview"); try { setPlan((await api.post("/prov/preview", body())).data); } catch (e) { toast.error(formatApiError(e)); setPlan(null); } finally { setBusy(""); } };
   const apply = async () => {
     if (!window.confirm("Aplicar nos equipamentos agora? Se uma ponta falhar, as que já foram são desfeitas.")) return;
@@ -78,10 +80,12 @@ export default function Provision() {
           {f.kind === "vpls" && <label className="text-xs text-slate-400">Nome da VSI (vazio = VSI-&lt;VC&gt;)<Input value={f.vsi} onChange={(e) => setF({ ...f, vsi: e.target.value })} className={`mt-1 ${inp}`} /></label>}
           {f.kind === "l3vpn" && <label className="text-xs text-slate-400">VRF (vpn-instance)<Input value={f.vrf} onChange={(e) => setF({ ...f, vrf: e.target.value })} className={`mt-1 ${inp}`} /></label>}
         </div>
-        <div className="text-xs text-slate-400">Pontas (PE · porta do cliente · VLAN)</div>
+        <div className="text-xs text-slate-400">Pontas (grupo · PE · porta do cliente · VLAN)</div>
         {f.endpoints.map((e, i) => (
           <div key={i} className="flex flex-wrap items-center gap-2">
-            <select value={e.device_id} onChange={(x) => updEp(i, "device_id", x.target.value)} className={`${sel} w-56`}><option value="">— PE —</option>{devs.map((d) => <option key={d.id} value={d.id}>{d.name}</option>)}</select>
+            <select value={e._g || ""} onChange={(x) => { setPlan(null); setF({ ...f, endpoints: f.endpoints.map((y, j) => (j === i ? { ...y, _g: x.target.value, device_id: x.target.value && y.device_id && !(devs.find((d) => d.id === y.device_id)?.tags || []).includes(x.target.value) ? "" : y.device_id } : y)) }); }}
+              className={`${sel} w-44`} title="filtrar os PEs pelo grupo" data-testid={`prov-group-${i}`}><option value="">todos os grupos</option>{groups.map((g) => <option key={g} value={g}>{g} ({inGroup(g).length})</option>)}</select>
+            <select value={e.device_id} onChange={(x) => updEp(i, "device_id", x.target.value)} className={`${sel} w-56`}><option value="">— PE{e._g ? ` de ${e._g}` : ""} —</option>{inGroup(e._g).map((d) => <option key={d.id} value={d.id}>{d.name}</option>)}</select>
             <Input value={e.iface} onChange={(x) => updEp(i, "iface", x.target.value)} placeholder="GigabitEthernet0/3/1" className={`${inp} h-9 w-56 font-mono`} />
             <Input value={e.vlan} onChange={(x) => updEp(i, "vlan", x.target.value)} placeholder="VLAN" className={`${inp} h-9 w-24`} />
             {f.kind !== "l3vpn" && <Input value={e.peer_ip} onChange={(x) => updEp(i, "peer_ip", x.target.value)} placeholder="loopback do outro PE (vazio = IP cadastrado)" className={`${inp} h-9 w-72 font-mono`} />}

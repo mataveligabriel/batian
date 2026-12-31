@@ -70,6 +70,7 @@ import Iperf from "@/pages/Iperf";
 import MacTrack from "@/pages/MacTrack";
 import FiberLocate from "@/pages/FiberLocate";
 import Provision from "@/pages/Provision";
+import NocCommands from "@/pages/NocCommands";
 import Ipam from "@/pages/Ipam";
 import WebAccess from "@/pages/WebAccess";
 
@@ -133,6 +134,7 @@ function App() {
             <Route path="/mac" element={<MacTrack />} />
             <Route path="/fibra" element={<FiberLocate />} />
             <Route path="/provisionamento" element={<Provision />} />
+            <Route path="/comandos" element={<NocCommands />} />
             <Route path="/kmz" element={<KmzMaps />} />
             <Route path="/servidor" element={<ProtectedRoute adminOnly><ServerHealth /></ProtectedRoute>} />
             <Route path="/gpon" element={<Gpon />} />

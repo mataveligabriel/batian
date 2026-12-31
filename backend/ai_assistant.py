@@ -1032,6 +1032,7 @@ class TelegramAssistant(AgentCore):
         self.runbook_run = None         # async (user, id) -> texto com o resultado
         self.incident_action = None     # async (user, "ack"|"res", id) -> texto (botões dos incidentes)
         self.oncall_text = None         # async (user) -> texto do /plantao
+        self.noc_command = None         # async (user, texto, conversa) -> {text} | {ai, text} | None (comandos de NOC do server.py)
 
     # ---------- ciclo de vida ----------
     def start(self):
@@ -1173,8 +1174,22 @@ class TelegramAssistant(AgentCore):
         user = await self.db.users.find_one({"id": link["user_id"]}, {"_id": 0, "password_hash": 0})
         if not user:
             return await self.send(chat_id, "Seu ID do Telegram está vinculado a um usuário do BastiON que não existe mais. Fale com o administrador.")
+        thread = {"message_thread_id": msg["message_thread_id"]} if msg.get("is_topic_message") and msg.get("message_thread_id") else {}
+        conv = {"channel": "telegram", "id": chat_id, "thread": thread.get("message_thread_id")}
         if cmd in ("/start", "/ajuda", "/help"):
-            return await self.send(chat_id, HELP_TEXT)
+            await self.send(chat_id, HELP_TEXT, **thread)
+            if self.noc_command:
+                r = await self.noc_command(user, "/menu", conv)
+                if r:
+                    await self.send(chat_id, r["text"], **thread)
+            return
+        if self.noc_command and cmd not in ("/id", "/plantao", "/plantão", "/oncall", "/roteiros", "/roteiro", "/scripts", "/novo", "/reset", "/new"):
+            r = await self.noc_command(user, text, conv)
+            if r and r.get("ai"):
+                await self.send(chat_id, r["text"], **thread)
+                text = r["ai"]
+            elif r:
+                return await self.send(chat_id, r["text"], **thread)
         if cmd in ("/plantao", "/plantão", "/oncall") and self.oncall_text:
             return await self.send(chat_id, await self.oncall_text(user))
         if self.runbook_list and (cmd in ("/roteiros", "/roteiro", "/scripts") or not cmd):

@@ -65,6 +65,7 @@ class Monitor:
         self.send_alert = send_alert      # async (db, title, text)
         self.live: Dict[Tuple[str, int], dict] = {}
         self.prev: Dict[Tuple[str, int], Tuple[float, int, int]] = {}
+        self.errprev: Dict[Tuple[str, int], dict] = {}   # últimos contadores de erro (para a diferença de cada leitura)
         self.dev_errors: Dict[str, str] = {}
         self.last_tick: Optional[datetime] = None
         self.last_duration: float = 0
@@ -126,6 +127,7 @@ class Monitor:
             devs = {d["id"]: d async for d in self.db.devices.find({"id": {"$in": list(want)}}, {"_id": 0})}
             sem = asyncio.Semaphore(10)
             samples = []
+            err_events, oper_events = [], []
 
             async def one(dev_id: str, idxs: set):
                 dev = devs.get(dev_id)
@@ -155,11 +157,25 @@ class Monitor:
                                 in_bps, out_bps = d_in * 8 / dt, d_out * 8 / dt
                         self.prev[key] = (t, r["in_octets"], r["out_octets"])
                     old = self.live.get(key, {})
+                    # erros: diferença desde a leitura anterior (contador zerado = ignora)
+                    ep = self.errprev.get(key) or {}
+                    errd = {}
+                    for k in ("in_err", "out_err", "crc"):
+                        v = r.get(k)
+                        if isinstance(v, int) and isinstance(ep.get(k), int) and v >= ep[k]:
+                            errd[k] = v - ep[k]
+                    self.errprev[key] = {k: r.get(k) for k in ("in_err", "out_err", "crc")}
                     self.live[key] = {
                         "in_bps": in_bps if in_bps is not None else old.get("in_bps"),
                         "out_bps": out_bps if out_bps is not None else old.get("out_bps"),
                         "oper": r["oper"], "admin": r["admin"], "ts": t, "stale": False,
+                        "err": errd,
+                        "err_ts": t if any(errd.values()) else old.get("err_ts"),
                     }
+                    if any(errd.values()):
+                        err_events.append({"device_id": dev_id, "if_index": i, "ts": _now(), **{k: errd.get(k, 0) for k in ("in_err", "out_err", "crc")}})
+                    if old.get("oper") in ("up", "down") and r["oper"] in ("up", "down") and old["oper"] != r["oper"]:
+                        oper_events.append({"device_id": dev_id, "if_index": i, "ts": _now(), "from": old["oper"], "to": r["oper"]})
                     if in_bps is not None:
                         samples.append({"device_id": dev_id, "if_index": i, "ts": _now(),
                                         "in_bps": round(in_bps), "out_bps": round(out_bps)})
@@ -168,6 +184,10 @@ class Monitor:
             await asyncio.gather(*[one(d, i) for d, i in want.items()])
             if samples:
                 await self.db.if_samples.insert_many(samples)
+            if err_events:
+                await self.db.if_err_events.insert_many(err_events)
+            if oper_events:
+                await self.db.if_events.insert_many(oper_events)
             self.last_tick = _now()
         finally:
             self.last_duration = round(time.monotonic() - started, 2)

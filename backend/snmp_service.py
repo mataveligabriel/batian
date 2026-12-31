@@ -355,12 +355,21 @@ async def discover_interfaces(client) -> dict:
             "uptime": clean(sysinfo.get(SYS_UPTIME)), "interfaces": ifaces}
 
 
+IF_IN_ERR = "1.3.6.1.2.1.2.2.1.14"      # ifInErrors
+IF_OUT_ERR = "1.3.6.1.2.1.2.2.1.20"     # ifOutErrors
+IF_FCS = "1.3.6.1.2.1.10.7.2.1.3"       # dot3StatsFCSErrors (CRC), EtherLike-MIB
+
+
 async def poll_counters(client, indexes: List[int]) -> Dict[int, dict]:
-    """ifHCIn/Out + ifOperStatus dos índices pedidos."""
+    """ifHCIn/Out + ifOperStatus + contadores de erro (entrada, saída, CRC) dos índices pedidos."""
     oids = []
     for i in indexes:
         oids += [f"{IF_HC_IN}.{i}", f"{IF_HC_OUT}.{i}", f"{IF_OPER}.{i}", f"{IF_ADMIN}.{i}"]
-    vals = await client.get(oids)
+    err_oids = [f"{o}.{i}" for i in indexes for o in (IF_IN_ERR, IF_OUT_ERR, IF_FCS)]
+    try:
+        vals = await client.get(oids + err_oids)
+    except Exception:
+        vals = await client.get(oids)          # equipamento que recusa o pedido inteiro por causa dos contadores de erro
     out = {}
     for i in indexes:
         vin, vout = vals.get(f"{IF_HC_IN}.{i}"), vals.get(f"{IF_HC_OUT}.{i}")
@@ -370,6 +379,8 @@ async def poll_counters(client, indexes: List[int]) -> Dict[int, dict]:
             "out_octets": vout if isinstance(vout, int) else None,
             "oper": OPER_STATUS.get(oper, "unknown") if isinstance(oper, int) else "unknown",
             "admin": OPER_STATUS.get(admin, "unknown") if isinstance(admin, int) else "unknown",
+            **{k: (v if isinstance(v, int) and not isinstance(v, bool) else None)
+               for k, v in (("in_err", vals.get(f"{IF_IN_ERR}.{i}")), ("out_err", vals.get(f"{IF_OUT_ERR}.{i}")), ("crc", vals.get(f"{IF_FCS}.{i}")))},
         }
     return out
 

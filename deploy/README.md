@@ -2055,3 +2055,21 @@ Igual ao WinMTR: rota até o destino e, por salto, enviados, recebidos, % de per
 - VPWS, VPLS e L3VPN em Huawei, Datacom, Juniper e Cisco a partir de modelos por fabricante (**admin: "Modelos por fabricante"** — ajuste para o padrão de vocês). VC-ID reservado automaticamente na faixa (5000–5999 padrão); peer = IP cadastrado do outro PE (troque pela loopback se for diferente).
 - "Gerar e conferir" mostra a configuração de cada ponta e avisa se a VLAN já aparece na porta (último backup). "Aplicar" passa pela política de comandos, roda o "conferir antes", aplica ponta por ponta e, se uma der erro, desfaz as já aplicadas. Huawei termina com `save`, Cisco com `write memory`, Juniper com `commit and-quit`, Datacom com `commit`.
 - "Remover" roda o desfazer. Registro de tudo em cada serviço e no Histórico.
+
+## 129. Comandos de NOC (app, Telegram e Google Chat)
+
+Os mesmos comandos nos três lugares — **Comandos** (menu, abaixo de Status), o bot do Telegram (privado e grupos; `/ajuda` mostra a lista) e um app do Google Chat. Nada altera equipamento.
+
+- `/resumo` · `/turno` — passagem de turno: incidentes, clientes afetados, equipamentos sem resposta, saturação ≥ 95%, flaps de 12 h, quem mexeu e lembretes das próximas 12 h.
+- `/relatorio capacidade | higiene | sla | te` · `/saturacoes [%]` · `/quedas` · `/executivo`.
+- `/caixa <nome ou IP>` — estado, interfaces mais cheias, erros e flaps de 24 h, incidentes, comandos e último backup.
+- `/bordas [ix | transito | pni | cdn | todas]` — classe pela descrição da porta (ifAlias: IX/PTT, TRÂNSITO, PNI, CDN/Google/Netflix/Meta…) ou pelo faturamento.
+- `/crc [caixa]` e `/flaps [horas] [caixa]` — **a coleta das interfaces monitoradas passou a ler também ifInErrors, ifOutErrors e CRC (dot3StatsFCSErrors)** e a registrar cada up/down (`if_err_events` 30 dias, `if_events` 60 dias).
+- `/porque <a> <b>` — 2 h antes entre os dois: enlace dos mapas, incidentes, up/down, syslog (aviso ou pior) e comandos.
+- `/comandos [horas] [caixa | IP | login]` — TACACS (accounting), syslog de comando (CMDRECORD, CFGLOG, UI_CMDLINE…) e o que a IA do BastiON rodou. Quem não é admin vê só os próprios.
+- `/ts` + linhas `Circuito:`, `Serviço:`, `Ponta A:`, `Ponta B:`, `Relato:` — a IA confere as duas pontas (só leitura) e devolve diagnóstico e próximo passo.
+- `/lembra <quando> <o quê>` (03:00 · 15h30 · amanhã 9h · quinta às 15 · em 2h · 02/12 03:00) — também "me lembra…"; `/lembretes`, `/cancela <n>`, `/adia <n> 1h`. O lembrete toca na mesma conversa.
+- `/vigia PE01 x PE02 6h` ou `/vigia OLT01 voltar` (também "avisa quando …") — avisa quando ficar N horas sem queda/flap, ou quando voltar.
+- Pergunta livre = Assistente IA (no Google Chat e na tela Comandos, só leitura).
+- **Google Chat** (admin → Comandos → Google Chat): app HTTP no Google Cloud apontando para `https://<seu BastiON>/api/public/gchat`; o BastiON confere o token do Google (número do projeto ou URL do endpoint). Para lembretes, vigias, /ts e pergunta livre (mensagens que chegam depois) cole a chave JSON de uma conta de serviço do projeto (fica no cofre). Quem escreve precisa ter o mesmo e-mail de um usuário do BastiON.
+- Provisionamento: cada ponta tem o seletor de grupo antes do PE (filtra a lista de PEs pelo grupo/tag do equipamento).
