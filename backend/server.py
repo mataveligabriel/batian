@@ -289,6 +289,11 @@ async def startup():
     _bg_tasks.append(asyncio.create_task(_nas_loop()))
     _bg_tasks.append(asyncio.create_task(_impact_loop()))
     _bg_tasks.append(asyncio.create_task(_topo_loop()))
+    _bg_tasks.append(asyncio.create_task(_cap_loop()))
+    _bg_tasks.append(asyncio.create_task(_infra_loop()))
+    _bg_tasks.append(asyncio.create_task(_iperf_server_loop()))
+    _bg_tasks.append(asyncio.create_task(_iperf_sched_loop()))
+    _bg_tasks.append(asyncio.create_task(_mac_loop()))
     _bg_tasks.append(asyncio.create_task(_wall_loop()))
     _bg_tasks.append(asyncio.create_task(_siem_loop()))
     _bg_tasks.append(asyncio.create_task(_ti_loop()))
@@ -18720,6 +18725,904 @@ async def status_event_resolve(eid: str, body: StatusEventIn, user: dict = Depen
         if body.notify:
             await _status_send(ev, "resolved", await _status_cfg())
     return _status_pub(ev)
+
+
+# ---------- Ferramentas de NOC: capacidade/95º, infraestrutura dos POPs, iperf3, rastreio de MAC/IP, fibra e provisionamento ----------
+import nocext as nx
+
+
+async def _cfg_get(key: str, defaults: dict) -> dict:
+    d = await db.config.find_one({"key": key}, {"_id": 0}) or {}
+    return {**defaults, **{k: v for k, v in d.items() if k in defaults}}
+
+
+async def _cfg_put(key: str, data: dict):
+    await db.config.update_one({"key": key}, {"$set": {"key": key, **data}}, upsert=True)
+
+
+async def _dev_names(ids) -> Dict[str, dict]:
+    return {d["id"]: d async for d in db.devices.find({"id": {"$in": list(ids)}}, {"_id": 0, "id": 1, "name": 1, "tags": 1, "host": 1, "device_type": 1})}
+
+
+def _utc(t) -> datetime:
+    if isinstance(t, datetime):
+        return t if t.tzinfo else t.replace(tzinfo=timezone.utc)
+    return _dt(str(t))
+
+
+# ======================================================== capacidade e 95º percentil
+CAP_DEFAULTS = {"billing": [], "pon_limit": 128, "limit_pct": 80, "rolled_until": None}
+
+
+async def _cap_rollup_hours(cfg: dict):
+    now = datetime.now(timezone.utc).replace(minute=0, second=0, microsecond=0)
+    start = _utc(cfg["rolled_until"]) if cfg.get("rolled_until") else now - timedelta(days=7)
+    h = start
+    while h < now:
+        nxt = h + timedelta(hours=1)
+        acc: Dict[tuple, list] = {}
+        async for r in db.if_samples.find({"ts": {"$gte": h, "$lt": nxt}}, {"_id": 0, "device_id": 1, "if_index": 1, "in_bps": 1, "out_bps": 1}):
+            acc.setdefault((r["device_id"], r["if_index"]), []).append((r.get("in_bps"), r.get("out_bps")))
+        ops = []
+        for (dev, ifi), v in acc.items():
+            ins = [a for a, _ in v if a is not None]; outs = [b for _, b in v if b is not None]
+            if not ins:
+                continue
+            ops.append(UpdateOne({"device_id": dev, "if_index": ifi, "h": h}, {"$set": {
+                "device_id": dev, "if_index": ifi, "h": h, "n": len(v), "in_avg": sum(ins) / len(ins), "out_avg": sum(outs) / max(1, len(outs)),
+                "in_max": max(ins), "out_max": max(outs or [0]), "in_p95": nx.pct(ins, 0.95), "out_p95": nx.pct(outs, 0.95)}}, upsert=True))
+        if ops:
+            await db.if_hourly.bulk_write(ops, ordered=False)
+        # assinantes dos BNGs: pico e média da hora (o bng_samples só guarda 8 dias)
+        async for r in db.bng_samples.aggregate([{"$match": {"at": {"$gte": h, "$lt": nxt}}},
+                                                 {"$group": {"_id": "$bng_id", "max": {"$max": "$total"}, "avg": {"$avg": "$total"}}}]):
+            await db.bng_hourly.update_one({"bng_id": r["_id"], "h": h}, {"$set": {"bng_id": r["_id"], "h": h, "max": r["max"], "avg": r["avg"]}}, upsert=True)
+        h = nxt
+        await db.config.update_one({"key": "capacity"}, {"$set": {"key": "capacity", "rolled_until": h.isoformat()}}, upsert=True)
+
+
+async def _cap_billing_5min(cfg: dict):
+    if not cfg["billing"]:
+        return
+    now = datetime.now(timezone.utc)
+    end = now.replace(second=0, microsecond=0) - timedelta(minutes=now.minute % 5)
+    for b in cfg["billing"]:
+        last = await db.if_5min.find_one({"device_id": b["device_id"], "if_index": int(b["if_index"])}, {"_id": 0, "t": 1}, sort=[("t", -1)])
+        t = _utc(last["t"]) + timedelta(minutes=5) if last else end - timedelta(days=7)
+        ops = []
+        rows = await db.if_samples.find({"device_id": b["device_id"], "if_index": int(b["if_index"]), "ts": {"$gte": t, "$lt": end}},
+                                        {"_id": 0, "ts": 1, "in_bps": 1, "out_bps": 1}).to_list(200000)
+        buck: Dict[int, list] = {}
+        for r in rows:
+            k = int(_utc(r["ts"]).timestamp()) // 300 * 300
+            buck.setdefault(k, []).append((r.get("in_bps"), r.get("out_bps")))
+        for k, v in buck.items():
+            ins = [a for a, _ in v if a is not None]; outs = [x for _, x in v if x is not None]
+            if ins:
+                tt = datetime.fromtimestamp(k, timezone.utc)
+                ops.append(UpdateOne({"device_id": b["device_id"], "if_index": int(b["if_index"]), "t": tt},
+                                     {"$set": {"in": sum(ins) / len(ins), "out": sum(outs) / max(1, len(outs))}}, upsert=True))
+        if ops:
+            await db.if_5min.bulk_write(ops, ordered=False)
+
+
+async def _cap_loop():
+    await asyncio.sleep(120)
+    try:
+        await db.if_hourly.create_index([("device_id", 1), ("if_index", 1), ("h", 1)], unique=True)
+        await db.if_hourly.create_index("h", expireAfterSeconds=400 * 86400)
+        await db.if_5min.create_index([("device_id", 1), ("if_index", 1), ("t", 1)], unique=True)
+        await db.if_5min.create_index("t", expireAfterSeconds=400 * 86400)
+        await db.bng_hourly.create_index([("bng_id", 1), ("h", 1)], unique=True)
+        await db.bng_hourly.create_index("h", expireAfterSeconds=800 * 86400)
+    except Exception:
+        pass
+    while True:
+        try:
+            cfg = await _cfg_get("capacity", CAP_DEFAULTS)
+            await _cap_rollup_hours(cfg)
+            await _cap_billing_5min(cfg)
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            logger.warning(f"capacidade: {e}")
+        await asyncio.sleep(300)
+
+
+@api.get("/capacity/links")
+async def cap_links(days: int = 60, user: dict = Depends(get_current_user)):
+    _no_viewer(user)
+    cfg = await _cfg_get("capacity", CAP_DEFAULTS)
+    since = datetime.now(timezone.utc) - timedelta(days=max(14, min(days, 400)))
+    mine = set(await _my_device_ids(user)) if user.get("role") != "admin" else None
+    daily: Dict[tuple, Dict[int, float]] = {}
+    async for r in db.if_hourly.find({"h": {"$gte": since}}, {"_id": 0, "device_id": 1, "if_index": 1, "h": 1, "in_p95": 1, "out_p95": 1}):
+        if mine is not None and r["device_id"] not in mine:
+            continue
+        d = int(_utc(r["h"]).timestamp() // 86400)
+        v = max(r.get("in_p95") or 0, r.get("out_p95") or 0)
+        k = (r["device_id"], r["if_index"])
+        daily.setdefault(k, {})
+        daily[k][d] = max(daily[k].get(d, 0), v)
+    devs = await _dev_names({k[0] for k in daily})
+    caches = {c["device_id"]: {i.get("index"): i for i in c.get("interfaces", [])}
+              async for c in db.device_ifaces.find({"device_id": {"$in": list(devs)}}, {"_id": 0, "device_id": 1, "interfaces": 1})}
+    out = []
+    for (dev, ifi), dd in daily.items():
+        iface = (caches.get(dev) or {}).get(ifi) or {}
+        cap = (iface.get("speed_mbps") or 0) * 1e6 or None
+        series = sorted(dd.items())
+        f = nx.forecast([(float(x), y) for x, y in series], cap, cfg["limit_pct"])
+        out.append({"device_id": dev, "device": (devs.get(dev) or {}).get("name", dev), "if_index": ifi, "if_name": iface.get("name") or f"ifIndex {ifi}",
+                    "alias": iface.get("alias", ""), "capacity_bps": cap, "days": len(series), **f,
+                    "spark": [round(y) for _, y in series[-60:]]})
+    out.sort(key=lambda x: (x["days_to_limit"] is None, x["days_to_limit"] if x["days_to_limit"] is not None else 0, -(x["use_pct"] or 0)))
+    return {"limit_pct": cfg["limit_pct"], "links": out}
+
+
+@api.get("/capacity/pons")
+async def cap_pons(user: dict = Depends(get_current_user)):
+    _no_viewer(user)
+    cfg = await _cfg_get("capacity", CAP_DEFAULTS)
+    lim = int(cfg["pon_limit"] or 128)
+    rows = await db.gpon_pons.find({}, {"_id": 0, "olt_name": 1, "pon_name": 1, "total": 1, "online": 1, "offline": 1}).to_list(20000)
+    rows = [{**r, "pct": round(100.0 * (r.get("total") or 0) / lim, 1)} for r in rows if r.get("total")]
+    rows.sort(key=lambda r: -(r.get("total") or 0))
+    return {"limit": lim, "pons": rows[:300], "over80": sum(1 for r in rows if r["pct"] >= 80), "count": len(rows)}
+
+
+@api.get("/capacity/bng")
+async def cap_bng(days: int = 180, user: dict = Depends(get_current_user)):
+    _no_viewer(user)
+    since = datetime.now(timezone.utc) - timedelta(days=max(14, min(days, 800)))
+    per: Dict[str, Dict[int, float]] = {}
+    async for r in db.bng_hourly.find({"h": {"$gte": since}}, {"_id": 0}):
+        d = int(_utc(r["h"]).timestamp() // 86400)
+        per.setdefault(r["bng_id"], {})
+        per[r["bng_id"]][d] = max(per[r["bng_id"]].get(d, 0), r.get("max") or 0)
+    names = await _dev_names(per)
+    out = []
+    for bid, dd in per.items():
+        s = sorted(dd.items())
+        f = nx.forecast([(float(x), y) for x, y in s], None)
+        out.append({"bng_id": bid, "name": (names.get(bid) or {}).get("name", bid), "peak7": f["peak7"], "growth_month": f["growth_month"],
+                    "days": len(s), "spark": [round(y) for _, y in s[-90:]]})
+    return {"bngs": sorted(out, key=lambda x: x["name"])}
+
+
+class CapBillingIn(BaseModel):
+    billing: List[Dict[str, Any]] = []
+    pon_limit: int = 128
+    limit_pct: int = 80
+
+
+@api.get("/capacity/config")
+async def cap_cfg_get(user: dict = Depends(get_current_user)):
+    _no_viewer(user)
+    cfg = await _cfg_get("capacity", CAP_DEFAULTS)
+    return {k: v for k, v in cfg.items() if k != "rolled_until"}
+
+
+@api.put("/capacity/config")
+async def cap_cfg_put(body: CapBillingIn, user: dict = Depends(require_admin)):
+    bills = []
+    for b in body.billing[:100]:
+        if b.get("device_id") and str(b.get("if_index", "")).isdigit():
+            bills.append({"id": b.get("id") or uuid.uuid4().hex[:8], "device_id": b["device_id"], "if_index": int(b["if_index"]),
+                          "name": str(b.get("name") or "")[:80], "commit_mbps": float(b.get("commit_mbps") or 0),
+                          "kind": "cliente" if b.get("kind") == "cliente" else "transito", "mode": "sep" if b.get("mode") == "sep" else "max"})
+    await _cfg_put("capacity", {"billing": bills, "pon_limit": max(16, min(body.pon_limit, 1024)), "limit_pct": max(30, min(body.limit_pct, 100))})
+    return await cap_cfg_get(user)
+
+
+@api.get("/capacity/billing")
+async def cap_billing(month: str = "", user: dict = Depends(get_current_user)):
+    _no_viewer(user)
+    cfg = await _cfg_get("capacity", CAP_DEFAULTS)
+    now = datetime.now(timezone.utc)
+    m = re.match(r"^(\d{4})-(\d{2})$", month or "")
+    y, mo = (int(m.group(1)), int(m.group(2))) if m else (now.year, now.month)
+    start = datetime(y, mo, 1, tzinfo=timezone.utc)
+    end = datetime(y + (mo == 12), mo % 12 + 1, 1, tzinfo=timezone.utc)
+    devs = await _dev_names({b["device_id"] for b in cfg["billing"]})
+    out = []
+    for b in cfg["billing"]:
+        rows = await db.if_5min.find({"device_id": b["device_id"], "if_index": b["if_index"], "t": {"$gte": start, "$lt": end}},
+                                     {"_id": 0, "in": 1, "out": 1}).to_list(20000)
+        r = nx.billing_p95([(x.get("in"), x.get("out")) for x in rows], b.get("mode", "max"))
+        expected = int(((min(end, now) - start).total_seconds()) // 300) if start < now else 0
+        commit = (b.get("commit_mbps") or 0) * 1e6
+        out.append({**b, "device": (devs.get(b["device_id"]) or {}).get("name", ""), **r, "coverage_pct": round(100.0 * r["n"] / expected, 1) if expected else 0,
+                    "excess_bps": max(0, (r["billed"] or 0) - commit) if commit else None})
+    return {"month": f"{y}-{mo:02d}", "items": out}
+
+
+# ======================================================== infraestrutura dos POPs
+INFRA_DEFAULTS = {"devices": [], "min_minutes": 15}
+_infra_open: Dict[str, set] = {}
+
+
+async def _infra_poll(entry: dict, cfg: dict, keep: bool):
+    dev = await db.devices.find_one({"id": entry["device_id"]}, {"_id": 0})
+    if not dev:
+        return
+    now = datetime.now(timezone.utc)
+    st = {"device_id": dev["id"], "name": dev["name"], "pop": (dev.get("tags") or [""])[0], "at": now.isoformat(), "error": None}
+    alerts: Dict[str, str] = {}
+    try:
+        cli = await _snmp_client(dev)
+        oids = list(nx.UPS_OIDS.values()) if entry.get("ups") else []
+        sens = [s for s in entry.get("sensors") or [] if re.fullmatch(r"\.?[0-9]+(\.[0-9]+)+", str(s.get("oid") or ""))]
+        vals = await asyncio.wait_for(cli.get(oids + [s["oid"].lstrip(".") for s in sens]), 30) if (oids or sens) else {}
+        if entry.get("ups"):
+            st["ups"] = nx.parse_ups(vals)
+            alerts.update({f"ups:{k}": v for k, v in nx.ups_alerts(st["ups"], cfg["min_minutes"]).items()})
+        st["sensors"] = []
+        for s in sens:
+            r = nx.eval_sensor(s, vals.get(s["oid"].lstrip(".")))
+            st["sensors"].append({"name": s.get("name") or s["oid"], "unit": s.get("unit", ""), **r})
+            if r["state"] in ("alto", "baixo", "alarme"):
+                alerts[f"s:{s.get('name') or s['oid']}"] = f"{s.get('name')}: {r['value']}{s.get('unit', '')} ({r['state']})"
+    except Exception as e:
+        st["error"] = f"{type(e).__name__}: {str(e)[:150]}" if str(e) else "SNMP sem resposta"
+    await db.infra_state.update_one({"device_id": dev["id"]}, {"$set": st}, upsert=True)
+    if keep and not st["error"]:
+        u = st.get("ups") or {}
+        await db.infra_samples.insert_one({"device_id": dev["id"], "t": now, "minutes_left": u.get("minutes_left"), "load_pct": u.get("load_pct"),
+                                           "input_v": u.get("input_v"), "battery_v": u.get("battery_v"), "on_battery": u.get("on_battery"),
+                                           "sensors": {s["name"]: s["value"] for s in st.get("sensors") or []}})
+    if st["error"]:
+        return
+    prev = _infra_open.get(dev["id"], set())
+    for k, text in alerts.items():
+        if k not in prev:
+            await inc_center.ingest("bastion", {"key": f"infra:{dev['id']}:{k}", "status": "problem", "device_id": dev["id"], "host_name": dev["name"],
+                                                "severity": "critical" if k in ("ups:autonomy", "ups:battery") else "high",
+                                                "title": f"POP {st['pop'] or dev['name']}: {text}"})
+    for k in prev - set(alerts):
+        await inc_center.ingest("bastion", {"key": f"infra:{dev['id']}:{k}", "status": "ok", "severity": "high", "title": ""})
+    _infra_open[dev["id"]] = set(alerts)
+
+
+async def _infra_loop():
+    await asyncio.sleep(75)
+    try:
+        await db.infra_samples.create_index([("device_id", 1), ("t", -1)])
+        await db.infra_samples.create_index("t", expireAfterSeconds=60 * 86400)
+    except Exception:
+        pass
+    async for inc in db.incidents.find({"status": {"$in": ["open", "ack"]}, "key": {"$regex": "^infra:"}}, {"_id": 0, "key": 1}):
+        _, did, k = inc["key"].split(":", 2)
+        _infra_open.setdefault(did, set()).add(k)
+    n = 0
+    while True:
+        try:
+            cfg = await _cfg_get("infra", INFRA_DEFAULTS)
+            await asyncio.gather(*[_infra_poll(e, cfg, n % 5 == 0) for e in cfg["devices"]], return_exceptions=True)
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            logger.warning(f"infra POPs: {e}")
+        n += 1
+        await asyncio.sleep(60)
+
+
+@api.get("/infra")
+async def infra_list(user: dict = Depends(get_current_user)):
+    _no_viewer(user)
+    cfg = await _cfg_get("infra", INFRA_DEFAULTS)
+    ids = [e["device_id"] for e in cfg["devices"]]
+    rows = await db.infra_state.find({"device_id": {"$in": ids}}, {"_id": 0}).to_list(500)
+    return {"items": sorted(rows, key=lambda r: (r.get("pop") or "", r.get("name") or ""))}
+
+
+@api.get("/infra/config")
+async def infra_cfg_get(user: dict = Depends(get_current_user)):
+    _no_viewer(user)
+    return await _cfg_get("infra", INFRA_DEFAULTS)
+
+
+@api.put("/infra/config")
+async def infra_cfg_put(body: Dict[str, Any], user: dict = Depends(require_admin)):
+    devs = []
+    for e in (body.get("devices") or [])[:300]:
+        if not e.get("device_id"):
+            continue
+        sens = [{"name": str(s.get("name") or "")[:40], "oid": str(s.get("oid") or "").strip(), "unit": str(s.get("unit") or "")[:8],
+                 "scale": float(s.get("scale") or 1), "min": s.get("min") if s.get("min") not in ("", None) else None,
+                 "max": s.get("max") if s.get("max") not in ("", None) else None,
+                 "alarm_value": s.get("alarm_value") if s.get("alarm_value") not in ("", None) else None}
+                for s in (e.get("sensors") or [])[:30] if re.fullmatch(r"\.?[0-9]+(\.[0-9]+)+", str(s.get("oid") or "").strip())]
+        devs.append({"device_id": e["device_id"], "ups": bool(e.get("ups")), "sensors": sens})
+    await _cfg_put("infra", {"devices": devs, "min_minutes": max(1, min(int(body.get("min_minutes") or 15), 240))})
+    return await _cfg_get("infra", INFRA_DEFAULTS)
+
+
+@api.get("/infra/{device_id}/history")
+async def infra_history(device_id: str, hours: int = 48, user: dict = Depends(get_current_user)):
+    _no_viewer(user)
+    since = datetime.now(timezone.utc) - timedelta(hours=max(1, min(hours, 1440)))
+    rows = await db.infra_samples.find({"device_id": device_id, "t": {"$gte": since}}, {"_id": 0, "device_id": 0}).sort("t", 1).to_list(20000)
+    return [{**r, "t": _utc(r["t"]).isoformat()} for r in rows]
+
+
+# ======================================================== iperf3 (banda entre pontos)
+IPERF_DEFAULTS = {"server": False, "port": 5201, "tests": []}
+_iperf_srv: Dict[str, Any] = {"proc": None}
+
+
+async def _iperf_server_loop():
+    await asyncio.sleep(20)
+    while True:
+        try:
+            cfg = await _cfg_get("iperf", IPERF_DEFAULTS)
+            p = _iperf_srv.get("proc")
+            if cfg["server"] and (not p or p.returncode is not None):
+                _iperf_srv["proc"] = await asyncio.create_subprocess_exec("iperf3", "-s", "-p", str(int(cfg["port"])), stdout=asyncio.subprocess.DEVNULL,
+                                                                          stderr=asyncio.subprocess.DEVNULL)
+            elif not cfg["server"] and p and p.returncode is None:
+                p.kill()
+                _iperf_srv["proc"] = None
+        except FileNotFoundError:
+            pass
+        except Exception as e:
+            logger.warning(f"iperf3 servidor: {e}")
+        await asyncio.sleep(20)
+
+
+async def _iperf_exec(user: Optional[dict], body: dict) -> dict:
+    """Roda o teste: origem = BastiON ou jump (SSH). Se o destino é um jump, sobe nele um servidor iperf3 de uma vez só."""
+    src = body.get("source") or "local"
+    dst = body.get("target_kind") or "ip"
+    port = int(body.get("port") or 5201)
+    target = (body.get("target") or "").strip()
+    started = datetime.now(timezone.utc).isoformat()
+
+    async def agent_conn(aid):
+        a = await (_get_agent_for(user, aid) if user else db.agents.find_one({"id": aid}, {"_id": 0}))
+        if not a:
+            raise RuntimeError("jump não encontrado")
+        chain = await _agent_chain(a["id"])
+        priv, _, _ = await _get_ssh_key()
+        hops = [_agent_hop(x, priv) for x in chain]
+        hops[-1].shared = False
+        w = SSHClientWrapper(hops)
+        await w.connect()
+        return a, w
+    dw = None
+    try:
+        if dst.startswith("agent:"):
+            a, dw = await agent_conn(dst.split(":", 1)[1])
+            target = target or a.get("host", "")
+            r = await dw.conn.run(f"command -v iperf3 >/dev/null || {{ echo 'ERRO: iperf3 não instalado no jump {a['name']} (apt install iperf3)'; exit 127; }}; "
+                                  f"iperf3 -s -1 -D -p {port} && sleep 0.5 && echo ok", check=False)
+            if "ok" not in str(r.stdout):
+                raise RuntimeError(str(r.stdout).strip()[-200:] or "não consegui subir o servidor iperf3 no jump")
+        elif dst == "bastion":
+            target = target or (os.environ.get("BASTION_DOMAIN") or "")
+        args = nx.iperf_args(target, port, body.get("seconds") or 10, bool(body.get("reverse")), bool(body.get("udp")),
+                             int(body.get("bandwidth_mbps") or 0), int(body.get("streams") or 1))
+        if src.startswith("agent:"):
+            a, sw = await agent_conn(src.split(":", 1)[1])
+            try:
+                r = await asyncio.wait_for(sw.conn.run("command -v iperf3 >/dev/null || { echo '{\"error\": \"iperf3 não instalado no jump (apt install iperf3)\"}'; exit 0; }; "
+                                                       + " ".join(shlex.quote(x) for x in args), check=False), 180)
+                text = str(r.stdout)
+            finally:
+                await sw.close()
+            src_label = f"jump {a['name']}"
+        else:
+            p = await asyncio.create_subprocess_exec(*args, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT)
+            out, _ = await asyncio.wait_for(p.communicate(), 180)
+            text = out.decode("utf-8", "replace")
+            src_label = "BastiON"
+        res = nx.parse_iperf(text)
+    except FileNotFoundError:
+        res, src_label = {"error": "o iperf3 não está instalado no servidor do BastiON (rode o update.sh)"}, "BastiON"
+    except Exception as e:
+        res, src_label = {"error": str(e)[:300] or type(e).__name__}, src
+    finally:
+        if dw:
+            try:
+                await dw.close()
+            except Exception:
+                pass
+    return {"id": uuid.uuid4().hex[:10], "at": started, "source": src, "source_label": src_label, "target": target, "target_kind": dst,
+            "opts": {k: body.get(k) for k in ("port", "seconds", "reverse", "udp", "bandwidth_mbps", "streams")}, "test_id": body.get("test_id"),
+            "by": (user or {}).get("email", "agendado"), **res}
+
+
+@api.post("/iperf/run")
+async def iperf_run(body: Dict[str, Any], user: dict = Depends(get_current_user)):
+    _no_viewer(user)
+    r = await _iperf_exec(user, body)
+    await db.iperf_runs.insert_one(dict(r))
+    r.pop("_id", None)
+    return r
+
+
+@api.get("/iperf/runs")
+async def iperf_runs(test_id: str = "", user: dict = Depends(get_current_user)):
+    _no_viewer(user)
+    q = {"test_id": test_id} if test_id else {}
+    return await db.iperf_runs.find(q, {"_id": 0}).sort("at", -1).to_list(200)
+
+
+@api.get("/iperf/config")
+async def iperf_cfg_get(user: dict = Depends(get_current_user)):
+    _no_viewer(user)
+    cfg = await _cfg_get("iperf", IPERF_DEFAULTS)
+    p = _iperf_srv.get("proc")
+    return {**cfg, "server_running": bool(p and p.returncode is None)}
+
+
+@api.put("/iperf/config")
+async def iperf_cfg_put(body: Dict[str, Any], user: dict = Depends(require_admin)):
+    tests = []
+    for t in (body.get("tests") or [])[:50]:
+        if not (t.get("name") and (t.get("target") or str(t.get("target_kind", "")).startswith("agent:"))):
+            continue
+        tests.append({"id": t.get("id") or uuid.uuid4().hex[:8], "name": str(t["name"])[:60], "source": t.get("source") or "local",
+                      "target_kind": t.get("target_kind") or "ip", "target": str(t.get("target") or "")[:120], "port": int(t.get("port") or 5201),
+                      "seconds": max(1, min(int(t.get("seconds") or 10), 60)), "reverse": bool(t.get("reverse")), "udp": bool(t.get("udp")),
+                      "bandwidth_mbps": int(t.get("bandwidth_mbps") or 0), "streams": max(1, min(int(t.get("streams") or 1), 16)),
+                      "every_h": max(0, min(int(t.get("every_h") or 0), 168)), "min_mbps": float(t.get("min_mbps") or 0),
+                      "last_at": t.get("last_at")})
+    await _cfg_put("iperf", {"server": bool(body.get("server")), "port": max(1024, min(int(body.get("port") or 5201), 65535)), "tests": tests})
+    return await iperf_cfg_get(user)
+
+
+async def _iperf_sched_loop():
+    await asyncio.sleep(150)
+    while True:
+        try:
+            cfg = await _cfg_get("iperf", IPERF_DEFAULTS)
+            now = datetime.now(timezone.utc)
+            changed = False
+            for t in cfg["tests"]:
+                if not t.get("every_h") or (t.get("last_at") and now - _dt(t["last_at"]) < timedelta(hours=t["every_h"])):
+                    continue
+                r = await _iperf_exec(None, {**t, "test_id": t["id"]})
+                await db.iperf_runs.insert_one(dict(r))
+                t["last_at"] = now.isoformat()
+                changed = True
+                bad = r.get("error") or (t.get("min_mbps") and (r.get("mbps") or 0) < t["min_mbps"])
+                key = f"iperf:{t['id']}"
+                if bad:
+                    await inc_center.ingest("bastion", {"key": key, "status": "problem", "severity": "medium",
+                                                        "title": f"Teste de banda {t['name']}: " + (r.get("error") or f"{r.get('mbps')} Mbps (mínimo {t['min_mbps']:g})")})
+                else:
+                    await inc_center.ingest("bastion", {"key": key, "status": "ok", "severity": "medium", "title": ""})
+            if changed:
+                await db.config.update_one({"key": "iperf"}, {"$set": {"tests": cfg["tests"]}})
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            logger.warning(f"iperf agendado: {e}")
+        await asyncio.sleep(120)
+
+
+# ======================================================== rastreio de MAC / IP
+MAC_DEFAULTS = {"devices": [], "interval_min": 15, "last_at": None}
+
+
+async def _mac_poll_one(dev: dict, now: datetime) -> dict:
+    cli = await _snmp_client(dev)
+
+    async def walk(o, t=90):
+        try:
+            return await asyncio.wait_for(cli.walk(o), t)
+        except Exception:
+            return {}
+    ifn = await walk(nx.IFNAME, 60)
+    fq = await walk(nx.FDB_Q)
+    fd = {} if fq else await walk(nx.FDB_D)
+    bp = await walk(nx.BASEPORT, 60) if (fq or fd) else {}
+    arp = await walk(nx.ARP)
+    fdb = nx.parse_fdb(fq, fd, bp, ifn)
+    arps = nx.parse_arp(arp, ifn)
+    per_port: Dict[int, int] = {}
+    for r in fdb:
+        per_port[r["if_index"]] = per_port.get(r["if_index"], 0) + 1
+    iso = now.isoformat()
+    ops = []
+    for r in fdb:
+        ops.append(UpdateOne({"mac": r["mac"], "device_id": dev["id"], "if_index": r["if_index"], "vlan": r["vlan"]},
+                             {"$set": {"if_name": r["if_name"], "last": iso, "last_dt": now, "port_macs": per_port[r["if_index"]]},
+                              "$setOnInsert": {"first": iso}}, upsert=True))
+    if ops:
+        for i in range(0, len(ops), 2000):
+            await db.mac_seen.bulk_write(ops[i:i + 2000], ordered=False)
+    ops = [UpdateOne({"ip": a["ip"], "mac": a["mac"], "device_id": dev["id"]},
+                     {"$set": {"if_name": a["if_name"], "last": iso, "last_dt": now}, "$setOnInsert": {"first": iso}}, upsert=True) for a in arps]
+    if ops:
+        for i in range(0, len(ops), 2000):
+            await db.arp_seen.bulk_write(ops[i:i + 2000], ordered=False)
+    # MAC que mudou de porta de acesso neste equipamento (cabo trocado, loop, clonagem)
+    moves = 0
+    for r in fdb:
+        if per_port[r["if_index"]] > 2:
+            continue
+        prev = await db.mac_seen.find_one({"mac": r["mac"], "device_id": dev["id"], "if_index": {"$ne": r["if_index"]}, "port_macs": {"$lte": 2},
+                                           "last_dt": {"$gte": now - timedelta(hours=2), "$lt": now}}, {"_id": 0, "if_name": 1})
+        if prev:
+            moves += 1
+            await db.mac_moves.insert_one({"t": now, "mac": r["mac"], "device_id": dev["id"], "device": dev["name"], "from": prev["if_name"],
+                                           "to": r["if_name"], "vlan": r["vlan"]})
+    return {"device_id": dev["id"], "name": dev["name"], "fdb": len(fdb), "arp": len(arps), "moves": moves,
+            "dups": nx.duplicates(arps), "at": iso, "error": None if (fdb or arps or ifn) else "SNMP sem resposta (ou sem tabela)"}
+
+
+async def _mac_loop():
+    await asyncio.sleep(180)
+    try:
+        await db.mac_seen.create_index([("mac", 1), ("device_id", 1), ("if_index", 1), ("vlan", 1)], unique=True)
+        await db.mac_seen.create_index("last_dt", expireAfterSeconds=90 * 86400)
+        await db.arp_seen.create_index([("ip", 1), ("mac", 1), ("device_id", 1)], unique=True)
+        await db.arp_seen.create_index("mac")
+        await db.arp_seen.create_index("last_dt", expireAfterSeconds=90 * 86400)
+        await db.mac_moves.create_index("t", expireAfterSeconds=30 * 86400)
+    except Exception:
+        pass
+    while True:
+        try:
+            cfg = await _cfg_get("mac", MAC_DEFAULTS)
+            if cfg["devices"] and (not cfg["last_at"] or datetime.now(timezone.utc) - _dt(cfg["last_at"]) >= timedelta(minutes=cfg["interval_min"])):
+                await _mac_poll_all(cfg)
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            logger.warning(f"rastreio de MAC: {e}")
+        await asyncio.sleep(60)
+
+
+async def _mac_poll_all(cfg: dict):
+    now = datetime.now(timezone.utc)
+    devs = await db.devices.find({"id": {"$in": cfg["devices"]}}, {"_id": 0}).to_list(1000)
+    sem = asyncio.Semaphore(6)
+
+    async def one(d):
+        async with sem:
+            try:
+                return await _mac_poll_one(d, now)
+            except Exception as e:
+                return {"device_id": d["id"], "name": d["name"], "error": str(e)[:200], "at": now.isoformat()}
+    res = await asyncio.gather(*[one(d) for d in devs])
+    await _cfg_put("mac", {"last_at": now.isoformat(), "status": res})
+
+
+@api.get("/mac/search")
+async def mac_search(q: str, user: dict = Depends(get_current_user)):
+    _no_viewer(user)
+    q = (q or "").strip()
+    mac = nx.norm_mac(q)
+    macs, ips = set(), set()
+    if mac:
+        macs.add(mac)
+    else:
+        try:
+            ips.add(str(ipaddress.ip_address(q)))
+        except ValueError:
+            h = re.sub(r"[^0-9a-fA-F]", "", q).lower()
+            if len(h) < 4:
+                raise HTTPException(400, "digite um MAC (completo ou pelo menos 4 dígitos), ou um IP")
+            pat = ":?".join(h)
+            macs |= {r["mac"] async for r in db.mac_seen.find({"mac": {"$regex": pat}}, {"_id": 0, "mac": 1}).limit(50)}
+    arp = []
+    if ips:
+        arp = await db.arp_seen.find({"ip": {"$in": list(ips)}}, {"_id": 0, "last_dt": 0}).sort("last", -1).to_list(100)
+        macs |= {a["mac"] for a in arp}
+    if macs and not arp:
+        arp = await db.arp_seen.find({"mac": {"$in": list(macs)}}, {"_id": 0, "last_dt": 0}).sort("last", -1).to_list(100)
+    seen = await db.mac_seen.find({"mac": {"$in": list(macs)}}, {"_id": 0, "last_dt": 0}).sort("last", -1).to_list(500)
+    names = await _dev_names({s["device_id"] for s in seen} | {a["device_id"] for a in arp})
+    for s in seen + arp:
+        s["device"] = (names.get(s["device_id"]) or {}).get("name", "")
+    out = []
+    for m in sorted(macs):
+        ss = [s for s in seen if s["mac"] == m]
+        out.append({"mac": m, "where": nx.access_port(ss), "sightings": ss[:50], "ips": [a for a in arp if a["mac"] == m][:20]})
+    return {"results": out, "arp": arp}
+
+
+@api.get("/mac/overview")
+async def mac_overview(user: dict = Depends(get_current_user)):
+    _no_viewer(user)
+    cfg = await db.config.find_one({"key": "mac"}, {"_id": 0}) or {}
+    since = datetime.now(timezone.utc) - timedelta(days=2)
+    moves = await db.mac_moves.find({"t": {"$gte": since}}, {"_id": 0}).sort("t", -1).to_list(200)
+    return {"devices": cfg.get("devices") or [], "interval_min": cfg.get("interval_min", 15), "last_at": cfg.get("last_at"),
+            "status": cfg.get("status") or [], "moves": [{**m, "t": _utc(m["t"]).isoformat()} for m in moves]}
+
+
+@api.put("/mac/config")
+async def mac_cfg_put(body: Dict[str, Any], user: dict = Depends(require_admin)):
+    await _cfg_put("mac", {"devices": [str(x) for x in (body.get("devices") or [])][:500], "interval_min": max(5, min(int(body.get("interval_min") or 15), 1440))})
+    return {"ok": True}
+
+
+@api.post("/mac/poll")
+async def mac_poll_now(user: dict = Depends(get_current_user)):
+    _no_viewer(user)
+    cfg = await _cfg_get("mac", MAC_DEFAULTS)
+    if not cfg["devices"]:
+        raise HTTPException(400, "escolha os equipamentos primeiro")
+    _bg(_mac_poll_all(cfg))
+    return {"ok": True}
+
+
+# ======================================================== fibra: onde rompeu (OTDR + rota do KMZ)
+@api.get("/fiber/maps")
+async def fiber_maps(user: dict = Depends(get_current_user)):
+    _no_viewer(user)
+    maps = await db.kmz_maps.find({}, {"_id": 0, "id": 1, "name": 1, "owner_id": 1}).sort("name", 1).to_list(200)
+    return [m for m in maps if user.get("role") == "admin" or m.get("owner_id") in (None, user["id"])]
+
+
+@api.get("/fiber/maps/{map_id}/routes")
+async def fiber_routes(map_id: str, q: str = "", user: dict = Depends(get_current_user)):
+    _no_viewer(user)
+    d = await db.kmz_data.find_one({"map_id": map_id}, {"_id": 0, "blob": 1})
+    if not d:
+        raise HTTPException(404, "mapa sem conteúdo")
+    data = await asyncio.to_thread(kmzmap.unpack, bytes(d["blob"]))
+    ql = q.lower().strip()
+    lines = [{"id": l["id"], "name": l.get("name") or l["id"], "km": round(l.get("km") or 0, 3), "n": len(l.get("pts") or [])}
+             for l in data.get("lines") or [] if not ql or ql in (l.get("name") or "").lower()]
+    return {"routes": lines[:500], "total": len(data.get("lines") or [])}
+
+
+class FiberLocIn(BaseModel):
+    map_id: str
+    line_ids: List[str]
+    reverse: bool = False
+    otdr_m: float
+    slack_pct: float = 3.0
+    reserves_m: float = 0
+    incident_id: Optional[str] = None
+    note: str = ""
+
+
+def _chain_lines(lines: List[List[List[float]]]) -> List[List[float]]:
+    """Junta trechos na ordem escolhida, virando cada um para começar perto de onde o anterior terminou."""
+    out: List[List[float]] = []
+    for pts in lines:
+        if out and pts:
+            if nx.hav_m(out[-1], pts[-1]) < nx.hav_m(out[-1], pts[0]):
+                pts = pts[::-1]
+        elif len(lines) > 1 and pts:
+            nxt = lines[1]
+            if min(nx.hav_m(pts[0], nxt[0]), nx.hav_m(pts[0], nxt[-1])) < min(nx.hav_m(pts[-1], nxt[0]), nx.hav_m(pts[-1], nxt[-1])):
+                pts = pts[::-1]
+        out += pts
+    return out
+
+
+@api.post("/fiber/locate")
+async def fiber_locate(body: FiberLocIn, user: dict = Depends(get_current_user)):
+    _no_viewer(user)
+    d = await db.kmz_data.find_one({"map_id": body.map_id}, {"_id": 0, "blob": 1})
+    if not d:
+        raise HTTPException(404, "mapa sem conteúdo")
+    data = await asyncio.to_thread(kmzmap.unpack, bytes(d["blob"]))
+    by = {l["id"]: l for l in data.get("lines") or []}
+    segs = [by[i]["pts"] for i in body.line_ids if i in by]
+    if not segs:
+        raise HTTPException(400, "escolha a rota (cabo) no mapa")
+    pts = _chain_lines(segs)
+    if body.reverse:
+        pts = pts[::-1]
+    dist = nx.otdr_to_route(body.otdr_m, body.slack_pct, body.reserves_m)
+    p = nx.point_at(pts, dist)
+    rec = {"id": uuid.uuid4().hex[:10], "at": datetime.now(timezone.utc).isoformat(), "by": user.get("email", ""), "map_id": body.map_id,
+           "routes": [by[i].get("name") or i for i in body.line_ids if i in by], "otdr_m": body.otdr_m, "slack_pct": body.slack_pct,
+           "reserves_m": body.reserves_m, "ground_m": round(dist), **p, "incident_id": body.incident_id, "note": body.note[:300],
+           "start": {"lat": pts[0][1], "lon": pts[0][0]}}
+    await db.fiber_locates.insert_one(dict(rec))
+    if body.incident_id:
+        await db.incidents.update_one({"id": body.incident_id}, {"$push": {"timeline": {
+            "at": rec["at"], "by": user.get("email", ""), "type": "comment",
+            "text": f"Rompimento estimado (OTDR {body.otdr_m:g} m): https://maps.google.com/?q={p['lat']},{p['lon']}"}}})
+    step = max(1, len(pts) // 1500)
+    rec.pop("_id", None)
+    return {**rec, "path": pts[::step] + ([pts[-1]] if (len(pts) - 1) % step else [])}
+
+
+@api.get("/fiber/history")
+async def fiber_history(user: dict = Depends(get_current_user)):
+    _no_viewer(user)
+    return await db.fiber_locates.find({}, {"_id": 0}).sort("at", -1).to_list(100)
+
+
+@api.post("/fiber/history/{fid}/send")
+async def fiber_send(fid: str, body: Dict[str, Any], user: dict = Depends(get_current_user)):
+    _no_viewer(user)
+    rec = await db.fiber_locates.find_one({"id": fid}, {"_id": 0})
+    r = await db.alert_routes.find_one({"id": body.get("route_id")}, {"_id": 0}) if body.get("route_id") else None
+    if not rec or not r:
+        raise HTTPException(400, "escolha o grupo do Telegram")
+    text = "\n".join(x for x in [f"Rota: {', '.join(rec['routes'])}", f"OTDR: {rec['otdr_m']:g} m → ~{rec['ground_m']} m pelo traçado a partir da ponta",
+                                 f"📍 https://maps.google.com/?q={rec['lat']},{rec['lon']}", rec.get("note")] if x)
+    async with httpx.AsyncClient(timeout=15) as client:
+        res = await alertroutes.send(client, r, await _telegram_token(), "✂️ Provável rompimento de fibra", text)
+    return {"ok": True, "result": res}
+
+
+# ======================================================== provisionamento L2/L3
+PROV_DEFAULTS = {"templates": {}, "vc_start": 5000, "vc_end": 5999}
+
+
+def _vendor(dev: dict) -> Optional[str]:
+    return nx.VENDOR_OF.get((dev.get("device_type") or "").lower())
+
+
+async def _prov_templates() -> dict:
+    cfg = await _cfg_get("prov", PROV_DEFAULTS)
+    out = json.loads(json.dumps(nx.TEMPLATES))
+    for v, kinds in (cfg["templates"] or {}).items():
+        for k, t in (kinds or {}).items():
+            if v in out:
+                if isinstance(t, dict):
+                    out[v].setdefault(k, {}).update({kk: vv for kk, vv in t.items() if isinstance(vv, str)})
+                elif isinstance(t, str):
+                    out[v][k] = t
+    return out
+
+
+async def _prov_build(body: dict, user: dict) -> dict:
+    kind = body.get("kind")
+    if kind not in ("vpws", "vpls", "l3vpn"):
+        raise HTTPException(400, "tipo inválido")
+    eps = body.get("endpoints") or []
+    if not eps or (kind == "vpws" and len(eps) != 2):
+        raise HTTPException(400, "VPWS tem 2 pontas; VPLS 2 ou mais; L3VPN 1 ou mais")
+    cfg = await _cfg_get("prov", PROV_DEFAULTS)
+    tpls = await _prov_templates()
+    vc = body.get("vc_id")
+    if kind != "l3vpn" and not vc:
+        used = [s.get("vc_id") async for s in db.prov_services.find({"state": {"$ne": "removed"}, "vc_id": {"$ne": None}}, {"_id": 0, "vc_id": 1})]
+        vc = nx.next_free([u for u in used if u], cfg["vc_start"], cfg["vc_end"])
+        if not vc:
+            raise HTTPException(400, "acabaram os VC-IDs da faixa configurada")
+    svc = {"desc": body.get("desc") or "", "vc_id": vc, "vsi": body.get("vsi") or "", "vrf": body.get("vrf") or ""}
+    if kind == "l3vpn" and not svc["vrf"]:
+        raise HTTPException(400, "informe a VRF (vpn-instance)")
+    devs = {}
+    for e in eps:
+        devs[e["device_id"]] = await _get_device_for(user, e["device_id"])
+    latest = {b["device_id"]: b["id"] for b in await configsearch.latest_backups(db, list(devs))}
+    contents = await configsearch._load(db, list(latest.values()))
+    out = []
+    for i, e in enumerate(eps):
+        dev = devs[e["device_id"]]
+        v = _vendor(dev)
+        if not v:
+            raise HTTPException(400, f"{dev['name']}: fabricante {dev.get('device_type')} ainda sem modelo de provisionamento (Huawei, Datacom, Juniper, Cisco)")
+        others = [devs[x["device_id"]].get("host") for j, x in enumerate(eps) if j != i]
+        peers = [x for x in ([e.get("peer_ip")] if e.get("peer_ip") else others) if x]
+        try:
+            vars_ = nx.service_vars(kind, e, svc, peers)
+            if kind == "vpws" and not e.get("peer_ip"):
+                vars_["peer_ip"] = others[0] if others else ""
+            t = tpls[v]
+            apply_ = nx.render(t[kind]["apply"], vars_)
+            rollback = nx.render(t[kind]["rollback"], vars_)
+            pre = nx.render(t.get("pre") or "", vars_) if t.get("pre") else ""
+        except (ValueError, KeyError) as ex:
+            raise HTTPException(400, f"{dev['name']}: {ex}")
+        conflict = nx.vlan_in_config("\n".join(contents.get(latest.get(dev["id"]), [])), e["iface"], int(e.get("vlan") or 0)) if latest.get(dev["id"]) else None
+        out.append({**e, "device": dev["name"], "vendor": v, "apply": apply_, "rollback": rollback, "pre": pre, "mode": t.get("mode", ""),
+                    "commit": t.get("commit", ""), "save": t.get("save", ""), "vlan_conflict": conflict, "has_backup": bool(latest.get(dev["id"]))})
+    return {"kind": kind, **svc, "endpoints": out}
+
+
+def _prov_script(ep: dict, which: str) -> str:
+    lines = [ep.get("mode") or ""] + ep[which].splitlines() + [ep.get("commit") or ""]
+    end = {"huawei": "return", "cisco": "end", "datacom": "end", "juniper": ""}.get(ep["vendor"], "")
+    return "\n".join(l for l in lines + [end] + (ep.get("save") or "").splitlines() if l)
+
+
+PROV_ERR = re.compile(r"(?im)^\s*(error|%\s*(invalid|incomplete|unrecognized|ambiguous)|syntax error|unknown command|aborted|Unrecognized command|Wrong parameter)")
+
+
+async def _prov_push(user: dict, ep: dict, which: str) -> Tuple[bool, str]:
+    dev = await _get_device_for(user, ep["device_id"])
+    script = _prov_script(ep, which)
+    d = await cmd_policy(user, dev, cmdpolicy.command_lines(script), "batch")
+    if d["action"] != "allow":
+        return False, d["message"]
+    try:
+        cli = await _connect_device(dev)
+        try:
+            res = await cli.run_command(script, timeout=120)
+        finally:
+            await cli.close()
+    except Exception as e:
+        return False, f"{type(e).__name__}: {str(e)[:200]}"
+    out = (res.get("stdout") or "") + (res.get("stderr") or "")
+    await db.sessions.insert_one({"id": os.urandom(8).hex(), "user_id": user["id"], "user_email": user["email"], "device_id": dev["id"],
+                                  "device_name": dev["name"], "started_at": datetime.now(timezone.utc).isoformat(),
+                                  "ended_at": datetime.now(timezone.utc).isoformat(), "duration_seconds": 0, "kind": f"provisionamento ({which})"})
+    return (res.get("ok", True) and not PROV_ERR.search(out)), out[-6000:]
+
+
+@api.post("/prov/preview")
+async def prov_preview(body: Dict[str, Any], user: dict = Depends(get_current_user)):
+    _no_viewer(user)
+    return await _prov_build(body, user)
+
+
+@api.get("/prov/services")
+async def prov_services(user: dict = Depends(get_current_user)):
+    _no_viewer(user)
+    return await db.prov_services.find({}, {"_id": 0}).sort("created_at", -1).to_list(500)
+
+
+@api.post("/prov/services")
+async def prov_create_apply(body: Dict[str, Any], user: dict = Depends(get_current_user)):
+    """Gera de novo (com o VC-ID reservado), aplica ponta por ponta e, se uma falhar, desfaz as que já foram."""
+    _no_viewer(user)
+    plan = await _prov_build(body, user)
+    if any(e.get("vlan_conflict") for e in plan["endpoints"]) and not body.get("force"):
+        raise HTTPException(400, "a VLAN já aparece na configuração (último backup) de: " + ", ".join(e["device"] for e in plan["endpoints"] if e.get("vlan_conflict"))
+                            + " — confira ou marque 'aplicar mesmo assim'")
+    sid = uuid.uuid4().hex[:10]
+    now = datetime.now(timezone.utc).isoformat()
+    svc = {"id": sid, "created_at": now, "by": user.get("email", ""), "state": "applying", "log": [], **plan, "name": body.get("desc") or ""}
+    await db.prov_services.insert_one(dict(svc))
+    done, ok = [], True
+    for ep in plan["endpoints"]:
+        if ep.get("pre"):
+            _, before = await _prov_push(user, {**ep, "apply": ep["pre"], "mode": "", "commit": "", "save": ""}, "apply")
+            svc["log"].append({"device": ep["device"], "step": "antes", "out": before[-2000:]})
+        good, out = await _prov_push(user, ep, "apply")
+        svc["log"].append({"device": ep["device"], "step": "aplicar", "ok": good, "out": out})
+        if not good:
+            ok = False
+            break
+        done.append(ep)
+    if not ok:
+        for ep in reversed(done):
+            good, out = await _prov_push(user, ep, "rollback")
+            svc["log"].append({"device": ep["device"], "step": "desfazer", "ok": good, "out": out})
+    svc["state"] = "applied" if ok else "failed"
+    await db.prov_services.update_one({"id": sid}, {"$set": {"state": svc["state"], "log": svc["log"], "applied_at": datetime.now(timezone.utc).isoformat()}})
+    return {k: v for k, v in svc.items() if k != "_id"}
+
+
+@api.post("/prov/services/{sid}/remove")
+async def prov_remove(sid: str, user: dict = Depends(get_current_user)):
+    _no_viewer(user)
+    svc = await db.prov_services.find_one({"id": sid}, {"_id": 0})
+    if not svc:
+        raise HTTPException(404, "serviço não encontrado")
+    log, ok = list(svc.get("log") or []), True
+    for ep in svc["endpoints"]:
+        good, out = await _prov_push(user, ep, "rollback")
+        log.append({"device": ep["device"], "step": "remover", "ok": good, "out": out})
+        ok = ok and good
+    await db.prov_services.update_one({"id": sid}, {"$set": {"state": "removed" if ok else "remove_failed", "log": log}})
+    return await db.prov_services.find_one({"id": sid}, {"_id": 0})
+
+
+@api.get("/prov/config")
+async def prov_cfg_get(user: dict = Depends(get_current_user)):
+    _no_viewer(user)
+    cfg = await _cfg_get("prov", PROV_DEFAULTS)
+    return {"vc_start": cfg["vc_start"], "vc_end": cfg["vc_end"], "templates": await _prov_templates(), "defaults": nx.TEMPLATES}
+
+
+@api.put("/prov/config")
+async def prov_cfg_put(body: Dict[str, Any], user: dict = Depends(require_admin)):
+    tp = {}
+    for v, kinds in (body.get("templates") or {}).items():
+        if v in nx.TEMPLATES and isinstance(kinds, dict):
+            tp[v] = {k: t for k, t in kinds.items() if k in ("vpws", "vpls", "l3vpn", "commit", "pre", "mode", "save")}
+    s, e = int(body.get("vc_start") or 5000), int(body.get("vc_end") or 5999)
+    if not 1 <= s < e <= 4294967295:
+        raise HTTPException(400, "faixa de VC-ID inválida")
+    await _cfg_put("prov", {"templates": tp, "vc_start": s, "vc_end": e})
+    return await prov_cfg_get(user)
 
 
 # ---------- MTR contínuo (Monitoramento > MTR): estilo WinMTR, do BastiON, de uma VPN ou de um jump ----------

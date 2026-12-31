@@ -10,7 +10,7 @@ import { ChangePasswordDialog } from "@/components/ChangePasswordDialog";
 import { AccountSecurity } from "@/components/AccountSecurity";
 import {
   ChevronDown, LayoutDashboard, Server, TerminalSquare, Play, Radio, KeyRound,
-  Cctv, History, Users as UsersIcon, LogOut, Palette, Settings as SettingsIcon, Siren, ShieldCheck, Archive, ChevronsLeft, ChevronsRight, Network, Gauge, Menu, X, Waves, Globe, Telescope, FileBadge, MonitorUp, ScreenShare, Cpu, Router, Waypoints, ScrollText, Activity, BadgeCheck, Wrench, Share2, Cable, ClipboardCheck, Binary, Send, UserX, Radar, ShieldAlert, Bug, Fingerprint, FolderUp, Boxes, BookMarked, HardDrive, Route as RouteIcon, Megaphone,
+  Cctv, History, Users as UsersIcon, LogOut, Palette, Settings as SettingsIcon, Siren, ShieldCheck, Archive, ChevronsLeft, ChevronsRight, Network, Gauge, Menu, X, Waves, Globe, Telescope, FileBadge, MonitorUp, ScreenShare, Cpu, Router, Waypoints, ScrollText, Activity, BadgeCheck, Wrench, Share2, Cable, ClipboardCheck, Binary, Send, UserX, Radar, ShieldAlert, Bug, Fingerprint, FolderUp, Boxes, BookMarked, HardDrive, Route as RouteIcon, Megaphone, TrendingUp, BatteryCharging, Scissors, Workflow, ScanSearch,
   UserSearch,
 } from "lucide-react";
 import { PushToggle, InstallHint } from "@/components/PushToggle";
@@ -33,6 +33,9 @@ const MENU = [
     { to: "/disponibilidade", icon: Radar, label: "Disponibilidade", testid: "nav-avail" },
     { to: "/dwdm", icon: Waves, label: "DWDM", testid: "nav-dwdm" },
     { to: "/mtr", icon: RouteIcon, label: "MTR", testid: "nav-mtr" },
+    { to: "/banda", icon: Gauge, label: "Teste de banda (iperf3)", testid: "nav-iperf" },
+    { to: "/capacidade", icon: TrendingUp, label: "Capacidade e 95º", testid: "nav-capacity" },
+    { to: "/pops", icon: BatteryCharging, label: "Infraestrutura dos POPs", testid: "nav-infra" },
     { to: "/kmz", icon: Globe, label: "Mapas KMZ", testid: "nav-kmz" },
     { to: "/servidor", icon: Cpu, label: "Servidor do BastiON", adminOnly: true, testid: "nav-server" },
     { to: "/dashboards", icon: Gauge, label: "Dashboards", testid: "nav-dashboards" },
@@ -48,6 +51,7 @@ const MENU = [
     { to: "/acesso/ips", icon: History, label: "Registro de IPs", testid: "nav-iplog" },
     { to: "/gpon", icon: Cable, label: "OLTs e PONs (GPON)", testid: "nav-gpon" },
     { to: "/olt-script", icon: Cpu, label: "Script de OLT", testid: "nav-oltgen" },
+    { to: "/fibra", icon: Scissors, label: "Rompimento de fibra", testid: "nav-fiber" },
   ] },
   { group: "access", icon: TerminalSquare, label: "Acesso", items: [
     { to: "/devices", icon: Server, label: "Equipamentos", testid: "nav-devices" },
@@ -61,6 +65,7 @@ const MENU = [
   { group: "ops", icon: Wrench, label: "Operação", items: [
     { to: "/maint", icon: Wrench, label: "Manutenções", testid: "nav-maint" },
     { to: "/batch", icon: Play, label: "Execução em Lote", testid: "nav-batch" },
+    { to: "/provisionamento", icon: Workflow, label: "Provisionamento L2/L3", testid: "nav-prov" },
     { to: "/backups", icon: Archive, label: "Backups", testid: "nav-backups" },
     { to: "/ftp", icon: FolderUp, label: "Arquivos (FTP)", testid: "nav-ftp" },
     { to: "/nas", icon: HardDrive, label: "Servidores NAS", testid: "nav-nas" },
@@ -77,6 +82,7 @@ const MENU = [
   { group: "inventory", icon: Server, label: "Inventário", items: [
     { to: "/ipam", icon: Binary, label: "IPAM", testid: "nav-ipam" },
     { to: "/compliance", icon: ClipboardCheck, label: "Conformidade", testid: "nav-compliance" },
+    { to: "/mac", icon: ScanSearch, label: "Rastreio de MAC/IP", testid: "nav-mac" },
   ] },
   { group: "soc", icon: ShieldCheck, label: "Painel SOC", items: [
     { to: "/soc/incidents", icon: ShieldAlert, label: "Incidentes de segurança", testid: "nav-soc-incidents" },

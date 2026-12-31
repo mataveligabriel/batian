@@ -64,6 +64,12 @@ import Virt from "@/pages/Virt";
 import Nas from "@/pages/Nas";
 import Mtr from "@/pages/Mtr";
 import StatusPage from "@/pages/StatusPage";
+import Capacity from "@/pages/Capacity";
+import PopInfra from "@/pages/PopInfra";
+import Iperf from "@/pages/Iperf";
+import MacTrack from "@/pages/MacTrack";
+import FiberLocate from "@/pages/FiberLocate";
+import Provision from "@/pages/Provision";
 import Ipam from "@/pages/Ipam";
 import WebAccess from "@/pages/WebAccess";
 
@@ -121,6 +127,12 @@ function App() {
             <Route path="/dwdm" element={<Dwdm />} />
             <Route path="/mtr" element={<Mtr />} />
             <Route path="/status" element={<StatusPage />} />
+            <Route path="/capacidade" element={<Capacity />} />
+            <Route path="/pops" element={<PopInfra />} />
+            <Route path="/banda" element={<Iperf />} />
+            <Route path="/mac" element={<MacTrack />} />
+            <Route path="/fibra" element={<FiberLocate />} />
+            <Route path="/provisionamento" element={<Provision />} />
             <Route path="/kmz" element={<KmzMaps />} />
             <Route path="/servidor" element={<ProtectedRoute adminOnly><ServerHealth /></ProtectedRoute>} />
             <Route path="/gpon" element={<Gpon />} />

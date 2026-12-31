@@ -2022,3 +2022,36 @@ Igual ao WinMTR: rota até o destino e, por salto, enviados, recebidos, % de per
 - Equipamento que ficou sem caminho até as raízes por causa de outro caído vira **consequência** do incidente do outro: não avisa no Telegram, aparece embaixo do pai ("+N consequências"; "mostrar consequências" exibe todos) e entra na linha do tempo do pai (pós-mortem). Redundância respeitada: anel só conta quando os dois lados caem.
 - O aviso de "sem resposta" de equipamento abaixo das raízes espera 45 s (ajustável) para dar tempo de o de cima também ser visto caído; se nada acima cair, avisa normalmente.
 - O impacto (clientes) do pai soma as OLTs/BNGs que dependem dele.
+
+## 123. Capacidade e 95º percentil (Monitoramento → Capacidade e 95º)
+
+- **Enlaces:** o BastiON junta de hora em hora as amostras das interfaces monitoradas (mapas/dashboards) em `if_hourly` (400 dias). Pico diário = 95º de cada hora (maior entre entrada e saída); tendência linear → crescimento por mês e "enche em" (quando chega em 80% da velocidade da porta, ajustável). Previsão a partir de 14 dias de dado.
+- **PONs:** ONUs por PON contra o limite (128 por padrão).
+- **Assinantes (BNG):** pico diário e crescimento (o `bng_samples` guarda 8 dias; o `bng_hourly`, 800).
+- **95º percentil:** escolha as interfaces de trânsito/IX e de clientes dedicados (admin). Delas o BastiON guarda médias de 5 min por 400 dias (`if_5min`) e calcula o 95º do mês (maior entre entrada/saída por amostra, ou separados), compromisso, excedente e cobertura.
+
+## 124. Infraestrutura dos POPs (Monitoramento → Infraestrutura dos POPs)
+
+- Nobreak por SNMP (UPS-MIB, RFC 1628): rede/bateria, autonomia, carga, tensões, uso. Sensores por OID (retificador, temperatura, porta, gerador) com escala, mín/máx ou "alarme se =" (contato seco). Leitura a cada minuto, histórico de 60 dias.
+- Alarmes viram incidentes: na bateria, bateria ruim, autonomia abaixo de 15 min (ajustável), sensor fora do limite. Agrupado pelo primeiro grupo do equipamento (POP).
+
+## 125. Teste de banda (Monitoramento → Teste de banda)
+
+- iperf3 a partir do BastiON ou de um jump, para um IP, para o servidor iperf3 do BastiON (liga/desliga, porta 5201) ou para outro jump (o BastiON sobe nele um servidor de um teste só). TCP (retransmissões, RTT) ou UDP (perda, jitter), invertido, fluxos, limite.
+- Testes agendados (a cada N horas) abrem incidente se falharem ou ficarem abaixo do mínimo. A imagem passa a instalar `iperf3`; nos jumps: `apt install iperf3`.
+
+## 126. Rastreio de MAC/IP (Inventário → Rastreio de MAC/IP)
+
+- Lê por SNMP a tabela MAC (Q-BRIDGE com VLAN, ou BRIDGE-MIB) e a ARP dos equipamentos escolhidos, a cada 15 min; guarda 90 dias.
+- Busca por MAC (qualquer formato ou parte) ou IP: "onde mora" = porta com menos MACs aprendidos (acesso, não uplink), VLAN, primeiro/último visto e os IPs.
+- IP com mais de um MAC na última leitura e MAC que trocou de porta de acesso (48 h) — loop ou clonagem.
+
+## 127. Rompimento de fibra (Rede de Acesso → Rompimento de fibra)
+
+- Escolha o(s) trecho(s) do cabo no KMZ (na ordem, a partir da ponta do OTDR), informe a distância do OTDR, a folga do cabo (%) e as reservas técnicas (m): o BastiON anda essa distância pelo traçado e marca o ponto provável, com link do Google Maps e envio para um grupo do Telegram. Fica no histórico.
+
+## 128. Provisionamento L2/L3 (Operação → Provisionamento L2/L3)
+
+- VPWS, VPLS e L3VPN em Huawei, Datacom, Juniper e Cisco a partir de modelos por fabricante (**admin: "Modelos por fabricante"** — ajuste para o padrão de vocês). VC-ID reservado automaticamente na faixa (5000–5999 padrão); peer = IP cadastrado do outro PE (troque pela loopback se for diferente).
+- "Gerar e conferir" mostra a configuração de cada ponta e avisa se a VLAN já aparece na porta (último backup). "Aplicar" passa pela política de comandos, roda o "conferir antes", aplica ponta por ponta e, se uma der erro, desfaz as já aplicadas. Huawei termina com `save`, Cisco com `write memory`, Juniper com `commit and-quit`, Datacom com `commit`.
+- "Remover" roda o desfazer. Registro de tudo em cada serviço e no Histórico.
