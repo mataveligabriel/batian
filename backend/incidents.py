@@ -9,6 +9,7 @@ Junta num lugar só os alarmes do Zabbix, do LibreNMS, de qualquer sistema que m
 
 Incidentes são da equipe (não por usuário): todo mundo com o módulo "Incidentes" vê os mesmos.
 """
+import asyncio
 import ipaddress
 import os
 import re
@@ -164,6 +165,50 @@ class Incidents:
         self.db = db
         self.alert = alert                  # automation.send_alert(db, title, text, push_url, push_tag, buttons)
         self.dm = None                      # async (user_ids, title, text, buttons): privado no Telegram de cada dono
+        # correlação pela topologia (server.py): correlate(inc) -> incidente pai ou None; hold(inc) -> segura o aviso?
+        self.correlate: Optional[Callable[..., Awaitable]] = None
+        self.hold: Optional[Callable[..., Awaitable]] = None
+        self.hold_secs = 45
+        self._later_tasks: set = set()
+
+    async def link(self, child: dict, parent: dict, why: str = ""):
+        """Marca o incidente como consequência de outro (não avisa; aparece agrupado embaixo do pai)."""
+        now = now_iso()
+        await self.db.incidents.update_one({"id": child["id"]}, {
+            "$set": {"parent_id": parent["id"], "parent_number": parent.get("number"), "suppressed": True, "updated_at": now},
+            "$push": {"timeline": {"at": now, "by": "BastiON", "type": "correlated",
+                                   "text": f"Consequência do #{parent.get('number')} ({parent.get('device_name') or parent.get('title', '')}){' — ' + why if why else ''}"}}})
+        await self.db.incidents.update_one({"id": parent["id"]}, {
+            "$inc": {"children": 1},
+            "$push": {"timeline": {"at": now, "by": "BastiON", "type": "child",
+                                   "text": f"Consequência: #{child.get('number')} {child.get('device_name') or ''} — {child.get('title', '')}"[:300]}}})
+        child.update(parent_id=parent["id"], parent_number=parent.get("number"), suppressed=True)
+
+    async def _correlated(self, inc: dict) -> bool:
+        if not self.correlate:
+            return False
+        try:
+            r = await self.correlate(inc)
+        except Exception:
+            return False
+        if r:
+            parent, why = r if isinstance(r, tuple) else (r, "")
+            await self.link(inc, parent, why)
+            return True
+        return False
+
+    def _later(self, inc_id: str, s: dict):
+        async def run():
+            await asyncio.sleep(self.hold_secs)
+            cur = await self.db.incidents.find_one({"id": inc_id}, {"_id": 0})
+            if not cur or cur["status"] == "resolved" or cur.get("parent_id"):
+                return
+            if await self._correlated(cur):
+                return
+            await self._notify(cur, "open", s)
+        t = asyncio.ensure_future(run())
+        self._later_tasks.add(t)
+        t.add_done_callback(self._later_tasks.discard)
 
     async def settings(self) -> dict:
         doc = await self.db.config.find_one({"key": "incidents"}, {"_id": 0}) or {}
@@ -296,7 +341,18 @@ class Incidents:
             inc["timeline"].append({"at": now, "by": "BastiON", "type": "maintenance", "text": "Equipamento marcado como 'não alarmar' — sem aviso"})
         await self.db.incidents.insert_one(dict(inc))
         if not mw and not inc.get("muted"):
-            await self._notify(inc, "open", s)
+            if await self._correlated(inc):
+                return {"action": "opened", "incident": inc}
+            held = False
+            if self.hold:
+                try:
+                    held = await self.hold(inc)
+                except Exception:
+                    held = False
+            if held:            # espera uns segundos: se o equipamento de cima cair também, este vira consequência
+                self._later(inc["id"], s)
+            else:
+                await self._notify(inc, "open", s)
         return {"action": "opened", "incident": inc}
 
     async def act(self, inc_id: str, action: str, who: str, note: str = "", assignee: Optional[dict] = None,

@@ -2004,3 +2004,21 @@ Igual ao WinMTR: rota até o destino e, por salto, enviados, recebidos, % de per
 - Perda só conta depois de 5 s sem resposta (a sonda ainda no caminho não aparece como perda).
 - Copiar texto/HTML e exportar TXT/HTML no formato do WinMTR, para colar em chamado.
 - A imagem do backend passa a instalar `mtr-tiny` (rode o update.sh, que reconstrói a imagem). Módulo de permissão: `mtr`.
+
+## 121. Impacto no cliente e Status para o atendimento
+
+- Todo incidente aberto ganha **quantos clientes foram afetados** (badge "~N clientes" na lista e no detalhe), recalculado a cada minuto:
+  - queda em massa numa PON: ONUs que caíram desde o início (as que já estavam fora antes não contam);
+  - OLT fora do ar: ONUs que estavam online na última leitura;
+  - BNG: queda de sessões em relação ao normal (mediana das últimas 3 h). O BastiON também **abre incidente sozinho** quando um BNG perde ≥ 20% e ≥ 30 sessões (ajustável) e fecha quando volta a 90%;
+  - outros equipamentos (PE, switch): soma das OLTs/BNGs que dependem dele pela topologia (§122).
+- **Status (atendimento)** (menu, abaixo de Incidentes; módulo `status`): ocorrências abertas com região, clientes, causa provável, previsão e atualizações; normalizadas dos últimos 7 dias. A partir de N clientes (padrão 5) o incidente vira ocorrência sozinho; o NOC também abre na mão (manutenção, operadora).
+- Aviso no grupo do Telegram do atendimento (Ajustes da tela → grupo de Configurações → Alertas): abertura, mudança grande no número, previsão/atualização do NOC e normalização. Página interna (com login).
+- Região = primeiro grupo do equipamento (corrigível na ocorrência).
+
+## 122. Correlação de alarmes pela topologia
+
+- Grafo = enlaces dos Mapas de rede + Mapa de disponibilidade. Em **Incidentes → Correlação** (admin) escolha as **raízes** (borda/núcleo, os mais perto do BastiON).
+- Equipamento que ficou sem caminho até as raízes por causa de outro caído vira **consequência** do incidente do outro: não avisa no Telegram, aparece embaixo do pai ("+N consequências"; "mostrar consequências" exibe todos) e entra na linha do tempo do pai (pós-mortem). Redundância respeitada: anel só conta quando os dois lados caem.
+- O aviso de "sem resposta" de equipamento abaixo das raízes espera 45 s (ajustável) para dar tempo de o de cima também ser visto caído; se nada acima cair, avisa normalmente.
+- O impacto (clientes) do pai soma as OLTs/BNGs que dependem dele.

@@ -10,7 +10,7 @@ import {
   Siren, ShieldAlert, Search, Plus, Eye, CheckCircle2, RotateCcw, UserCheck, MessageSquare, TerminalSquare, ExternalLink, X, Loader2,
   Clock, Repeat, ChevronDown, ChevronRight,
 } from "lucide-react";
-import { DeviceSelect } from "@/components/TagSelect";
+import { DeviceSelect, TagSelect } from "@/components/TagSelect";
 import { useTerminal } from "@/context/TerminalContext";
 import { useAuth } from "@/context/AuthContext";
 import { OncallPanel } from "@/components/OncallPanel";
@@ -128,6 +128,9 @@ function Detail({ id, onClose, onChanged }) {
           <div className="min-w-0 flex-1">
             <div className="text-xs text-slate-500 font-mono">#{inc.number} · {srcLabel(inc)}</div>
             <div className="text-base font-semibold text-slate-100 mt-0.5 break-words">{inc.title}</div>
+            {inc.parent_id && <div className="text-xs text-slate-400 mt-1">↳ Consequência do incidente #{inc.parent_number} — não foi avisado separadamente</div>}
+            {inc.children > 0 && <div className="text-xs text-slate-400 mt-1">{inc.children} incidente(s) são consequência deste (veja a linha do tempo)</div>}
+            {inc.impact?.customers > 0 && <div className="text-xs text-red-300 mt-1">👥 ~{inc.impact.customers} cliente(s) afetado(s){inc.impact.peak > inc.impact.customers ? ` (pico ${inc.impact.peak})` : ""} — {inc.impact.detail}</div>}
           </div>
           <button onClick={onClose} className="text-slate-500 hover:text-slate-200" aria-label="Fechar" data-testid="inc-detail-close"><X className="w-5 h-5" /></button>
         </div>
@@ -176,6 +179,42 @@ function Detail({ id, onClose, onChanged }) {
   );
 }
 
+// Correlação pela topologia: raízes (de onde o BastiON enxerga a rede) e o que ficou de fora dos mapas
+function CorrDialog({ onClose }) {
+  const [d, setD] = useState(null);
+  const [devices, setDevices] = useState([]);
+  const [f, setF] = useState(null);
+  useEffect(() => {
+    api.get("/topo-correlation").then(r => { setD(r.data); setF({ roots: r.data.roots, enabled: r.data.enabled, hold_s: r.data.hold_s }); }).catch(e => toast.error(formatApiError(e)));
+    api.get("/devices").then(r => setDevices(r.data)).catch(() => {});
+  }, []);
+  const save = async () => {
+    try { const r = await api.put("/topo-correlation", { ...f, hold_s: Number(f.hold_s) || 0 }); setD(r.data); toast.success("Salvo"); }
+    catch (e) { toast.error(formatApiError(e)); }
+  };
+  return (
+    <Dialog open onOpenChange={o => !o && onClose()}>
+      <DialogContent className="bg-surface border-line text-slate-100 max-w-2xl max-h-[90vh] overflow-y-auto" data-testid="inc-corr">
+        <DialogHeader><DialogTitle>Correlação de alarmes pela topologia</DialogTitle></DialogHeader>
+        {!d || !f ? <div className="text-sm text-slate-500">Carregando…</div> : <div className="space-y-3 text-sm">
+          <p className="text-slate-400">Quando um equipamento cai e leva outros junto, só o de cima avisa; os de baixo viram "consequência" e ficam agrupados nele. O caminho sai dos enlaces dos <b>Mapas de rede</b> e do <b>Mapa de disponibilidade</b>, respeitando redundância (anel só conta quando os dois lados caem).</p>
+          <div className="text-xs text-slate-400">No grafo: {d.devices} equipamentos, {d.links} enlaces · {d.connected} ligados às raízes{d.orphans_n ? ` · ${d.orphans_n} sem caminho até as raízes` : ""}</div>
+          <div><div className="text-xs text-slate-400 mb-1">Raízes — os equipamentos mais perto do BastiON (borda, núcleo)</div>
+            <TagSelect devices={devices} selected={f.roots} onChange={ids => setF({ ...f, roots: ids })} testid="inc-corr-roots" /></div>
+          <div className="flex flex-wrap items-center gap-4">
+            <label className="flex items-center gap-2"><input type="checkbox" checked={f.enabled} onChange={e => setF({ ...f, enabled: e.target.checked })} />correlação ligada</label>
+            <label className="flex items-center gap-2 text-slate-300">segurar o aviso de "sem resposta" por
+              <Input type="number" value={f.hold_s} onChange={e => setF({ ...f, hold_s: e.target.value })} className="w-20 h-8 bg-sunken border-line" /> s</label>
+          </div>
+          <p className="text-[11px] text-slate-500">Segurar o aviso dá tempo de o equipamento de cima também ser visto caído (o ping de todos não termina no mesmo segundo). Se nada acima cair, o aviso sai normalmente depois desse tempo.</p>
+          {d.orphans_n > 0 && <details className="text-xs text-slate-400"><summary className="cursor-pointer">Equipamentos dos mapas sem caminho até as raízes ({d.orphans_n})</summary><div className="mt-1 text-slate-500">{d.orphans.join(", ")}</div></details>}
+        </div>}
+        <DialogFooter><Button onClick={save} disabled={!f} className="bg-brand hover:bg-brand-strong" data-testid="inc-corr-save">Salvar</Button></DialogFooter>
+      </DialogContent>
+    </Dialog>
+  );
+}
+
 export default function Incidents({ area = "net" }) {
   const { user } = useAuth();
   const soc = area === "soc";
@@ -194,6 +233,8 @@ export default function Incidents({ area = "net" }) {
   const [closed, setClosed] = useState({});
   const [bulkNote, setBulkNote] = useState("");
   const [bulkBusy, setBulkBusy] = useState(false);
+  const [showKids, setShowKids] = useState(() => { try { return localStorage.getItem("bastion_inc_kids") === "1"; } catch { return false; } });
+  const [corrOpen, setCorrOpen] = useState(false);
   const sel = sp.get("id");
   const tab = !soc && sp.get("tab") === "plantao" ? "plantao" : "";
   const timer = useRef(null);
@@ -219,7 +260,10 @@ export default function Incidents({ area = "net" }) {
     if (!rows) return;
     setPicked(p => { const ids = new Set(rows.map(r => r.id)); const n = new Set([...p].filter(x => ids.has(x))); return n.size === p.size ? p : n; });
   }, [rows]);
-  const groups = useMemo(() => groupIncidents(rows || [], groupBy), [rows, groupBy]);
+  const groups = useMemo(() => {
+    const all = rows || [], ids = new Set(all.map(r => r.id));
+    return groupIncidents(showKids ? all : all.filter(r => !r.parent_id || !ids.has(r.parent_id)), groupBy);
+  }, [rows, groupBy, showKids]);
   const togglePick = (ids, on) => setPicked(p => { const n = new Set(p); ids.forEach(id => (on ? n.add(id) : n.delete(id))); return n; });
   const pickedRows = (rows || []).filter(r => picked.has(r.id));
   const bulk = async (action) => {
@@ -252,6 +296,7 @@ export default function Incidents({ area = "net" }) {
                         className={`px-3 h-7 rounded ${tab === k ? "bg-brand/20 text-brand-soft" : "text-slate-400 hover:text-slate-200"}`}>{l}</button>
               ))}
             </div>
+            {tab === "" && !soc && user?.role === "admin" && <Button variant="outline" onClick={() => setCorrOpen(true)} className="border-line" data-testid="inc-corr-open">Correlação</Button>}
             {tab === "" && !soc && <Button onClick={() => setNewOpen(true)} className="bg-brand hover:bg-brand-strong text-onbrand" data-testid="inc-new"><Plus className="w-4 h-4 mr-1.5" /> Novo incidente</Button>}
           </div>
         </div>
@@ -288,6 +333,8 @@ export default function Incidents({ area = "net" }) {
           <select value={groupBy} onChange={e => setGroupBy(e.target.value)} className="h-9 rounded-md bg-sunken border border-line px-2 text-sm text-slate-200" data-testid="inc-group">
             {(soc ? GROUPS_SOC : GROUPS).map(([k, l]) => <option key={k} value={k}>{l}</option>)}
           </select>
+          {!soc && <label className="flex items-center gap-1.5 text-xs text-slate-400" title="incidentes que são consequência de outro (o equipamento de cima caiu)">
+            <input type="checkbox" checked={showKids} onChange={e => { setShowKids(e.target.checked); try { localStorage.setItem("bastion_inc_kids", e.target.checked ? "1" : "0"); } catch { /* */ } }} data-testid="inc-show-kids" />mostrar consequências</label>}
           <div className="relative flex-1 min-w-[12rem]">
             <Search className="w-3.5 h-3.5 absolute left-2.5 top-1/2 -translate-y-1/2 text-slate-500" />
             <Input value={q} onChange={e => setQ(e.target.value)} placeholder="buscar #número, título, equipamento…" className="pl-8 bg-sunken border-line h-9" data-testid="inc-search" />
@@ -334,7 +381,7 @@ export default function Incidents({ area = "net" }) {
                               <div className="flex-1 min-w-0 px-2 py-2.5 grid grid-cols-1 md:grid-cols-[4rem_1fr_11rem_7rem_6rem] gap-x-3 gap-y-0.5 items-center">
                                 <span className="text-xs font-mono text-slate-500">#{r.number}</span>
                                 <span className="min-w-0">
-                                  <span className="block text-sm text-slate-100 truncate">{r.title}</span>
+                                  <span className="block text-sm text-slate-100 truncate">{r.parent_id && <span className="mr-1.5 text-[11px] text-slate-500">↳ #{r.parent_number}</span>}{r.children > 0 && <span className="mr-1.5 rounded px-1 text-[11px] bg-slate-500/20 text-slate-300">+{r.children} consequência(s)</span>}{r.impact?.customers > 0 && r.status !== "resolved" && <span className="mr-1.5 rounded px-1 text-[11px] bg-red-500/15 text-red-300" title={r.impact.detail}>~{r.impact.customers} clientes</span>}{r.title}</span>
                                   <span className="block text-xs text-slate-500 truncate">{r.maintenance && <span className="text-amber-300">🛠 em manutenção · </span>}{r.device_name || r.host || "—"} · {srcLabel(r)}{r.count > 1 ? ` · ${r.count}×` : ""}{r.assignee ? ` · ${r.assignee.name}` : ""}</span>
                                 </span>
                                 <span className="text-xs text-slate-400">{when(r.created_at)}</span>
@@ -368,6 +415,7 @@ export default function Incidents({ area = "net" }) {
           <Detail id={sel} onClose={() => open(null)} onChanged={load} />
         </aside>
       )}
+      {corrOpen && <CorrDialog onClose={() => setCorrOpen(false)} />}
       <NewIncident open={newOpen} onClose={() => setNewOpen(false)} onCreated={(i) => { setNewOpen(false); load(); open(i.id); toast.success(`Incidente #${i.number} aberto`); }} />
     </div>
   );

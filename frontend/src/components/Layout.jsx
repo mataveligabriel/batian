@@ -10,7 +10,7 @@ import { ChangePasswordDialog } from "@/components/ChangePasswordDialog";
 import { AccountSecurity } from "@/components/AccountSecurity";
 import {
   ChevronDown, LayoutDashboard, Server, TerminalSquare, Play, Radio, KeyRound,
-  Cctv, History, Users as UsersIcon, LogOut, Palette, Settings as SettingsIcon, Siren, ShieldCheck, Archive, ChevronsLeft, ChevronsRight, Network, Gauge, Menu, X, Waves, Globe, Telescope, FileBadge, MonitorUp, ScreenShare, Cpu, Router, Waypoints, ScrollText, Activity, BadgeCheck, Wrench, Share2, Cable, ClipboardCheck, Binary, Send, UserX, Radar, ShieldAlert, Bug, Fingerprint, FolderUp, Boxes, BookMarked, HardDrive, Route as RouteIcon,
+  Cctv, History, Users as UsersIcon, LogOut, Palette, Settings as SettingsIcon, Siren, ShieldCheck, Archive, ChevronsLeft, ChevronsRight, Network, Gauge, Menu, X, Waves, Globe, Telescope, FileBadge, MonitorUp, ScreenShare, Cpu, Router, Waypoints, ScrollText, Activity, BadgeCheck, Wrench, Share2, Cable, ClipboardCheck, Binary, Send, UserX, Radar, ShieldAlert, Bug, Fingerprint, FolderUp, Boxes, BookMarked, HardDrive, Route as RouteIcon, Megaphone,
   UserSearch,
 } from "lucide-react";
 import { PushToggle, InstallHint } from "@/components/PushToggle";
@@ -26,6 +26,7 @@ import { AppearanceDialog } from "@/components/AppearanceDialog";
 const MENU = [
   { to: "/dashboard", icon: LayoutDashboard, label: "Painel NOC", testid: "nav-dashboard" },
   { to: "/incidents", icon: Siren, label: "Incidentes", testid: "nav-incidents" },
+  { to: "/status", icon: Megaphone, label: "Status (atendimento)", testid: "nav-status" },
   { group: "monitor", icon: Gauge, label: "Monitoramento", items: [
     { to: "/maps", icon: Network, label: "Mapas de rede", testid: "nav-maps" },
     { to: "/paineis", icon: LayoutDashboard, label: "Painéis de operação", testid: "nav-ops" },

@@ -63,6 +63,7 @@ import Ftp from "@/pages/Ftp";
 import Virt from "@/pages/Virt";
 import Nas from "@/pages/Nas";
 import Mtr from "@/pages/Mtr";
+import StatusPage from "@/pages/StatusPage";
 import Ipam from "@/pages/Ipam";
 import WebAccess from "@/pages/WebAccess";
 
@@ -119,6 +120,7 @@ function App() {
             <Route path="/disponibilidade" element={<Availability />} />
             <Route path="/dwdm" element={<Dwdm />} />
             <Route path="/mtr" element={<Mtr />} />
+            <Route path="/status" element={<StatusPage />} />
             <Route path="/kmz" element={<KmzMaps />} />
             <Route path="/servidor" element={<ProtectedRoute adminOnly><ServerHealth /></ProtectedRoute>} />
             <Route path="/gpon" element={<Gpon />} />

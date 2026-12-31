@@ -287,6 +287,8 @@ async def startup():
     _bg_tasks.append(asyncio.create_task(_iplog_loop()))
     _bg_tasks.append(asyncio.create_task(_dwdm_loop()))
     _bg_tasks.append(asyncio.create_task(_nas_loop()))
+    _bg_tasks.append(asyncio.create_task(_impact_loop()))
+    _bg_tasks.append(asyncio.create_task(_topo_loop()))
     _bg_tasks.append(asyncio.create_task(_wall_loop()))
     _bg_tasks.append(asyncio.create_task(_siem_loop()))
     _bg_tasks.append(asyncio.create_task(_ti_loop()))
@@ -18289,6 +18291,435 @@ async def _bng_lookup(user: dict, login: str, tag: str = "") -> dict:
             raw = f"não consegui ler os registros do AAA: {e}"
     raw = "\n\n".join(f"== {t['bng']} · {t['command']}\n{t['output']}" for t in tries) + ("\n\n== registros do AAA\n" + raw if raw else "")
     return {"configured": True, "online": False, "reasons": reasons, "raw": raw, "bngs": [d["name"] for d in devs], "errors": errors[:5]}
+
+
+# ---------- Correlação de alarmes pela topologia ----------
+# Grafo = enlaces dos Mapas de rede + Mapa de disponibilidade. Raízes = equipamentos de onde o BastiON enxerga a rede.
+# Equipamento que ficou sem caminho até as raízes por causa de outro caído vira "consequência" do incidente do outro:
+# não avisa, fica agrupado embaixo dele, e o impacto (clientes) do pai soma o que está embaixo.
+import topocorr
+
+_topo_cache: Dict[str, Any] = {"at": 0.0, "g": {}, "roots": []}
+
+
+async def _topo_cfg() -> dict:
+    d = await db.config.find_one({"key": "topo_corr"}, {"_id": 0}) or {}
+    return {"roots": d.get("roots") or [], "enabled": d.get("enabled", True), "hold_s": int(d.get("hold_s") or 45)}
+
+
+async def _topo_graph(force: bool = False):
+    if not force and time.time() - _topo_cache["at"] < 120:
+        return _topo_cache["g"], _topo_cache["roots"]
+    maps = await db.maps.find({}, {"_id": 0, "nodes": 1, "links": 1}).to_list(2000)
+    maps += await db.avail_maps.find({}, {"_id": 0, "nodes": 1, "links": 1}).to_list(2000)
+    cfg = await _topo_cfg()
+    g = topocorr.build_graph(maps)
+    _topo_cache.update(at=time.time(), g=g, roots=cfg["roots"] if cfg["enabled"] else [])
+    inc_center.hold_secs = cfg["hold_s"]
+    return g, _topo_cache["roots"]
+
+
+async def _topo_downstream(dev_id: str) -> List[str]:
+    g, roots = await _topo_graph()
+    return sorted(topocorr.downstream(g, roots, dev_id)) if roots else []
+
+
+async def _topo_down_set() -> set:
+    return {d["id"] async for d in db.devices.find({"status": "offline"}, {"_id": 0, "id": 1})}
+
+
+async def _topo_correlate(inc: dict):
+    dev = inc.get("device_id")
+    if not dev or inc.get("source") == "soc":
+        return None
+    g, roots = await _topo_graph()
+    if not roots or dev not in g:
+        return None
+    down = await _topo_down_set()
+    if (inc.get("key") or "").startswith("bastion:device:"):
+        down.add(dev)
+    causes = topocorr.classify(g, roots, down).get(dev)
+    if not causes:
+        return None
+    best = None
+    async for p in db.incidents.find({"status": {"$in": ["open", "ack"]}, "device_id": {"$in": list(causes)}, "id": {"$ne": inc["id"]},
+                                      "parent_id": {"$exists": False}}, {"_id": 0}).sort("created_at", 1):
+        if (p.get("key") or "").startswith("bastion:device:"):
+            best = p
+            break
+        best = best or p
+    if not best:
+        return None
+    names = {d["id"]: d["name"] async for d in db.devices.find({"id": {"$in": list(causes)}}, {"_id": 0, "id": 1, "name": 1})}
+    return best, "ficou sem caminho até o BastiON: caiu " + ", ".join(sorted(names.get(c, c) for c in causes))
+
+
+async def _topo_hold(inc: dict) -> bool:
+    if not (inc.get("key") or "").startswith("bastion:device:"):
+        return False
+    g, roots = await _topo_graph()
+    return bool(roots) and inc.get("device_id") in g and inc.get("device_id") not in roots
+
+
+inc_center.correlate = _topo_correlate
+inc_center.hold = _topo_hold
+
+
+async def _topo_loop():
+    """Liga depois o que chegou fora de ordem (o pai caiu depois do aviso do filho)."""
+    await asyncio.sleep(90)
+    while True:
+        try:
+            g, roots = await _topo_graph()
+            if roots:
+                async for inc in db.incidents.find({"status": {"$in": ["open", "ack"]}, "parent_id": {"$exists": False},
+                                                    "device_id": {"$nin": [None, ""]}, "source": {"$ne": "soc"}}, {"_id": 0, "timeline": 0}):
+                    if inc.get("children"):
+                        continue
+                    r = await _topo_correlate(inc)
+                    if r:
+                        await inc_center.link(inc, r[0], r[1])
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            logger.warning(f"correlação: {e}")
+        await asyncio.sleep(30)
+
+
+class TopoCfgIn(BaseModel):
+    roots: List[str] = []
+    enabled: bool = True
+    hold_s: int = 45
+
+
+@api.get("/topo-correlation")
+async def topo_cfg_get(user: dict = Depends(get_current_user)):
+    _no_viewer(user)
+    cfg = await _topo_cfg()
+    g, _ = await _topo_graph(force=True)
+    st = topocorr.stats(g, cfg["roots"])
+    ids = set(cfg["roots"]) | set(st["orphans"])
+    names = {d["id"]: d["name"] async for d in db.devices.find({"id": {"$in": list(ids)}}, {"_id": 0, "id": 1, "name": 1})}
+    return {**cfg, **{k: v for k, v in st.items() if k != "orphans"}, "orphans": [names.get(x, x) for x in st["orphans"]][:200],
+            "orphans_n": len(st["orphans"]), "root_names": [names.get(x, x) for x in cfg["roots"]]}
+
+
+@api.put("/topo-correlation")
+async def topo_cfg_put(body: TopoCfgIn, user: dict = Depends(require_admin)):
+    d = {"roots": list(dict.fromkeys(body.roots))[:50], "enabled": bool(body.enabled), "hold_s": max(0, min(int(body.hold_s), 300))}
+    await db.config.update_one({"key": "topo_corr"}, {"$set": {"key": "topo_corr", **d}}, upsert=True)
+    await _topo_graph(force=True)
+    return await topo_cfg_get(user)
+
+
+@api.get("/topo-correlation/downstream/{inc_id}")
+async def topo_downstream_get(inc_id: str, user: dict = Depends(get_current_user)):
+    _no_viewer(user)
+    inc = await db.incidents.find_one({"id": inc_id}, {"_id": 0, "device_id": 1})
+    if not inc or not inc.get("device_id"):
+        return {"devices": []}
+    ids = await _topo_downstream(inc["device_id"])
+    devs = await db.devices.find({"id": {"$in": ids}}, {"_id": 0, "id": 1, "name": 1, "status": 1}).to_list(2000)
+    return {"devices": sorted(devs, key=lambda x: x["name"])}
+
+
+# ---------- Impacto no cliente e Status para o atendimento ----------
+# Cada incidente aberto ganha "impact" (quantos assinantes caíram, de onde vem o número, região). Quando passa do mínimo,
+# vira uma ocorrência na tela Status (interna, com login) e o grupo do atendimento recebe o aviso no Telegram.
+import impact as impmod
+from zoneinfo import ZoneInfo
+
+STATUS_DEFAULTS = {"route_id": "", "min_customers": 5, "bng_drop_pct": 20, "bng_drop_min": 30, "notify_updates": True}
+_bng_drop_state: Dict[str, dict] = {}
+
+
+async def _status_cfg() -> dict:
+    d = await db.config.find_one({"key": "status_page"}, {"_id": 0}) or {}
+    return {**STATUS_DEFAULTS, **{k: v for k, v in d.items() if k in STATUS_DEFAULTS}}
+
+
+def _region_of(dev: Optional[dict]) -> str:
+    if not dev:
+        return ""
+    tags = [t for t in (dev.get("tags") or []) if t]
+    return tags[0] if tags else dev.get("name", "")
+
+
+async def _bng_baseline(bng_id: str, before: datetime) -> Optional[int]:
+    rows = await db.bng_samples.find({"bng_id": bng_id, "at": {"$lt": before, "$gte": before - timedelta(hours=3)}},
+                                     {"_id": 0, "total": 1}).sort("at", -1).to_list(36)
+    return impmod.bng_baseline([r.get("total") for r in rows])
+
+
+def _dt(iso: str) -> datetime:
+    d = datetime.fromisoformat(str(iso).replace("Z", "+00:00"))
+    return d if d.tzinfo else d.replace(tzinfo=timezone.utc)
+
+
+async def _dependents(dev_id: str) -> List[str]:
+    """Equipamentos que dependem deste (correlação pela topologia). Preenchido pela correlação de alarmes."""
+    fn = globals().get("_topo_downstream")
+    if not fn:
+        return []
+    try:
+        return await fn(dev_id)
+    except Exception:
+        return []
+
+
+async def _impact_for(inc: dict) -> dict:
+    """{customers, kind, detail, region, cause}"""
+    key = inc.get("key") or ""
+    gcfg = await _gpon_cfg()
+    acfg = await _access_cfg()
+    dev = await db.devices.find_one({"id": inc.get("device_id")}, {"_id": 0, "id": 1, "name": 1, "tags": 1, "status": 1}) if inc.get("device_id") else None
+    region = _region_of(dev)
+    if key.startswith("gpon:mass:"):
+        pon = await db.gpon_pons.find_one({"key": key[len("gpon:mass:"):]}, {"_id": 0}) or {}
+        n = impmod.gpon_pon_affected(pon) if pon.get("mass_open") else 0
+        cl = ((pon.get("mass_open") or {}).get("cause") or {}).get("label", "")
+        return {"customers": n, "kind": "pon", "detail": f"PON {pon.get('pon_name', '?')} da OLT {pon.get('olt_name', '?')}",
+                "region": " · ".join(x for x in [region, pon.get("pon_desc") or ""] if x) or pon.get("olt_name", ""),
+                "cause": impmod.cause_from_gpon(cl)}
+    if key.startswith("impact:bng:"):
+        bid = key.split(":", 2)[2]
+        st = _bng_drop_state.get(bid) or {}
+        stats = ((await db.config.find_one({"key": "bng_stats"}, {"_id": 0}) or {}).get("bngs") or {}).get(bid) or {}
+        n = impmod.bng_affected(st.get("baseline"), stats.get("total"), False)
+        return {"customers": n, "kind": "bng", "detail": f"queda de sessões no BNG {stats.get('name', '')}", "region": region, "cause": "outro"}
+    if not dev:
+        return {"customers": 0, "kind": "", "detail": "", "region": region, "cause": ""}
+    down = dev.get("status") in ("down", "offline")
+    total, parts = 0, []
+    ids = [dev["id"]] + await _dependents(dev["id"])
+    for did in ids:
+        sub_down = down if did == dev["id"] else True
+        if did in (gcfg.get("olts") or []):
+            pons = await db.gpon_pons.find({"olt_id": did}, {"_id": 0}).to_list(2000)
+            n = impmod.olt_affected(pons, sub_down)
+            if n:
+                total += n
+                parts.append(f"{n} ONUs na OLT {pons[0].get('olt_name', '') if pons else ''}".strip())
+        if did in acfg["bngs"]:
+            base = await _bng_baseline(did, _dt(inc["created_at"]))
+            stats = ((await db.config.find_one({"key": "bng_stats"}, {"_id": 0}) or {}).get("bngs") or {}).get(did) or {}
+            n = impmod.bng_affected(base, stats.get("total"), sub_down)
+            if n:
+                total += n
+                parts.append(f"{n} sessões no BNG {stats.get('name', '')}".strip())
+    return {"customers": total, "kind": "device" if len(ids) == 1 else "topology", "detail": "; ".join(parts), "region": region,
+            "cause": "equipamento" if down else ""}
+
+
+async def _status_send(ev: dict, kind: str, cfg: dict):
+    if not cfg.get("route_id"):
+        return
+    r = await db.alert_routes.find_one({"id": cfg["route_id"]}, {"_id": 0})
+    if not r:
+        return
+    start = _dt(ev["started_at"]).astimezone(ZoneInfo(os.environ.get("TZ") or "America/Sao_Paulo"))
+    end = _dt(ev["resolved_at"]) if ev.get("resolved_at") else datetime.now(timezone.utc)
+    secs = (end - _dt(ev["started_at"])).total_seconds()
+    title, text = impmod.notice({**ev, "since_local": start.strftime("%d/%m %H:%M"),
+                                 "duration": f"{int(secs // 3600)}h{int(secs % 3600 // 60):02d}" if secs >= 3600 else f"{max(1, int(secs // 60))} min",
+                                 "last_note": (ev.get("updates") or [{}])[-1].get("text", "") if ev.get("updates") else ""}, kind)
+    try:
+        async with httpx.AsyncClient(timeout=15) as client:
+            await alertroutes.send(client, r, await _telegram_token(), title, text)
+    except Exception as e:
+        logger.warning(f"status: aviso ao atendimento falhou: {e}")
+
+
+async def _bng_drop_check(cfg: dict):
+    acfg = await _access_cfg()
+    stats = (await db.config.find_one({"key": "bng_stats"}, {"_id": 0}) or {}).get("bngs") or {}
+    now = datetime.now(timezone.utc)
+    for bid in acfg["bngs"]:
+        s = stats.get(bid) or {}
+        if s.get("error") or s.get("total") is None:
+            continue
+        st = _bng_drop_state.setdefault(bid, {})
+        key = f"impact:bng:{bid}"
+        if not st.get("open"):
+            base = await _bng_baseline(bid, _dt(s["at"]) - timedelta(minutes=1))
+            if impmod.bng_drop(base, s["total"], cfg["bng_drop_pct"], cfg["bng_drop_min"]):
+                st.update(open=True, baseline=base)
+                lost = base - s["total"]
+                await inc_center.ingest("bastion", {"key": key, "status": "problem", "severity": "critical", "device_id": bid,
+                                                    "host_name": s.get("name", ""), "title": f"Queda de {impmod.fmt_n(lost)} assinantes no BNG {s.get('name', '')}",
+                                                    "description": f"O BNG tinha ~{impmod.fmt_n(base)} sessões e agora tem {impmod.fmt_n(s['total'])}."})
+        elif impmod.bng_recovered(st.get("baseline"), s["total"]):
+            st.clear()
+            await inc_center.ingest("bastion", {"key": key, "status": "ok", "severity": "critical", "title": ""})
+
+
+async def _impact_loop():
+    await asyncio.sleep(60)
+    try:
+        await db.status_events.create_index("id", unique=True)
+        await db.status_events.create_index([("state", 1), ("started_at", -1)])
+    except Exception:
+        pass
+    # quedas de BNG que estavam abertas antes de reiniciar
+    async for inc in db.incidents.find({"status": {"$in": ["open", "ack"]}, "key": {"$regex": "^impact:bng:"}}, {"_id": 0}):
+        base = await _bng_baseline(inc["key"].split(":", 2)[2], _dt(inc["created_at"]))
+        _bng_drop_state[inc["key"].split(":", 2)[2]] = {"open": True, "baseline": base}
+    while True:
+        try:
+            cfg = await _status_cfg()
+            await _bng_drop_check(cfg)
+            now = datetime.now(timezone.utc).isoformat()
+            open_ids = set()
+            async for inc in db.incidents.find({"status": {"$in": ["open", "ack"]}, "source": {"$ne": "soc"}}, {"_id": 0}):
+                open_ids.add(inc["id"])
+                imp = await _impact_for(inc)
+                old = inc.get("impact") or {}
+                if imp.get("customers") != old.get("customers") or imp.get("detail") != old.get("detail"):
+                    await db.incidents.update_one({"id": inc["id"]}, {"$set": {"impact": {**imp, "at": now, "peak": max(imp["customers"], old.get("peak") or 0)}}})
+                if inc.get("maintenance") or inc.get("muted"):
+                    continue
+                ev = await db.status_events.find_one({"incident_id": inc["id"]}, {"_id": 0})
+                if ev and ev["state"] != "open":
+                    continue                                  # o NOC já encerrou a ocorrência deste incidente
+                n = imp["customers"]
+                if not ev and n >= int(cfg["min_customers"]):
+                    ev = {"id": uuid.uuid4().hex[:12], "incident_id": inc["id"], "incident_number": inc.get("number"), "auto": True,
+                          "state": "open", "title": inc.get("title", ""), "region": imp["region"], "cause": imp.get("cause") or "outro",
+                          "customers": n, "peak": n, "detail": imp["detail"], "forecast": "", "updates": [],
+                          "started_at": inc["created_at"], "resolved_at": None, "notified_n": n}
+                    await db.status_events.insert_one(dict(ev))
+                    await _status_send(ev, "open", cfg)
+                elif ev:
+                    upd = {"customers": n, "peak": max(n, ev.get("peak") or 0), "detail": imp["detail"]}
+                    if not ev.get("cause_set") and imp.get("cause"):
+                        upd["cause"] = imp["cause"]
+                    if cfg.get("notify_updates") and impmod.changed_enough(int(ev.get("notified_n") or 0), n):
+                        upd["notified_n"] = n
+                        await _status_send({**ev, **upd}, "update", cfg)
+                    await db.status_events.update_one({"id": ev["id"]}, {"$set": upd})
+            # incidente resolvido: ocorrência automática normaliza
+            async for ev in db.status_events.find({"state": "open", "auto": True, "incident_id": {"$nin": list(open_ids)}}, {"_id": 0}):
+                ev.update(state="resolved", resolved_at=now)
+                await db.status_events.update_one({"id": ev["id"]}, {"$set": {"state": "resolved", "resolved_at": now}})
+                await _status_send(ev, "resolved", cfg)
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            logger.warning(f"impacto/status: {e}")
+        await asyncio.sleep(60)
+
+
+class StatusCfgIn(BaseModel):
+    route_id: str = ""
+    min_customers: int = 5
+    bng_drop_pct: int = 20
+    bng_drop_min: int = 30
+    notify_updates: bool = True
+
+
+class StatusEventIn(BaseModel):
+    title: Optional[str] = None
+    region: Optional[str] = None
+    cause: Optional[str] = None
+    customers: Optional[int] = None
+    forecast: Optional[str] = None
+    note: Optional[str] = None
+    notify: bool = True
+
+
+def _status_pub(ev: dict) -> dict:
+    return {k: v for k, v in ev.items() if k != "_id"}
+
+
+@api.get("/status/config")
+async def status_cfg_get(user: dict = Depends(get_current_user)):
+    _no_viewer(user)
+    cfg = await _status_cfg()
+    routes = await db.alert_routes.find({}, {"_id": 0, "id": 1, "name": 1}).sort("name", 1).to_list(200) if user.get("role") == "admin" else []
+    return {**cfg, "routes": routes, "causes": impmod.CAUSES}
+
+
+@api.put("/status/config")
+async def status_cfg_put(body: StatusCfgIn, user: dict = Depends(require_admin)):
+    d = {"route_id": body.route_id, "min_customers": max(1, min(body.min_customers, 100000)), "bng_drop_pct": max(5, min(body.bng_drop_pct, 100)),
+         "bng_drop_min": max(5, min(body.bng_drop_min, 100000)), "notify_updates": bool(body.notify_updates)}
+    await db.config.update_one({"key": "status_page"}, {"$set": {"key": "status_page", **d}}, upsert=True)
+    return d
+
+
+@api.get("/status/events")
+async def status_events(days: int = 7, user: dict = Depends(get_current_user)):
+    _no_viewer(user)
+    since = (datetime.now(timezone.utc) - timedelta(days=max(1, min(days, 90)))).isoformat()
+    open_ = await db.status_events.find({"state": "open"}, {"_id": 0}).sort("started_at", -1).to_list(200)
+    done = await db.status_events.find({"state": "resolved", "resolved_at": {"$gte": since}}, {"_id": 0}).sort("resolved_at", -1).to_list(300)
+    return {"open": open_, "resolved": done, "total_customers": sum(int(e.get("customers") or 0) for e in open_)}
+
+
+@api.post("/status/events")
+async def status_event_create(body: StatusEventIn, user: dict = Depends(get_current_user)):
+    _no_viewer(user)
+    if not (body.region or "").strip() or not (body.title or "").strip():
+        raise HTTPException(400, "informe a região e o que está acontecendo")
+    now = datetime.now(timezone.utc).isoformat()
+    ev = {"id": uuid.uuid4().hex[:12], "incident_id": None, "auto": False, "state": "open", "title": body.title.strip()[:200],
+          "region": body.region.strip()[:120], "cause": body.cause if body.cause in impmod.CAUSES else "outro", "cause_set": True,
+          "customers": max(0, int(body.customers or 0)), "peak": max(0, int(body.customers or 0)), "detail": "", "forecast": (body.forecast or "")[:120],
+          "updates": [{"at": now, "by": user.get("email", ""), "text": (body.note or "Ocorrência aberta pelo NOC")[:500]}],
+          "started_at": now, "resolved_at": None, "notified_n": max(0, int(body.customers or 0)), "by": user.get("email", "")}
+    await db.status_events.insert_one(dict(ev))
+    if body.notify:
+        await _status_send(ev, "open", await _status_cfg())
+    return _status_pub(ev)
+
+
+@api.put("/status/events/{eid}")
+async def status_event_update(eid: str, body: StatusEventIn, user: dict = Depends(get_current_user)):
+    _no_viewer(user)
+    ev = await db.status_events.find_one({"id": eid}, {"_id": 0})
+    if not ev:
+        raise HTTPException(404, "ocorrência não encontrada")
+    upd: Dict[str, Any] = {}
+    for k, n in (("title", 200), ("region", 120), ("forecast", 120)):
+        v = getattr(body, k)
+        if v is not None:
+            upd[k] = v.strip()[:n]
+    if body.cause is not None and body.cause in impmod.CAUSES:
+        upd.update(cause=body.cause, cause_set=True)
+    if body.customers is not None and not ev.get("auto"):
+        upd["customers"] = max(0, int(body.customers))
+        upd["peak"] = max(upd["customers"], ev.get("peak") or 0)
+    push = None
+    if (body.note or "").strip():
+        push = {"at": datetime.now(timezone.utc).isoformat(), "by": user.get("email", ""), "text": body.note.strip()[:500]}
+    q: Dict[str, Any] = {"$set": upd} if upd else {}
+    if push:
+        q["$push"] = {"updates": push}
+    if q:
+        await db.status_events.update_one({"id": eid}, q)
+    ev = await db.status_events.find_one({"id": eid}, {"_id": 0})
+    if body.notify and ev["state"] == "open" and (push or "forecast" in upd or "cause" in upd):
+        await _status_send(ev, "update", await _status_cfg())
+    return _status_pub(ev)
+
+
+@api.post("/status/events/{eid}/resolve")
+async def status_event_resolve(eid: str, body: StatusEventIn, user: dict = Depends(get_current_user)):
+    _no_viewer(user)
+    ev = await db.status_events.find_one({"id": eid}, {"_id": 0})
+    if not ev:
+        raise HTTPException(404, "ocorrência não encontrada")
+    if ev["state"] == "open":
+        now = datetime.now(timezone.utc).isoformat()
+        sets = {"state": "resolved", "resolved_at": now, "resolved_by": user.get("email", "")}
+        q: Dict[str, Any] = {"$set": sets}
+        if (body.note or "").strip():
+            q["$push"] = {"updates": {"at": now, "by": user.get("email", ""), "text": body.note.strip()[:500]}}
+        await db.status_events.update_one({"id": eid}, q)
+        ev = await db.status_events.find_one({"id": eid}, {"_id": 0})
+        if body.notify:
+            await _status_send(ev, "resolved", await _status_cfg())
+    return _status_pub(ev)
 
 
 # ---------- MTR contínuo (Monitoramento > MTR): estilo WinMTR, do BastiON, de uma VPN ou de um jump ----------

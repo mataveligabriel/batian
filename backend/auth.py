@@ -87,6 +87,7 @@ def viewer_allowed(method: str, path: str) -> bool:
 # O administrador escolhe quais partes do sistema cada operador usa. Sem lista definida = todos os módulos.
 # (Painel NOC e a própria conta ficam sempre liberados; Automação e Usuários são só do administrador.)
 MODULES = [
+    ("status", "Status para o atendimento", "ocorrências com clientes afetados, região, causa e previsão; aviso no grupo do atendimento"),
     ("incidents", "Incidentes", "central de incidentes: alarmes do Zabbix, LibreNMS e BastiON, reconhecer e resolver"),
     ("ipam", "Inventário e IPAM", "inventário dos equipamentos, prefixos, IPs em uso, blocos livres e NetBox"),
     ("compliance", "Conformidade", "regras de configuração por fabricante (NTP, SNMP, AAA, SSH…) e inventário de firmware"),
@@ -149,6 +150,8 @@ _MOD_RULES = [
     ("*", r"/api/discover(/.*)?", ("devices",)),
     ("*", r"/api/rdp(/.*)?", ("rdp",)),
     ("*", r"/api/dwdm(/.*)?", ("dwdm",)),
+    ("*", r"/api/status(/.*)?", ("status", "incidents")),
+    ("*", r"/api/topo-correlation(/.*)?", ("incidents",)),
     ("*", r"/api/mtr(/.*)?", ("mtr",)),
     ("*", r"/api/nas(/.*)?", ("nas",)),
     ("*", r"/api/remote(/.*)?", ("remote",)),
